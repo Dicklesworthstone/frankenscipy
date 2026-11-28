@@ -1744,6 +1744,7 @@ where
         }
 
         // (Re)build the finite-difference Jacobian only when we lack a usable one.
+        let fresh_jacobian = !jac_valid;
         if !jac_valid {
             for j in 0..n {
                 let original = x[j];
@@ -1780,21 +1781,7 @@ where
                 // step (JᵀJ + λI) dx = -Jᵀ F: well-posed for λ>0 and a descent
                 // direction for ½‖F‖², so the line search below still makes progress.
                 // scipy's hybr (MINPACK dogleg) is likewise robust to rank deficiency.
-                let mut jtj = vec![vec![0.0; n]; n];
-                let mut jtf = vec![0.0; n];
-                for i in 0..n {
-                    for j in 0..n {
-                        jtj[i][j] = (0..n).map(|k| jac[k][i] * jac[k][j]).sum();
-                    }
-                    jtf[i] = (0..n).map(|k| jac[k][i] * fx[k]).sum();
-                }
-                let trace: f64 = (0..n).map(|i| jtj[i][i]).sum();
-                let lambda = (1.0e-3 * trace / n as f64).max(1.0e-12);
-                for (i, row) in jtj.iter_mut().enumerate() {
-                    row[i] += lambda;
-                }
-                let rhs: Vec<f64> = jtf.iter().map(|v| -v).collect();
-                match solve_dense(&jtj, &rhs) {
+                match fsolve_damped_step(&jac, &fx) {
                     Some(d) => d,
                     None => {
                         return Ok(MultivariateRootResult {
@@ -1812,33 +1799,28 @@ where
 
         // Line search: try full step, then halve until ‖F‖ improves. Keep the
         // residual at the accepted point so the Broyden update needs no extra eval.
-        let mut alpha = 1.0;
-        let mut improved = false;
-        let mut new_x = x.clone();
-        let mut new_fx = fx.clone();
-        for _ in 0..10 {
-            let trial: Vec<f64> = x
-                .iter()
-                .zip(&dx)
-                .map(|(&xi, &di)| xi + alpha * di)
-                .collect();
-            if trial.iter().any(|value| !value.is_finite()) {
-                alpha *= 0.5;
-                continue;
+        let (mut accepted, alpha) = fsolve_backtrack(&func, &x, &dx, norm_fx, &mut nfev)?;
+        if accepted.is_none() && !singular && fresh_jacobian {
+            // solve_dense keeps any nonzero pivot, so a Jacobian that is singular
+            // up to roundoff (two coinciding finite-difference columns leave a
+            // one-ulp pivot) yields an enormous "Newton" step that no line-search
+            // trial accepts. Taking its smallest trial anyway threw the iterate
+            // out by ~1e11 and left only a linearly convergent crawl back along
+            // the null direction. Try the damped step first, exactly as for an
+            // exactly singular Jacobian. Only a freshly differenced Jacobian
+            // qualifies: a failed step from a stale Broyden update is handled, as
+            // before, by rebuilding the Jacobian, which on Powell's badly scaled
+            // system takes 167 residual evaluations where the damped retry took 252.
+            if let Some(damped) = fsolve_damped_step(&jac, &fx) {
+                let (retry, _) = fsolve_backtrack(&func, &x, &damped, norm_fx, &mut nfev)?;
+                if retry.is_some() {
+                    accepted = retry;
+                    singular = true;
+                }
             }
-            let ftrial = evaluate_multivariate_root(&func, &trial, n, "fsolve")?;
-            nfev += 1;
-            let trial_norm = euclidean_norm(&ftrial);
-            if trial_norm < norm_fx {
-                new_x = trial;
-                new_fx = ftrial;
-                improved = true;
-                break;
-            }
-            alpha *= 0.5;
         }
 
-        if improved {
+        if let Some((new_x, new_fx)) = accepted {
             if singular {
                 // The step came from the LM-damped fallback, not the true Jacobian —
                 // a Broyden update off it is meaningless. Rebuild a fresh FD Jacobian
@@ -1904,6 +1886,62 @@ where
     })
 }
 
+/// An accepted `fsolve` trial point and its residual.
+type FsolveTrial = (Vec<f64>, Vec<f64>);
+
+/// Levenberg-Marquardt damped Gauss-Newton step for `fsolve`:
+/// solve (JᵀJ + λI) dx = -Jᵀ F with λ = 1e-3·trace(JᵀJ)/n (at least 1e-12).
+fn fsolve_damped_step(jac: &[Vec<f64>], fx: &[f64]) -> Option<Vec<f64>> {
+    let n = fx.len();
+    let mut jtj = vec![vec![0.0; n]; n];
+    let mut jtf = vec![0.0; n];
+    for i in 0..n {
+        for j in 0..n {
+            jtj[i][j] = (0..n).map(|k| jac[k][i] * jac[k][j]).sum();
+        }
+        jtf[i] = (0..n).map(|k| jac[k][i] * fx[k]).sum();
+    }
+    let trace: f64 = (0..n).map(|i| jtj[i][i]).sum();
+    let lambda = (1.0e-3 * trace / n as f64).max(1.0e-12);
+    for (i, row) in jtj.iter_mut().enumerate() {
+        row[i] += lambda;
+    }
+    let rhs: Vec<f64> = jtf.iter().map(|v| -v).collect();
+    solve_dense(&jtj, &rhs)
+}
+
+/// Backtracking line search for `fsolve`: try `x + α·dx` for α = 1, 1/2, …, 2⁻⁹,
+/// skipping non-finite trials, and accept the first whose residual norm is below
+/// `norm_fx`. Returns the accepted point with its residual (if any) and the α
+/// after the last halving.
+fn fsolve_backtrack<F>(
+    func: &F,
+    x: &[f64],
+    dx: &[f64],
+    norm_fx: f64,
+    nfev: &mut usize,
+) -> Result<(Option<FsolveTrial>, f64), OptError>
+where
+    F: Fn(&[f64]) -> Vec<f64>,
+{
+    let n = x.len();
+    let mut alpha = 1.0;
+    for _ in 0..10 {
+        let trial: Vec<f64> = x.iter().zip(dx).map(|(&xi, &di)| xi + alpha * di).collect();
+        if trial.iter().any(|value| !value.is_finite()) {
+            alpha *= 0.5;
+            continue;
+        }
+        let ftrial = evaluate_multivariate_root(func, &trial, n, "fsolve")?;
+        *nfev += 1;
+        if euclidean_norm(&ftrial) < norm_fx {
+            return Ok((Some((trial, ftrial)), alpha));
+        }
+        alpha *= 0.5;
+    }
+    Ok((None, alpha))
+}
+
 /// Solve a dense linear system Ax = b using Gaussian elimination with partial pivoting.
 /// Returns None if the matrix is singular.
 fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
@@ -1938,7 +1976,8 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         aug.swap(col, max_row);
 
         // Even a near-roundoff pivot can resolve an exact Newton step.
-        // The caller checks the candidate against the actual residual.
+        // The caller checks the candidate against the actual residual and
+        // falls back to a damped step when no trial along it reduces it.
         if aug[col][col] == 0.0 || !aug[col][col].is_finite() {
             return None;
         }
