@@ -5690,6 +5690,13 @@ impl Default for LinearNDOptions {
     }
 }
 
+/// SciPy's `LinearNDInterpolator` point-location tolerances (`_interpnd.pyx`): `100 *
+/// DBL_EPSILON` on the barycentric coordinates and `sqrt(DBL_EPSILON)` towards a degenerate
+/// neighbour. `Delaunay.find_simplex` derives the second as `sqrt(tol)` instead.
+const LINEAR_ND_EPS: f64 = 100.0 * f64::EPSILON;
+/// `sqrt(DBL_EPSILON)` is exactly `2^-26`.
+const LINEAR_ND_EPS_BROAD: f64 = 1.0 / 67_108_864.0;
+
 #[derive(Debug, Clone)]
 enum LinearNDTriangulation {
     Planar(Box<Delaunay2D>),
@@ -5865,7 +5872,12 @@ impl LinearNDInterpolator {
             }
             LinearNDTriangulation::HigherDimensional(triangulation) => {
                 let simplex = triangulation
-                    .find_simplex(&[query.to_vec()], false, None)
+                    .find_simplex_with_eps(
+                        &[query.to_vec()],
+                        false,
+                        LINEAR_ND_EPS,
+                        LINEAR_ND_EPS_BROAD,
+                    )
                     .map_err(|error| InterpError::InvalidArgument {
                         detail: format!("LinearND query error: {error}"),
                     })?[0];
@@ -5898,12 +5910,11 @@ impl LinearNDInterpolator {
                 };
                 // Locate the whole batch so the N-D neighbor walk can start each query
                 // from the preceding simplex, instead of restarting at simplex zero.
-                let simplices =
-                    triangulation
-                        .find_simplex(queries, false, None)
-                        .map_err(|error| InterpError::InvalidArgument {
-                            detail: format!("LinearND query error: {error}"),
-                        })?;
+                let simplices = triangulation
+                    .find_simplex_with_eps(queries, false, LINEAR_ND_EPS, LINEAR_ND_EPS_BROAD)
+                    .map_err(|error| InterpError::InvalidArgument {
+                        detail: format!("LinearND query error: {error}"),
+                    })?;
                 Ok(queries
                     .iter()
                     .zip(simplices)

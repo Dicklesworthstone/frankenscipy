@@ -109,6 +109,15 @@ fn nonlinear_case(ndim: usize, seed: u64, rescale: bool) -> Case {
         .map(|point| point.into_iter().map(|x| 1.5 * x - 0.25).collect())
         .collect();
     // Guaranteed interior queries across the cloud, independently of either triangulator.
+    // A combination of three points alone can lie ON the hull, on the face they span:
+    // 5-D seed 3005, query 81 (0.2 p17 + 0.3 p26 + 0.5 p0) does. There inside/outside is
+    // decided by rounding at the 1e-14 level: in the same simplex, SciPy 1.17.1's own
+    // brute-force scan puts it outside by 3.8e-14 and fsci inside by 2.1e-14. Moving each
+    // combination 1/1000 of the way to the centroid makes it strictly interior (a convex
+    // combination with weight on an interior point), with a margin far above rounding.
+    let centroid: Vec<f64> = (0..ndim)
+        .map(|axis| points.iter().map(|point| point[axis]).sum::<f64>() / points.len() as f64)
+        .collect();
     for index in 0..32 {
         let indices = [
             index % points.len(),
@@ -118,9 +127,11 @@ fn nonlinear_case(ndim: usize, seed: u64, rescale: bool) -> Case {
         queries.push(
             (0..ndim)
                 .map(|axis| {
-                    0.2 * points[indices[0]][axis]
-                        + 0.3 * points[indices[1]][axis]
-                        + 0.5 * points[indices[2]][axis]
+                    0.999
+                        * (0.2 * points[indices[0]][axis]
+                            + 0.3 * points[indices[1]][axis]
+                            + 0.5 * points[indices[2]][axis])
+                        + 0.001 * centroid[axis]
                 })
                 .collect(),
         );

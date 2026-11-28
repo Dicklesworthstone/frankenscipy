@@ -5007,6 +5007,19 @@ impl Delaunay {
                 if c[k] < -eps {
                     let m = self.neighbors[s][k];
                     if m == -1 {
+                        if c[k] >= -eps_broad {
+                            // SciPy returns -1 here at once. But a coordinate just beyond
+                            // -eps across a hull facet is what rounding gives a point ON
+                            // the hull (a hull vertex, or a point on a hull face) in an
+                            // ill-conditioned simplex: vertex 29 of the 4-D seed-2004
+                            // cloud gets -2.84e-14 < -eps = -2.22e-14 in simplex 0
+                            // (|T^-1| = 1.3e3), yet lies inside simplex 2 to 6.7e-16. So
+                            // let the brute-force scan decide, with the same eps: a point
+                            // outside by more than eps still gets -1, and only points
+                            // within eps_broad of a hull facet pay for the scan.
+                            state = 0;
+                            break;
+                        }
                         *start = s;
                         return -1;
                     }
@@ -5095,7 +5108,9 @@ impl Delaunay {
     /// uniform grid index, in parallel. That answer is exactly the
     /// brute-force scan's (the lowest-index simplex containing the query within `tol`); SciPy's
     /// walk, used otherwise, can return a different containing simplex only for a query within
-    /// `tol` of a shared boundary.
+    /// `tol` of a shared boundary. Where SciPy's walk gives up at a hull facet the query lies
+    /// beyond by less than `sqrt(tol)`, this falls back to the brute-force scan, so a point on
+    /// the hull is not lost to rounding in an ill-conditioned simplex.
     ///
     /// # Errors
     /// `DimensionMismatch` when a query does not have `ndim` coordinates.
@@ -5105,9 +5120,27 @@ impl Delaunay {
         bruteforce: bool,
         tol: Option<f64>,
     ) -> Result<Vec<isize>, SpatialError> {
-        self.check_query_dimension(xi)?;
         let eps = tol.unwrap_or(100.0 * f64::EPSILON);
-        let eps_broad = eps.sqrt();
+        self.find_simplex_with_eps(xi, bruteforce, eps, eps.sqrt())
+    }
+
+    /// [`Delaunay::find_simplex`] with SciPy's two location tolerances given separately: `eps`
+    /// bounds the barycentric coordinates, and `eps_broad` is the extra leeway towards a
+    /// degenerate neighbour (and the reach of the hull-facet fallback). `find_simplex` uses
+    /// `eps = tol` and `eps_broad = sqrt(tol)`, as `Delaunay.find_simplex` does, while SciPy's
+    /// `LinearNDInterpolator` uses `eps = 100 * DBL_EPSILON` and `eps_broad =
+    /// sqrt(DBL_EPSILON)`.
+    ///
+    /// # Errors
+    /// `DimensionMismatch` when a query does not have `ndim` coordinates.
+    pub fn find_simplex_with_eps(
+        &self,
+        xi: &[Vec<f64>],
+        bruteforce: bool,
+        eps: f64,
+        eps_broad: f64,
+    ) -> Result<Vec<isize>, SpatialError> {
+        self.check_query_dimension(xi)?;
         if !bruteforce
             && self.ndim == 2
             && xi.len() >= FIND_SIMPLEX_GRID_MIN_QUERIES
@@ -12962,6 +12995,77 @@ mod tests {
             tri.find_simplex(&[vec![0.1]], false, None),
             Err(SpatialError::DimensionMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn find_simplex_locates_every_vertex_from_a_cold_start() {
+        // A query that is a triangulation vertex, located alone (so the walk starts at
+        // simplex 0). In the 4-D seed-2004 cloud, simplex 0 holds vertex 29 but is
+        // ill-conditioned (|T^-1| = 1.3e3): there the vertex's coordinate across a hull facet
+        // rounds to -2.84e-14, just below -eps, and the walk used to stop at that facet and
+        // return -1 although simplex 2 contains the vertex to 6.7e-16. The other clouds are the
+        // remaining LinearND SciPy-oracle clouds of the same shape.
+        for (d, seed) in [
+            (3, 1003),
+            (3, 2003),
+            (4, 1004),
+            (4, 2004),
+            (5, 1005),
+            (5, 2005),
+        ] {
+            let pts = qhull_lcg_points(22 + 2 * d, d, seed);
+            let tri = Delaunay::new(&pts).expect("delaunay");
+            let brute = tri.find_simplex(&pts, true, None).expect("brute");
+            for (i, p) in pts.iter().enumerate() {
+                let walked = tri
+                    .find_simplex(std::slice::from_ref(p), false, None)
+                    .expect("walk")[0];
+                assert!(
+                    walked >= 0 && brute[i] >= 0,
+                    "{d}-D seed {seed}: vertex {i} walked to {walked}, brute force {}",
+                    brute[i]
+                );
+                let t = &tri.transform[walked as usize];
+                let mut last = 1.0;
+                for coefficients in &t[..d] {
+                    let c: f64 = coefficients
+                        .iter()
+                        .zip(p.iter().zip(&t[d]))
+                        .map(|(a, (x, origin))| a * (x - origin))
+                        .sum();
+                    assert!(c >= -100.0 * f64::EPSILON, "{d}-D seed {seed}: vertex {i}");
+                    last -= c;
+                }
+                assert!(
+                    last >= -100.0 * f64::EPSILON,
+                    "{d}-D seed {seed}: vertex {i}"
+                );
+            }
+        }
+        // The fallback only reaches points within sqrt(tol) of a hull facet, and the scan
+        // still refuses them when they are outside by more than tol.
+        let pts = qhull_lcg_points(30, 4, 2004);
+        let tri = Delaunay::new(&pts).expect("delaunay");
+        let beyond: Vec<Vec<f64>> = [1e-13, 1e-9, 1e-3]
+            .iter()
+            .map(|delta| {
+                let mut q = pts[29].clone();
+                for (axis, coordinate) in q.iter_mut().enumerate() {
+                    let centre = tri.min_bound[axis] + tri.max_bound[axis];
+                    *coordinate += delta * (2.0 * *coordinate - centre).signum();
+                }
+                q
+            })
+            .collect();
+        for q in &beyond {
+            let walked = tri
+                .find_simplex(std::slice::from_ref(q), false, None)
+                .unwrap()[0];
+            let brute = tri
+                .find_simplex(std::slice::from_ref(q), true, None)
+                .unwrap()[0];
+            assert_eq!(walked < 0, brute < 0, "{q:?}");
+        }
     }
 
     #[test]
