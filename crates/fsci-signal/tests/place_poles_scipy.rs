@@ -162,8 +162,16 @@ fn generated_cases() -> Vec<Case> {
     cases
 }
 
-fn assert_same_poles(actual: &[(f64, f64)], expected: &[(f64, f64)], label: &str) {
-    assert_eq!(actual.len(), expected.len(), "{label}");
+/// The first requested pole that `actual` fails to place within the test's tolerance,
+/// matching each requested pole to a distinct nearest actual pole.
+fn pole_mismatch(actual: &[(f64, f64)], expected: &[(f64, f64)]) -> Option<String> {
+    if actual.len() != expected.len() {
+        return Some(format!(
+            "{} poles for {} requested",
+            actual.len(),
+            expected.len()
+        ));
+    }
     let mut unmatched = actual.to_vec();
     for &(re, im) in expected {
         let (index, distance) = unmatched
@@ -172,11 +180,19 @@ fn assert_same_poles(actual: &[(f64, f64)], expected: &[(f64, f64)], label: &str
             .map(|(i, &(r, j))| (i, (r - re).hypot(j - im)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
-        assert!(
-            distance <= 2e-7 * 1.0_f64.max(re.hypot(im)),
-            "{label}: requested ({re}, {im}), actual {actual:?}, distance {distance}"
-        );
+        if distance > 2e-7 * 1.0_f64.max(re.hypot(im)) {
+            return Some(format!(
+                "requested ({re}, {im}), actual {actual:?}, distance {distance}"
+            ));
+        }
         unmatched.remove(index);
+    }
+    None
+}
+
+fn assert_same_poles(actual: &[(f64, f64)], expected: &[(f64, f64)], label: &str) {
+    if let Some(mismatch) = pole_mismatch(actual, expected) {
+        panic!("{label}: {mismatch}");
     }
 }
 
@@ -430,7 +446,19 @@ assert next(tokens, None) is None
         tokens.next().unwrap().parse::<usize>().unwrap(),
         cases.len()
     );
+    // SciPy's default YT method does not converge on every generated plant: for these two it
+    // warns "Convergence was not reached after maxiter iterations" and returns computed_poles
+    // 49.0 and 41.7 (relative) away from the request. Such a case is recorded as
+    // `scipy_reference_missed` instead of failing. Its fsci poles are then held to the
+    // *requested* spectrum with the same tolerance, both as fsci reports them and as NumPy
+    // computes eig(A - B K) from fsci's gain (the ACHIEVED line), so the case keeps its
+    // coverage. Every other case is compared against SciPy's reference as before.
+    const SCIPY_YT_NONCONVERGENT: [&str; 2] = [
+        "generated n=4 inputs=3 complex=true",
+        "generated n=6 inputs=3 complex=true",
+    ];
     let mut compared = 0;
+    let mut scipy_reference_missed = Vec::new();
     for (index, (case, result)) in cases.iter().zip(&results).enumerate() {
         assert_eq!(tokens.next(), Some("CASE"));
         assert_eq!(tokens.next().unwrap().parse::<usize>().unwrap(), index);
@@ -444,12 +472,40 @@ assert next(tokens, None) is None
                     )
                 })
                 .collect();
-            assert_same_poles(&reference, &case.poles, &format!("{} {label}", case.name));
-            assert_same_poles(&result.computed_poles, &reference, &case.name);
+            match (label, pole_mismatch(&reference, &case.poles)) {
+                ("REFERENCE", Some(scipy_miss)) => {
+                    eprintln!("{}: scipy_reference_missed ({scipy_miss})", case.name);
+                    scipy_reference_missed.push(case.name.clone());
+                    assert_same_poles(
+                        &result.computed_poles,
+                        &case.poles,
+                        &format!("{} fsci vs requested (SciPy reference missed)", case.name),
+                    );
+                }
+                (_, mismatch) => {
+                    if let Some(mismatch) = mismatch {
+                        panic!("{} {label}: {mismatch}", case.name);
+                    }
+                    assert_same_poles(&result.computed_poles, &reference, &case.name);
+                }
+            }
         }
         compared += 1;
     }
     assert!(tokens.next().is_none(), "unexpected oracle trailing output");
     assert_eq!(compared, 26, "every generated case must be compared");
-    eprintln!("pole placement: compared {compared} cases against SciPy {scipy} / NumPy {numpy}");
+    // Under the pinned oracle, a SciPy miss outside the known non-convergent plants means the
+    // reference drifted; report it rather than silently comparing fewer cases with SciPy.
+    if required {
+        for name in &scipy_reference_missed {
+            assert!(
+                SCIPY_YT_NONCONVERGENT.contains(&name.as_str()),
+                "SciPy {scipy} unexpectedly missed the requested poles of {name}"
+            );
+        }
+    }
+    eprintln!(
+        "pole placement: compared {compared} cases against SciPy {scipy} / NumPy {numpy}; \
+         scipy_reference_missed = {scipy_reference_missed:?}"
+    );
 }
