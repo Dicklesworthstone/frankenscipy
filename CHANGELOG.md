@@ -101,7 +101,10 @@
 - **`fsci-ndimage`:** `rotate` for arrays of rank 2 and up, and `rotate_axes`,
   with SciPy's spline boundaries (`48ab4f467`).
 - **`fsci-interpolate`:** `LinearNDInterpolator` in three through seven
-  dimensions (`0a7f80a66`).
+  dimensions, locating queries with the tolerances SciPy's
+  `LinearNDInterpolator` uses (`0a7f80a66`, `17897ba5f`).
+- **`fsci-spatial`:** `Delaunay::find_simplex_with_eps`, which takes SciPy's
+  two point-location tolerances separately (`17897ba5f`).
 
 ### Fixed
 
@@ -136,7 +139,9 @@
     bounds (`5c7899f39`).
   - Root finding: DF-SANE no longer reports false convergence or accepts
     invalid trials (`67351c891`); hybrid roots across equation scales
-    (`cb3152725`); Newton steps in nearly dependent equations (`52f0a6f06`)
+    (`cb3152725`), including from a singular start, where a failed Newton step
+    from a freshly differenced Jacobian now falls back to the damped step
+    (`e958b85e5`); Newton steps in nearly dependent equations (`52f0a6f06`)
     and backtracking from overflowing trials (`fb2e91b17`); exact LM roots at
     both ends of the iteration budget (`1f20a26d4`); scaled QR for rectangular
     LM root fits (`c11c2951f`); Newton-Krylov memory bounded with restarted
@@ -176,7 +181,15 @@
   entries and batched right-hand sides (`4ca8cca1c`); GMRES stops and detects
   breakdown on the actual residual (`1cab14415`); BiCGSTAB convergence is
   checked against the returned iterate (`cd5211693`); Arnoldi keeps
-  resolvable directions (`c34a76d62`).
+  resolvable directions (`c34a76d62`); `svds` keeps singular triplets accurate
+  across extreme matrix scales by normalizing products before forming the Gram
+  operator, and refuses incomplete, non-finite or information-losing products
+  (`60b91bf1a`). The added scaling and checks cost about 2-3% on the bundled
+  `perf_svds` benchmark.
+- **`fsci-spatial`:** `Delaunay::find_simplex` no longer loses a point on the
+  hull to rounding in an ill-conditioned simplex. Where the walk would leave
+  through a hull facet by less than `sqrt(tol)`, the brute-force scan decides,
+  and it still refuses points outside by more than `tol` (`17897ba5f`).
 - **`fsci-signal`:** `freqz`, `freqs`, ZPK and SOS responses detect poles by
   exact zero and divide without leaving the f64 range, and long filters are no
   longer truncated by the FFT shortcut (`5463457fa`); STFT normalization,
@@ -190,6 +203,11 @@
 - Both lock files refreshed to the latest semver-compatible releases
   (`a5967a55a`), and `rustfmt` applied to the 22 files that had drifted
   (`d12ed3b30`).
+- Two tests corrected. GMRES's non-finite-operator test now expects the
+  `NonFiniteInput` error that `1cab14415` introduced (`90259da14`). The live
+  `place_poles` comparison checks fsci against the requested poles for the two
+  generated plants where SciPy's own YT method does not converge, and against
+  SciPy everywhere else (`2573856ba`).
 
 ### Known limits
 
