@@ -51891,8 +51891,10 @@ mod linear_operator_solver_tests {
             cg(&poisoned, &b, None, options()),
             Err(SparseError::NonFiniteInput { .. })
         ));
-        let result = gmres(&poisoned, &b, None, options()).expect("gmres");
-        assert!(!result.converged);
+        assert!(matches!(
+            gmres(&poisoned, &b, None, options()),
+            Err(SparseError::NonFiniteInput { .. })
+        ));
     }
 
     #[test]
