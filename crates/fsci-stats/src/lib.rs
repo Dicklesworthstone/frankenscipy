@@ -25021,9 +25021,7 @@ impl ContinuousDistribution for Bradford {
         // that distinguishes an interior MLE from the uniform limit.
         let log_normalizer = if self.c < 1.0e-4 {
             self.c
-                * (0.5
-                    + self.c
-                        * (-5.0 / 24.0 + self.c * (1.0 / 8.0 - self.c * (251.0 / 2880.0))))
+                * (0.5 + self.c * (-5.0 / 24.0 + self.c * (1.0 / 8.0 - self.c * (251.0 / 2880.0))))
         } else {
             (self.c / self.c.ln_1p()).ln()
         };
@@ -30766,9 +30764,7 @@ impl GenHalfLogistic {
                 * (1.0
                     + exponent
                         * (0.5
-                            + exponent
-                                * (1.0 / 6.0
-                                    + exponent * (1.0 / 24.0 + exponent / 120.0))))
+                            + exponent * (1.0 / 6.0 + exponent * (1.0 / 24.0 + exponent / 120.0))))
         } else {
             -exponent.exp_m1() / self.c
         }

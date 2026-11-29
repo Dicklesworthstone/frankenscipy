@@ -153,12 +153,15 @@ fn bounded_shape_mle_fits_likelihood_instead_of_moments_and_reports_boundaries()
                 assert!(neighbor_nll.is_finite());
                 assert!(nll < neighbor_nll);
             }
-            let endpoint = GenHalfLogistic::try_fit(&[0.0, 0.25, 0.5, 1.0])
-                .expect("attained c=1 endpoint");
+            let endpoint =
+                GenHalfLogistic::try_fit(&[0.0, 0.25, 0.5, 1.0]).expect("attained c=1 endpoint");
             assert_eq!(endpoint.c, 1.0);
             for data in [&[0.1, 0.5, 0.8][..], &[2.0, 3.0, 4.0], &[0.0, 0.0]] {
                 assert!(
-                    matches!(GenHalfLogistic::try_fit(data), Err(FitError::NonConvergent(_))),
+                    matches!(
+                        GenHalfLogistic::try_fit(data),
+                        Err(FitError::NonConvergent(_))
+                    ),
                     "nonregular sample {data:?} must not become an arbitrary finite fit"
                 );
             }
@@ -270,7 +273,10 @@ fn bounded_shape_mle_matches_live_scipy() {
         .output()
         .is_ok_and(|output| output.status.success());
     if !available {
-        assert!(!required, "required SciPy oracle is unavailable through {python}");
+        assert!(
+            !required,
+            "required SciPy oracle is unavailable through {python}"
+        );
         eprintln!("SKIP bounded-shape MLE oracle: SciPy unavailable through {python}");
         return;
     }

@@ -2471,11 +2471,7 @@ pub(crate) fn invweibull_shape_mle(data: &[f64]) -> Result<f64, FitError> {
 /// Polish a positive-to-negative likelihood-score crossing. A local optimizer
 /// supplies the candidate; requiring the crossing rejects boundary plateaus
 /// that merely satisfy its simplex-size stopping criterion.
-fn polish_shape_maximum(
-    mut lower: f64,
-    mut upper: f64,
-    score: impl Fn(f64) -> f64,
-) -> Option<f64> {
+fn polish_shape_maximum(mut lower: f64, mut upper: f64, score: impl Fn(f64) -> f64) -> Option<f64> {
     if !(score(lower) > 0.0 && score(upper) < 0.0) {
         return None;
     }
@@ -2525,8 +2521,7 @@ pub(crate) fn bradford_shape_mle(data: &[f64]) -> Result<f64, FitError> {
                 data.iter().map(|&x| {
                     0.5 - x
                         + c * (x * x - 5.0 / 12.0
-                            + c * (3.0 / 8.0 - x * x * x
-                                + c * (x.powi(4) - 251.0 / 720.0)))
+                            + c * (3.0 / 8.0 - x * x * x + c * (x.powi(4) - 251.0 / 720.0)))
                 }),
                 data.len(),
             )
@@ -2620,22 +2615,15 @@ pub(crate) fn genhalflogistic_shape_mle(data: &[f64]) -> Result<f64, FitError> {
                 let (logarithm, coefficient) = if y < 1.0e-4 {
                     (
                         -x * (1.0 + y * (0.5 + y * (1.0 / 3.0 + y * (0.25 + y / 5.0)))),
-                        -(0.5
-                            + y * (2.0 / 3.0
-                                + y * (0.75 + y * (0.8 + y * (5.0 / 6.0))))),
+                        -(0.5 + y * (2.0 / 3.0 + y * (0.75 + y * (0.8 + y * (5.0 / 6.0))))),
                     )
                 } else {
                     let log_base = (-y).ln_1p();
-                    (
-                        log_base / c,
-                        (-y / (1.0 - y) - log_base) / (y * y),
-                    )
+                    (log_base / c, (-y / (1.0 - y) - log_base) / (y * y))
                 };
                 // Divide the score by max(data) before accumulation. Its
                 // sign is unchanged, without squaring a huge observation.
-                (x / maximum)
-                    * (1.0 / (1.0 - y)
-                        + coefficient * x * (-0.5 * logarithm).tanh())
+                (x / maximum) * (1.0 / (1.0 - y) + coefficient * x * (-0.5 * logarithm).tanh())
             }),
             data.len(),
         )
@@ -2689,16 +2677,14 @@ pub(crate) fn genhalflogistic_shape_mle(data: &[f64]) -> Result<f64, FitError> {
             continue;
         }
         let nll = likelihood(c);
-        if nll.is_finite()
-            && nll < limiting_nll
-            && best.is_none_or(|(_, old)| nll < old)
-        {
+        if nll.is_finite() && nll < limiting_nll && best.is_none_or(|(_, old)| nll < old) {
             best = Some((c, nll));
         }
     }
     best.map(|(c, _)| c).ok_or_else(|| {
         FitError::NonConvergent(
-            "GenHalfLogistic MLE found no positive-shape maximum above the half-logistic limit".into(),
+            "GenHalfLogistic MLE found no positive-shape maximum above the half-logistic limit"
+                .into(),
         )
     })
 }
