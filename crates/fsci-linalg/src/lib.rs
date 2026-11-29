@@ -10704,14 +10704,14 @@ pub fn eigh_generalized(
         keep.push(index);
     }
     result.eigenvalues = selected_values;
-    if let EigenvalueSubset::Value { .. } = options.subset {
-        if !options.eigvals_only {
-            result.eigenvectors = result
-                .eigenvectors
-                .iter()
-                .map(|row| keep.iter().map(|&i| row[i]).collect())
-                .collect();
-        }
+    if let EigenvalueSubset::Value { .. } = options.subset
+        && !options.eigvals_only
+    {
+        result.eigenvectors = result
+            .eigenvectors
+            .iter()
+            .map(|row| keep.iter().map(|&i| row[i]).collect())
+            .collect();
     }
     if !options.eigvals_only && !result.eigenvalues.is_empty() {
         result.eigenvectors = match options.problem_type {
