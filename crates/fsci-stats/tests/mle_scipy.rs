@@ -18,8 +18,8 @@ use fsci_stats::{
     with_hardened_stats_caps, with_stats_runtime_mode,
 };
 use fsci_stats::{
-    Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenGamma, GenNorm, HalfGenNorm,
-    LaplaceAsymmetric, NoncentralChiSquared, SkewNorm,
+    Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenGamma, GenHalfLogistic,
+    GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, SkewNorm,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -114,6 +114,270 @@ fn likelihood<D: ContinuousDistribution>(distribution: &D, data: &[f64]) -> f64 
 
 fn discrete_likelihood<D: DiscreteDistribution>(distribution: &D, data: &[i64]) -> f64 {
     -data.iter().map(|&x| distribution.logpmf(x)).sum::<f64>()
+}
+
+#[test]
+fn bounded_shape_mle_fits_likelihood_instead_of_moments_and_reports_boundaries() {
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            // The mean exceeds 1/2, but this sample has a genuine interior
+            // likelihood maximum. A mean-matching fit wrongly rejected it.
+            let data = [0.001, 1.0, 1.0];
+            let fitted = Bradford::try_fit(&data).expect("finite Bradford MLE");
+            assert!((fitted.c / 1_432.556_568_804_472_4 - 1.0).abs() < 1.0e-6);
+            let nll = likelihood(&fitted, &data);
+            assert!((nll + 0.426_469_680_067_994_8).abs() < 1.0e-12);
+            for factor in [0.8, 1.2] {
+                assert!(nll < likelihood(&Bradford::new(factor * fitted.c), &data));
+            }
+            assert!(matches!(
+                Bradford::try_fit(&[0.4, 0.6]),
+                Err(FitError::NonConvergent(_))
+            ));
+            assert!(matches!(
+                Bradford::try_fit(&[0.0, 0.1, 0.4]),
+                Err(FitError::NonConvergent(_))
+            ));
+            assert!(matches!(
+                Bradford::try_fit(&[0.2, 1.1]),
+                Err(FitError::UnsupportedData(_))
+            ));
+
+            let data = [0.05, 0.15, 0.4, 0.7, 1.1, 1.3];
+            let fitted = GenHalfLogistic::try_fit(&data).expect("finite GenHalfLogistic MLE");
+            assert!(fitted.c > 0.0 && fitted.c < 1.0 / 1.3);
+            let nll = likelihood(&fitted, &data);
+            for factor in [0.99, 1.01] {
+                let neighbor = GenHalfLogistic::new(factor * fitted.c);
+                let neighbor_nll = likelihood(&neighbor, &data);
+                assert!(neighbor_nll.is_finite());
+                assert!(nll < neighbor_nll);
+            }
+            let endpoint = GenHalfLogistic::try_fit(&[0.0, 0.25, 0.5, 1.0])
+                .expect("attained c=1 endpoint");
+            assert_eq!(endpoint.c, 1.0);
+            for data in [&[0.1, 0.5, 0.8][..], &[2.0, 3.0, 4.0], &[0.0, 0.0]] {
+                assert!(
+                    matches!(GenHalfLogistic::try_fit(data), Err(FitError::NonConvergent(_))),
+                    "nonregular sample {data:?} must not become an arbitrary finite fit"
+                );
+            }
+            assert!(matches!(
+                GenHalfLogistic::try_fit(&[-0.1, 1.1]),
+                Err(FitError::UnsupportedData(_))
+            ));
+            assert!(matches!(
+                GenHalfLogistic::try_fit(&[1.0, f64::NAN]),
+                Err(FitError::UnsupportedData(_))
+            ));
+            assert!(matches!(
+                GenHalfLogistic::try_fit(&[]),
+                Err(FitError::InsufficientData { .. })
+            ));
+        });
+    }
+    with_hardened_stats_caps(1, 1, || {
+        with_stats_runtime_mode(RuntimeMode::Hardened, || {
+            assert!(matches!(
+                Bradford::try_fit(&[0.1, 0.2]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+            assert!(matches!(
+                GenHalfLogistic::try_fit(&[0.1, 1.2]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+        });
+    });
+}
+
+#[test]
+fn bounded_shape_mle_distributions_keep_small_shapes_and_endpoint_density() {
+    for c in [f64::from_bits(1), 1.0e-300, 1.0e-200, 1.0e-20, 1.0e-8] {
+        let bradford = Bradford::new(c);
+        assert!((bradford.mean() - 0.5).abs() < c + 1.0e-15);
+        assert!((bradford.var() - 1.0 / 12.0).abs() < c + 1.0e-15);
+        assert!(bradford.entropy() <= 0.0);
+        let half = GenHalfLogistic::new(c);
+        let half_mean = 2.0 * std::f64::consts::LN_2;
+        let half_var = std::f64::consts::PI.powi(2) / 3.0 - half_mean.powi(2);
+        assert!((half.mean() - half_mean).abs() < 1.0e-6);
+        assert!((half.var() - half_var).abs() < 1.0e-6);
+        for q in [1.0e-100, 1.0e-20, 0.1, 0.7, 1.0 - 1.0e-12] {
+            let x = bradford.ppf(q);
+            assert!(
+                (bradford.cdf(x) / q - 1.0).abs() < 2.0e-14,
+                "Bradford c={c:e}, q={q:e}, x={x:e}"
+            );
+            assert!(bradford.logpdf(x).is_finite());
+            assert!(
+                (half.cdf(half.ppf(q)) / q - 1.0).abs() < 2.0e-13,
+                "GenHalfLogistic c={c:e}, q={q:e}"
+            );
+        }
+    }
+    // Nonzero subnormal products must retain relative accuracy too.
+    let bradford = Bradford::new(1.0e-300);
+    assert!((bradford.cdf(1.0e-20) / 1.0e-20 - 1.0).abs() < 1.0e-15);
+    assert!((bradford.ppf(1.0e-20) / 1.0e-20 - 1.0).abs() < 1.0e-15);
+
+    // Independent half-logistic limits exercise logarithmic probabilities
+    // that round to zero if ordinary CDF/SF values are logged first.
+    let half = GenHalfLogistic::new(1.0e-200);
+    assert!((half.logsf(1.0e-20) / -5.0e-21 - 1.0).abs() < 2.0e-15);
+    let upper_logcdf = -2.0 * (-40.0_f64).exp();
+    assert!((half.logcdf(40.0) / upper_logcdf - 1.0).abs() < 2.0e-15);
+
+    for c in [0.1, 0.5, 0.99, 1.0, 2.0] {
+        let half = GenHalfLogistic::new(c);
+        let mode = half.mode();
+        assert!((0.0..=c.recip()).contains(&mode));
+        for x in [0.0, 0.2 / c, 0.7 / c, 0.99 / c] {
+            assert!(half.logpdf(mode) >= half.logpdf(x));
+        }
+        for q in [1.0e-100, 1.0e-20, 0.01, 0.5, 0.9] {
+            let small_shape = GenHalfLogistic::new(0.001 * c);
+            let x = small_shape.isf(q);
+            assert!(
+                (small_shape.logsf(x) - q.ln()).abs() < 2.0e-11,
+                "GenHalfLogistic inverse survival at c={c}, q={q:e}"
+            );
+        }
+    }
+    assert_eq!(GenHalfLogistic::new(0.5).pdf(2.0), 0.0);
+    assert_eq!(GenHalfLogistic::new(1.0).pdf(1.0), 2.0);
+    // Mathematical endpoint limit. SciPy 1.17.1's raw formula instead
+    // evaluates 0*infinity and returns NaN for c>1 at this exact point.
+    assert_eq!(GenHalfLogistic::new(2.0).pdf(0.5), f64::INFINITY);
+    assert_eq!(GenHalfLogistic::new(2.0).pdf(0.5_f64.next_up()), 0.0);
+    assert!(GenHalfLogistic::new(0.5).pdf(f64::NAN).is_nan());
+
+    let bradford = Bradford::new(1.0e300);
+    assert!(bradford.logpdf(0.5).is_finite());
+    assert!(bradford.pdf(0.5) > 0.0);
+    assert!((bradford.pdf(0.5).ln() - bradford.logpdf(0.5)).abs() < 1.0e-12);
+    assert!(bradford.mean().is_finite() && bradford.var().is_finite());
+    let extreme = Bradford::new(f64::MAX);
+    let tail = extreme.sf(1.0_f64.next_down());
+    assert!((tail / 1.564_173_097_565_878e-19 - 1.0).abs() < 1.0e-14);
+}
+
+#[test]
+fn bounded_shape_mle_matches_live_scipy() {
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let available = Command::new(&python)
+        .args(["-c", "import scipy, numpy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(!required, "required SciPy oracle is unavailable through {python}");
+        eprintln!("SKIP bounded-shape MLE oracle: SciPy unavailable through {python}");
+        return;
+    }
+    let script = r#"
+import os
+import numpy as np
+import scipy
+from scipy import optimize, stats
+
+print('versions', scipy.__version__, np.__version__)
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+cases = []
+for i, c in enumerate((0.5, 3.0, 1000.0)):
+    cases.append(('bradford', stats.bradford.rvs(
+        c, size=2000, random_state=np.random.default_rng(91230 + i))))
+cases.append(('bradford', np.array([0.001, 1.0, 1.0])))
+for i, c in enumerate((0.15, 0.5, 0.85)):
+    cases.append(('genhalflogistic', stats.genhalflogistic.rvs(
+        c, size=2000, random_state=np.random.default_rng(49123 + i))))
+for name, data in cases:
+    dist = getattr(stats, name)
+    if name == 'bradford':
+        def objective(z):
+            return -np.sum(dist.logpdf(data, np.exp(z[0])))
+        candidates = [optimize.minimize(
+            objective, [start], method='Nelder-Mead',
+            options={'xatol': 1e-11, 'fatol': 1e-12, 'maxiter': 3000})
+            for start in (-6, -2, 0, 3, 7, np.log(1 / np.min(data)))]
+    else:
+        upper = 1 / np.max(data)
+        assert upper < 1
+        def objective(z):
+            return -np.sum(dist.logpdf(data, z[0]))
+        candidates = [optimize.minimize(
+            objective, [fraction * upper], method='Nelder-Mead',
+            bounds=[(0, upper)],
+            options={'xatol': 1e-12, 'fatol': 1e-12, 'maxiter': 3000})
+            for fraction in (0.1, 0.4, 0.7, 0.99)]
+    converged = [candidate for candidate in candidates
+                 if candidate.success and np.isfinite(candidate.fun)]
+    assert converged, f'no finite converged oracle fit for {name}'
+    fitted = min(converged, key=lambda candidate: candidate.fun)
+    shape = np.exp(fitted.x[0]) if name == 'bradford' else fitted.x[0]
+    print(name, format(shape, '.17g'), format(fitted.fun, '.17g'), len(data))
+    print(' '.join(format(x, '.17g') for x in data))
+"#;
+    let output = Command::new(&python)
+        .args(["-c", script])
+        .output()
+        .expect("launch bounded-shape SciPy oracle");
+    assert!(
+        output.status.success(),
+        "bounded-shape SciPy oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 oracle output");
+    let mut lines = stdout.lines();
+    let versions = lines.next().expect("oracle version header");
+    eprintln!("bounded-shape MLE oracle {versions}");
+    if required {
+        assert_eq!(versions, "versions 1.17.1 2.4.3");
+    }
+    let mut comparisons = 0;
+    while let Some(header) = lines.next() {
+        let fields: Vec<_> = header.split_whitespace().collect();
+        assert_eq!(fields.len(), 4);
+        let expected_shape: f64 = fields[1].parse().expect("oracle shape");
+        let expected_nll: f64 = fields[2].parse().expect("oracle likelihood");
+        let expected_count: usize = fields[3].parse().expect("oracle sample count");
+        let data: Vec<f64> = lines
+            .next()
+            .expect("oracle observations")
+            .split_whitespace()
+            .map(|value| value.parse().expect("finite oracle observation"))
+            .collect();
+        assert_eq!(data.len(), expected_count);
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let (shape, nll) = with_stats_runtime_mode(mode, || match fields[0] {
+                "bradford" => {
+                    let fitted = Bradford::try_fit(&data).expect("Bradford MLE");
+                    (fitted.c, likelihood(&fitted, &data))
+                }
+                "genhalflogistic" => {
+                    let fitted = GenHalfLogistic::try_fit(&data).expect("GenHalfLogistic MLE");
+                    (fitted.c, likelihood(&fitted, &data))
+                }
+                name => panic!("unexpected oracle family {name}"),
+            });
+            assert!(
+                (shape / expected_shape - 1.0).abs() < 1.0e-5,
+                "{} {mode:?}: shape={shape}, oracle={expected_shape}",
+                fields[0]
+            );
+            assert!(
+                (nll - expected_nll).abs() < 2.0e-8 * expected_nll.abs().max(1.0),
+                "{} {mode:?}: nll={nll}, oracle={expected_nll}",
+                fields[0]
+            );
+            eprintln!(
+                "{} {mode:?}: shape={shape:.12}, oracle={expected_shape:.12}, nll={nll:.12}, oracle_nll={expected_nll:.12}",
+                fields[0]
+            );
+            comparisons += 1;
+        }
+    }
+    assert_eq!(comparisons, 14, "all seven samples in both runtime modes");
 }
 
 #[test]

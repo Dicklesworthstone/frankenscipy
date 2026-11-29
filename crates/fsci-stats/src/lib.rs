@@ -24946,7 +24946,12 @@ impl ContinuousDistribution for Anglit {
 
 /// Bradford distribution on [0, 1] with shape c.
 ///
-/// Matches `scipy.stats.bradford`.
+/// Matches `scipy.stats.bradford`. The fallible fit estimates the positive
+/// shape with location zero and scale one using likelihood, not moments.
+/// Multiple local starts and score polishing are compared; the search does
+/// not certify a global maximum.
+/// An exact zero observation gives an unbounded likelihood; a supremum only
+/// at the excluded uniform limit c=0 also returns `FitError::NonConvergent`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bradford {
     pub c: f64,
@@ -24957,6 +24962,30 @@ impl Bradford {
     pub fn new(c: f64) -> Self {
         assert!(c > 0.0, "c must be positive");
         Self { c }
+    }
+
+    fn raw_moment(&self, order: u32) -> f64 {
+        let normalizer = self.c / self.c.ln_1p();
+        if self.c < 0.5 {
+            // Integrate the uniformly convergent geometric series instead of
+            // subtracting nearly equal polynomial terms as c approaches zero.
+            let mut power = 1.0;
+            let mut integral = 0.0;
+            for k in 0..64 {
+                let term = power / f64::from(order + k + 1);
+                integral += term;
+                if term.abs() <= f64::EPSILON * integral.abs() {
+                    break;
+                }
+                power *= -self.c;
+            }
+            return normalizer * integral;
+        }
+        let mut moment = 1.0;
+        for k in 1..=order {
+            moment = 1.0 / (f64::from(k) * self.c.ln_1p()) - moment / self.c;
+        }
+        moment
     }
 }
 
@@ -24970,19 +24999,35 @@ impl ContinuousDistribution for Bradford {
     }
 
     fn pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
         if !(0.0..=1.0).contains(&x) {
             0.0
         } else {
-            self.c / ((1.0 + self.c * x) * (1.0 + self.c).ln())
+            (self.c / self.c.ln_1p()) / (1.0 + self.c * x)
         }
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        // ln(c) − ln(1+c·x) − ln(ln(1+c)) on [0,1]. frankenscipy-p82v7
+        if x.is_nan() {
+            return f64::NAN;
+        }
         if !(0.0..=1.0).contains(&x) {
             return f64::NEG_INFINITY;
         }
-        self.c.ln() - (1.0 + self.c * x).ln() - (1.0 + self.c).ln().ln()
+        // log(c/log1p(c)) has a removable zero at c=0. Evaluating it
+        // separately as log(c)-log(log1p(c)) loses the likelihood signal
+        // that distinguishes an interior MLE from the uniform limit.
+        let log_normalizer = if self.c < 1.0e-4 {
+            self.c
+                * (0.5
+                    + self.c
+                        * (-5.0 / 24.0 + self.c * (1.0 / 8.0 - self.c * (251.0 / 2880.0))))
+        } else {
+            (self.c / self.c.ln_1p()).ln()
+        };
+        log_normalizer - (self.c * x).ln_1p()
     }
 
     fn cdf(&self, x: f64) -> f64 {
@@ -24991,8 +25036,33 @@ impl ContinuousDistribution for Bradford {
         } else if x >= 1.0 {
             1.0
         } else {
-            (1.0 + self.c * x).ln() / (1.0 + self.c).ln()
+            let cx = self.c * x;
+            let ratio = if cx == 0.0 { 1.0 } else { cx.ln_1p() / cx };
+            // Keep the leading x outside the product cx: even a nonzero
+            // subnormal cx can have lost most of x's relative precision.
+            (x * (self.c / self.c.ln_1p())) * ratio
         }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x >= 1.0 {
+            return 0.0;
+        }
+        // Multiply c by the distance from the upper endpoint before
+        // division: reversing this order underflows at large c even
+        // when the final survival probability is representable.
+        let denominator = 1.0 + self.c * x;
+        let distance = 1.0 - x;
+        let increment = (self.c * distance) / denominator;
+        let ratio = if increment == 0.0 {
+            1.0
+        } else {
+            increment.ln_1p() / increment
+        };
+        ((distance * (self.c / self.c.ln_1p())) / denominator) * ratio
     }
 
     fn ppf(&self, q: f64) -> f64 {
@@ -25005,60 +25075,51 @@ impl ContinuousDistribution for Bradford {
         if q == 1.0 {
             return 1.0;
         }
-        ((1.0 + self.c).powf(q) - 1.0) / self.c
+        let log_normalizer = self.c.ln_1p();
+        let exponent = q * log_normalizer;
+        let ratio = if exponent == 0.0 {
+            1.0
+        } else {
+            exponent.exp_m1() / exponent
+        };
+        (q * (log_normalizer / self.c)) * ratio
     }
 
     fn mean(&self) -> f64 {
-        let k = (1.0 + self.c).ln();
-        (self.c - k) / (self.c * k)
+        self.raw_moment(1)
     }
 
     fn var(&self) -> f64 {
-        let c = self.c;
-        let k = (1.0 + c).ln();
         let m = self.mean();
-        // E[X²] = (c² - 2c + 2k) / (2c²k), derived from ∫₀¹ x²·c/((1+cx)·k) dx
-        let ex2 = (c * c - 2.0 * c + 2.0 * k) / (2.0 * c * c * k);
-        ex2 - m * m
+        self.raw_moment(2) - m * m
     }
 
     fn entropy(&self) -> f64 {
-        // h(Bradford(c)) = K/2 − ln(c/K) where K = log(1 + c).
-        let k = (1.0 + self.c).ln();
+        // h(Bradford(c)) = K/2 - ln(c/K), K = log1p(c). Its series
+        // avoids cancellation of the two O(c) terms near the uniform limit.
+        if self.c < 1.0e-4 {
+            return -self.c
+                * self.c
+                * (1.0 / 24.0 + self.c * (-1.0 / 24.0 + self.c * 109.0 / 2880.0));
+        }
+        let k = self.c.ln_1p();
         0.5 * k - (self.c / k).ln()
     }
 
     fn skewness(&self) -> f64 {
-        // Raw moments via u = 1 + cx substitution. Closed-form
-        // polynomial expressions (derived by expanding (u−1)^k / u and
-        // integrating over [1, 1+c]):
-        //   c K m_1 = c − K
-        //   c² K m_2 = c²/2 − c + K
-        //   c³ K m_3 = c³/3 − c²/2 + c − K
-        //   c⁴ K m_4 = c⁴/4 − c³/3 + c²/2 − c + K
-        // where K = log(1+c).
-        let c = self.c;
-        let k = (1.0 + c).ln();
-        let c2 = c * c;
-        let c3 = c2 * c;
-        let m1 = (c - k) / (c * k);
-        let m2 = (c2 / 2.0 - c + k) / (c2 * k);
-        let m3 = (c3 / 3.0 - c2 / 2.0 + c - k) / (c3 * k);
+        let m1 = self.raw_moment(1);
+        let m2 = self.raw_moment(2);
+        let m3 = self.raw_moment(3);
         let var = m2 - m1 * m1;
         let mu3 = 2.0_f64.mul_add(m1.powi(3), m3 - 3.0 * m1 * m2);
         mu3 / var.powf(1.5)
     }
 
     fn kurtosis(&self) -> f64 {
-        let c = self.c;
-        let k = (1.0 + c).ln();
-        let c2 = c * c;
-        let c3 = c2 * c;
-        let c4 = c2 * c2;
-        let m1 = (c - k) / (c * k);
-        let m2 = (c2 / 2.0 - c + k) / (c2 * k);
-        let m3 = (c3 / 3.0 - c2 / 2.0 + c - k) / (c3 * k);
-        let m4 = (c4 / 4.0 - c3 / 3.0 + c2 / 2.0 - c + k) / (c4 * k);
+        let m1 = self.raw_moment(1);
+        let m2 = self.raw_moment(2);
+        let m3 = self.raw_moment(3);
+        let m4 = self.raw_moment(4);
         let var = m2 - m1 * m1;
         let mu4 = (-3.0_f64).mul_add(
             m1.powi(4),
@@ -25068,79 +25129,11 @@ impl ContinuousDistribution for Bradford {
     }
 
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        if data.len() < 2 {
-            return Err(FitError::InsufficientData {
-                required: 2,
-                actual: data.len(),
-            });
-        }
-        let mut sum = 0.0_f64;
-        let mut count = 0usize;
-        for &x in data {
-            if !x.is_finite() {
-                return Err(FitError::UnsupportedData(format!(
-                    "Bradford data contains non-finite value: {x}"
-                )));
-            }
-            if !(0.0..=1.0).contains(&x) {
-                return Err(FitError::UnsupportedData(format!(
-                    "Bradford data outside [0, 1]: {x}"
-                )));
-            }
-            sum += x;
-            count += 1;
-        }
-        let mean = sum / count as f64;
-        // Method-of-moments: E[X | c] = (c - ln(1+c)) / (c · ln(1+c)).
-        // The mapping c ↦ E[X] is monotone DECREASING from 1/2 at c=0⁺ to 0 at c=∞.
-        // Reject means outside the open interval (0, 0.5); endpoints map to
-        // degenerate c (uniform-on-[0,1] for c→0; degenerate point mass at 0 for c→∞).
-        if !(0.0..0.5).contains(&mean) {
-            return Err(FitError::UnsupportedData(format!(
-                "Bradford method-of-moments requires sample mean in (0, 0.5), got {mean}"
-            )));
-        }
-        let mom = |c: f64| {
-            // Use the small-c Taylor expansion to avoid catastrophic
-            // cancellation in (c - ln(1+c)) when c is tiny. The exact
-            // closed form is (c - ln1p(c)) / (c · ln1p(c)).
-            if c < 1.0e-4 {
-                // f(c) = 1/2 - c/6 + c²/24 - 19c³/720 + ...
-                0.5 - c / 6.0 + c * c / 24.0 - 19.0 * c * c * c / 720.0
-            } else {
-                let k = c.ln_1p();
-                (c - k) / (c * k)
-            }
-        };
-        // Bisection on c ∈ (1e-6, 1e6]. f(low) > mean > f(high) by monotonicity.
-        let mut lo = 1.0e-6_f64;
-        let mut hi = 1.0e6_f64;
-        let f_lo = mom(lo);
-        let f_hi = mom(hi);
-        if !(f_hi <= mean && mean <= f_lo) {
-            return Err(FitError::NonConvergent(format!(
-                "Bradford bisection bracket failed: f(lo)={f_lo}, f(hi)={f_hi}, mean={mean}"
-            )));
-        }
-        for _ in 0..200 {
-            let mid = 0.5 * (lo + hi);
-            let f_mid = mom(mid);
-            if (f_mid - mean).abs() < 1.0e-12 || (hi - lo) < lo * 1.0e-12 + 1.0e-15 {
-                return Ok(Self { c: mid });
-            }
-            if f_mid > mean {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(Self { c: 0.5 * (lo + hi) })
+        mle::bradford_shape_mle(data).map(|c| Self { c })
     }
 
     fn mode(&self) -> f64 {
-        // Bradford pdf = c / ((1 + c·x) · ln(1 + c)) on [0, 1] is
-        // strictly decreasing in x for c > 0, so the mode is the left
-        // boundary 0 (frankenscipy-tlw2q).
+        // The positive-shape density decreases on its fixed support.
         0.0
     }
 }
@@ -30737,7 +30730,13 @@ impl ContinuousDistribution for TruncExpon {
 
 /// Generalized half-logistic distribution.
 ///
-/// Matches `scipy.stats.genhalflogistic`.
+/// Matches `scipy.stats.genhalflogistic`. The fallible fit estimates the
+/// positive shape with location zero and scale one. Multiple local starts
+/// and score polishing do not certify a global maximum. Its support is [0, 1/c]:
+/// a positive sample maximum below one gives an unbounded likelihood at the
+/// moving upper endpoint; all-zero samples are unidentifiable. Both return
+/// `FitError::NonConvergent`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GenHalfLogistic {
     pub c: f64,
 }
@@ -30749,18 +30748,50 @@ impl GenHalfLogistic {
         Self { c }
     }
 
-    /// k-th raw moment via the substitution u = (1 − c·x)^{1/c}, which
-    /// gives x = (1 − u^c)/c and the standard half-logistic measure
-    /// 2/(1 + u)² du on the bounded interval u ∈ [0, 1]:
-    ///   E[X^k] = ∫_0^1 ((1 − u^c)/c)^k · 2/(1 + u)² du.
-    /// Evaluated by composite Simpson — endpoint at u = 0 is regular
-    /// (integrand → (1/c)^k · 2), so no eps shift needed.
+    fn log_survival_transform(&self, x: f64) -> f64 {
+        let y = self.c * x;
+        if y < 1.0e-5 {
+            // log1p(-cx)/c, preserving the half-logistic limit even
+            // when the intermediate product cx underflows.
+            -x * (1.0 + y * (0.5 + y * (1.0 / 3.0 + y * (0.25 + y / 5.0))))
+        } else {
+            (-y).ln_1p() / self.c
+        }
+    }
+
+    fn quantile_from_log_transform(&self, logarithm: f64) -> f64 {
+        let exponent = self.c * logarithm;
+        if exponent.abs() < 1.0e-5 {
+            -logarithm
+                * (1.0
+                    + exponent
+                        * (0.5
+                            + exponent
+                                * (1.0 / 6.0
+                                    + exponent * (1.0 / 24.0 + exponent / 120.0))))
+        } else {
+            -exponent.exp_m1() / self.c
+        }
+    }
+
+    /// k-th raw moment under the half-logistic measure.
+    ///
+    /// For small c, integrate t=-log(u) rather than the original u-grid:
+    /// the endpoint value 2/c^k on that grid otherwise causes a spurious
+    /// divergence as c tends to zero. On the logarithmic grid x(t)<=t;
+    /// the omitted tail above t=64 is below 6e-21 for k<=4.
     fn raw_moment(&self, k: u32) -> f64 {
         let n: usize = 8_192;
-        let h = 1.0 / n as f64;
+        let logarithmic_grid = self.c < 0.5;
+        let h = if logarithmic_grid { 64.0 } else { 1.0 } / n as f64;
         let mut sum = 0.0_f64;
         for i in 0..=n {
-            let u = i as f64 * h;
+            let coordinate = i as f64 * h;
+            let u = if logarithmic_grid {
+                (-coordinate).exp()
+            } else {
+                coordinate
+            };
             let w = if i == 0 || i == n {
                 1.0
             } else if i % 2 == 0 {
@@ -30768,9 +30799,15 @@ impl GenHalfLogistic {
             } else {
                 4.0
             };
-            let xv = (1.0 - u.powf(self.c)) / self.c;
+            let logarithm = if logarithmic_grid {
+                -coordinate
+            } else {
+                u.ln()
+            };
+            let xv = self.quantile_from_log_transform(logarithm);
             let denom = 1.0 + u;
-            sum += w * xv.powi(k as i32) * 2.0 / (denom * denom);
+            let jacobian = if logarithmic_grid { u } else { 1.0 };
+            sum += w * xv.powi(k as i32) * 2.0 * jacobian / (denom * denom);
         }
         sum * h / 3.0
     }
@@ -30782,66 +30819,121 @@ impl ContinuousDistribution for GenHalfLogistic {
     }
 
     fn pdf(&self, x: f64) -> f64 {
-        if x < 0.0 {
-            return 0.0;
-        }
-        let limit = 1.0 / self.c;
-        if x >= limit {
-            return 0.0;
-        }
-        2.0 * (1.0 - self.c * x).powf(1.0 / self.c - 1.0)
-            / (1.0 + (1.0 - self.c * x).powf(1.0 / self.c)).powi(2)
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        // ln2 + (1/c−1)·ln(1−c·x) − 2·ln(1+(1−c·x)^{1/c}) on [0, 1/c). frankenscipy-p82v7
-        if x < 0.0 || x >= 1.0 / self.c {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let limit = self.c.recip();
+        if x < 0.0 || x > limit || !x.is_finite() {
             return f64::NEG_INFINITY;
         }
-        let base = 1.0 - self.c * x;
-        2.0_f64.ln() + (1.0 / self.c - 1.0) * base.ln() - 2.0 * (1.0 + base.powf(1.0 / self.c)).ln()
+        if x == limit || self.c * x == 1.0 {
+            // The density's endpoint limit is zero, two, or infinity.
+            // SciPy 1.17.1 yields NaN from 0*infinity when c>1;
+            // preserve the mathematical limit and the finite c=1 fit.
+            return if self.c < 1.0 {
+                f64::NEG_INFINITY
+            } else if self.c == 1.0 {
+                LN_2
+            } else {
+                f64::INFINITY
+            };
+        }
+        let logarithm = self.log_survival_transform(x);
+        LN_2 + (1.0 - self.c) * logarithm - 2.0 * logarithm.exp().ln_1p()
     }
 
     fn cdf(&self, x: f64) -> f64 {
         if x <= 0.0 {
             return 0.0;
         }
-        let limit = 1.0 / self.c;
-        if x >= limit {
+        if x >= self.c.recip() {
             return 1.0;
         }
-        let t = (1.0 - self.c * x).powf(1.0 / self.c);
-        1.0 - 2.0 * t / (1.0 + t)
+        let logarithm = self.log_survival_transform(x);
+        -logarithm.exp_m1() / (1.0 + logarithm.exp())
+    }
+
+    fn logcdf(&self, x: f64) -> f64 {
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x >= self.c.recip() {
+            return 0.0;
+        }
+        let logarithm = self.log_survival_transform(x);
+        if logarithm < -LN_2 {
+            let t = logarithm.exp();
+            (-t).ln_1p() - t.ln_1p()
+        } else {
+            (-logarithm.exp_m1()).ln() - logarithm.exp().ln_1p()
+        }
     }
 
     fn ppf(&self, q: f64) -> f64 {
-        // t=(1−q)/(1+q), x=(1 − t^c)/c; closed-form inverse vs bisection. frankenscipy-ld94y
         if !(0.0..=1.0).contains(&q) {
             return f64::NAN;
         }
-        (1.0 - ((1.0 - q) / (1.0 + q)).powf(self.c)) / self.c
+        if q == 1.0 {
+            return self.c.recip();
+        }
+        self.quantile_from_log_transform((-q).ln_1p() - q.ln_1p())
     }
 
     fn sf(&self, x: f64) -> f64 {
-        // sf = 2t/(1+t), t=(1−c·x)^{1/c}; direct form keeps precision near the
-        // upper support limit 1/c where 1−cdf collapses. frankenscipy-w3f6m
         if x <= 0.0 {
             return 1.0;
         }
-        let limit = 1.0 / self.c;
-        if x >= limit {
+        if x >= self.c.recip() {
             return 0.0;
         }
-        let t = (1.0 - self.c * x).powf(1.0 / self.c);
+        let t = self.log_survival_transform(x).exp();
         2.0 * t / (1.0 + t)
     }
 
+    fn logsf(&self, x: f64) -> f64 {
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= self.c.recip() {
+            return f64::NEG_INFINITY;
+        }
+        let logarithm = self.log_survival_transform(x);
+        logarithm - (0.5 * logarithm.exp_m1()).ln_1p()
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return self.c.recip();
+        }
+        let logarithm = if q > 0.5 {
+            let complement = 1.0 - q;
+            (-complement).ln_1p() - complement.ln_1p()
+        } else {
+            q.ln() - LN_2 - (-0.5 * q).ln_1p()
+        };
+        self.quantile_from_log_transform(logarithm)
+    }
+
+    fn mode(&self) -> f64 {
+        if self.c >= 1.0 {
+            self.c.recip()
+        } else {
+            self.quantile_from_log_transform((-self.c).ln_1p() - self.c.ln_1p())
+        }
+    }
+
+    fn try_fit(data: &[f64]) -> Result<Self, FitError> {
+        mle::genhalflogistic_shape_mle(data).map(|c| Self { c })
+    }
+
     fn mean(&self) -> f64 {
-        // The earlier (ψ(1/c + 1) + γ)/c formula matched a different
-        // distribution — scipy.stats.genhalflogistic(c=0.5).mean() is
-        // 0.858, not 3.0. The substitution u = (1 − cx)^{1/c} gives
-        // PDF measure 2/(1+u)² du on u ∈ [0, 1] and x = (1 − u^c)/c,
-        // which integrates cleanly via Simpson on the bounded interval.
         self.raw_moment(1)
     }
 
@@ -30879,8 +30971,7 @@ impl ContinuousDistribution for GenHalfLogistic {
     }
 
     fn entropy(&self) -> f64 {
-        // h(GenHalfLogistic(c)) = 2 − (2c + 1) · ln 2.
-        2.0 - (2.0 * self.c + 1.0) * 2.0_f64.ln()
+        2.0 - (2.0 * self.c + 1.0) * LN_2
     }
 }
 
@@ -105082,9 +105173,8 @@ mod tests {
 
     #[test]
     fn bradford_fit_recovers_synthetic_shape() {
-        // Synthesize n samples from Bradford(c=3.0) via deterministic ppf
-        // grid; method-of-moments fit must recover the population mean
-        // exactly (since the mapping is the deterministic inverse of MoM).
+        // A deterministic quantile sample should recover the generating
+        // positive shape under the likelihood estimator.
         let true_c = 3.0;
         let dist = Bradford::new(true_c);
         let n = 500;
@@ -105092,8 +105182,6 @@ mod tests {
             .map(|k| dist.ppf((k as f64 - 0.5) / n as f64))
             .collect();
         let fitted = Bradford::try_fit(&samples).expect("fit");
-        // The MoM estimator is consistent for the analytical mean. With
-        // n=500 deterministic ppf samples the recovered c is within 5%.
         let rel_err = (fitted.c - true_c).abs() / true_c;
         assert!(
             rel_err < 0.05,
@@ -105103,24 +105191,35 @@ mod tests {
     }
 
     #[test]
-    fn bradford_fit_metamorphic_idempotence_on_population_mean() {
-        // For any c, fit on the population mean (n synthesized via ppf grid)
-        // must produce a Bradford whose own population mean matches the
-        // sample mean within bisection tolerance.
+    fn bradford_fit_satisfies_likelihood_score_and_improves_neighboring_shapes() {
         for &c in &[0.5_f64, 2.0, 5.0, 10.0] {
             let dist = Bradford::new(c);
             let n = 1000;
             let samples: Vec<f64> = (1..=n)
                 .map(|k| dist.ppf((k as f64 - 0.5) / n as f64))
                 .collect();
-            let sample_mean = samples.iter().sum::<f64>() / n as f64;
             let fitted = Bradford::try_fit(&samples).expect("fit");
-            let recovered_mean = fitted.mean();
+            let score = samples
+                .iter()
+                .map(|&x| 1.0 / (1.0 + fitted.c * x))
+                .sum::<f64>()
+                / n as f64
+                - (fitted.c / (1.0 + fitted.c)) / fitted.c.ln_1p();
             assert!(
-                (recovered_mean - sample_mean).abs() < 1e-6,
-                "MoM idempotence at c={c}: sample_mean={sample_mean}, \
-                 recovered={recovered_mean}"
+                score.abs() < 1.0e-12,
+                "Bradford likelihood score at c={}: {score}",
+                fitted.c
             );
+            let likelihood = |distribution: Bradford| {
+                samples.iter().map(|&x| distribution.logpdf(x)).sum::<f64>()
+            };
+            for factor in [0.9, 1.1] {
+                assert!(
+                    likelihood(fitted) > likelihood(Bradford::new(factor * fitted.c)),
+                    "Bradford c={} must improve its neighbor",
+                    fitted.c
+                );
+            }
         }
     }
 
@@ -105132,9 +105231,10 @@ mod tests {
 
     #[test]
     fn bradford_fit_rejects_mean_at_uniform_limit() {
-        // A sample with mean ≥ 0.5 is the c→0⁺ degenerate limit (uniform).
-        let err = Bradford::try_fit(&[0.4, 0.6]).expect_err("mean=0.5 must be rejected");
-        assert!(matches!(err, FitError::UnsupportedData(_)));
+        // This sample has its supremum at excluded c=0. A sample mean
+        // above one half alone is not enough to reject a Bradford MLE.
+        let err = Bradford::try_fit(&[0.4, 0.6]).expect_err("uniform limit must be rejected");
+        assert!(matches!(err, FitError::NonConvergent(_)));
     }
 
     #[test]

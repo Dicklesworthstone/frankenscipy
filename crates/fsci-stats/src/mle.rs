@@ -2468,6 +2468,241 @@ pub(crate) fn invweibull_shape_mle(data: &[f64]) -> Result<f64, FitError> {
     unit_scale_log_shape_mle(data, "InvWeibull", |z| -(-z).exp_m1())
 }
 
+/// Polish a positive-to-negative likelihood-score crossing. A local optimizer
+/// supplies the candidate; requiring the crossing rejects boundary plateaus
+/// that merely satisfy its simplex-size stopping criterion.
+fn polish_shape_maximum(
+    mut lower: f64,
+    mut upper: f64,
+    score: impl Fn(f64) -> f64,
+) -> Option<f64> {
+    if !(score(lower) > 0.0 && score(upper) < 0.0) {
+        return None;
+    }
+    for _ in 0..100 {
+        let middle = lower + 0.5 * (upper - lower);
+        if middle == lower || middle == upper {
+            break;
+        }
+        let derivative = score(middle);
+        if derivative.is_nan() {
+            return None;
+        }
+        if derivative > 0.0 {
+            lower = middle;
+        } else if derivative < 0.0 {
+            upper = middle;
+        } else {
+            return Some(middle);
+        }
+    }
+    Some(lower + 0.5 * (upper - lower))
+}
+
+/// Positive-shape Bradford MLE on fixed support [0, 1].
+///
+/// The likelihood need not be unimodal: even a sample mean above one half can
+/// have an interior maximum better than the c=0 uniform limit. Compare several
+/// starts, polish the score crossings, and retain the best finite likelihood.
+/// Like the generic local MLE driver, this does not certify a global maximum.
+pub(crate) fn bradford_shape_mle(data: &[f64]) -> Result<f64, FitError> {
+    validate_shape_sample(data, 2, "Bradford")?;
+    if data.iter().any(|&x| !(0.0..=1.0).contains(&x)) {
+        return Err(FitError::UnsupportedData(
+            "Bradford MLE requires observations in its fixed support [0, 1]".into(),
+        ));
+    }
+    if data.contains(&0.0) {
+        return Err(FitError::NonConvergent(
+            "Bradford likelihood is unbounded with an exact zero observation".into(),
+        ));
+    }
+
+    let score = |c: f64| {
+        if c < 1.0e-4 {
+            // d log(f)/dc, without subtracting two terms of order 1/c.
+            compensated_mean(
+                data.iter().map(|&x| {
+                    0.5 - x
+                        + c * (x * x - 5.0 / 12.0
+                            + c * (3.0 / 8.0 - x * x * x
+                                + c * (x.powi(4) - 251.0 / 720.0)))
+                }),
+                data.len(),
+            )
+        } else {
+            // c times the same score; only its sign and zero are used.
+            compensated_mean(data.iter().map(|&x| 1.0 / (1.0 + c * x)), data.len())
+                - (c / (1.0 + c)) / c.ln_1p()
+        }
+    };
+    let minimum = data.iter().copied().fold(f64::INFINITY, f64::min);
+    let large_start = minimum.recip().clamp(1.0, f64::MAX / 4.0);
+    let mut best: Option<(f64, f64)> = None;
+    for start in [1.0e-3, 0.1, 1.0, 10.0, 100.0, large_start] {
+        let Ok(fitted) = fit_mle(
+            data,
+            &[MleParameter::Positive(start)],
+            |p| Some(crate::Bradford { c: p[0] }),
+            MleOptions::default(),
+        ) else {
+            continue;
+        };
+        let c = fitted.distribution.c;
+        let mut lower = 0.999 * c;
+        let mut upper = (1.001 * c).min(f64::MAX);
+        for _ in 0..64 {
+            if score(lower) > 0.0 && score(upper) < 0.0 {
+                break;
+            }
+            lower *= 0.5;
+            upper = (2.0 * upper).min(f64::MAX);
+        }
+        let Some(c) = polish_shape_maximum(lower, upper, score) else {
+            continue;
+        };
+        if !c.is_finite() || c <= 0.0 {
+            continue;
+        }
+        let distribution = crate::Bradford { c };
+        let nll = -compensated_mean(data.iter().map(|&x| distribution.logpdf(x)), data.len());
+        // The excluded c=0 limit has exactly zero negative log likelihood.
+        if nll.is_finite() && nll < 0.0 && best.is_none_or(|(_, old)| nll < old) {
+            best = Some((c, nll));
+        }
+    }
+    best.map(|(c, _)| c).ok_or_else(|| {
+        FitError::NonConvergent(
+            "Bradford MLE found no finite interior maximum above the uniform limit".into(),
+        )
+    })
+}
+
+/// Shape-only generalized half-logistic MLE, with fixed location zero and
+/// scale one. Several local starts and score polishing are compared without
+/// claiming a certified global optimum. The constraint c<=1/max(data) is part of
+/// the likelihood,
+/// not an arbitrary search cap. A moving endpoint below one gives an unbounded
+/// likelihood; max(data)=1 also admits the attained finite-density c=1 endpoint.
+pub(crate) fn genhalflogistic_shape_mle(data: &[f64]) -> Result<f64, FitError> {
+    validate_shape_sample(data, 2, "GenHalfLogistic")?;
+    if data.iter().any(|&x| x < 0.0) {
+        return Err(FitError::UnsupportedData(
+            "GenHalfLogistic MLE requires nonnegative observations".into(),
+        ));
+    }
+    let maximum = data.iter().copied().fold(0.0, f64::max);
+    if maximum == 0.0 {
+        return Err(FitError::NonConvergent(
+            "GenHalfLogistic shape is unidentifiable from all-zero observations".into(),
+        ));
+    }
+    if maximum < 1.0 {
+        return Err(FitError::NonConvergent(
+            "GenHalfLogistic likelihood is unbounded as its upper support endpoint approaches the sample maximum".into(),
+        ));
+    }
+    let upper = maximum.recip();
+    let score = |c: f64| {
+        compensated_mean(
+            data.iter().map(|&x| {
+                if x == 0.0 {
+                    return 0.0;
+                }
+                let y = c * x;
+                if y >= 1.0 {
+                    return if c < 1.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        f64::INFINITY
+                    };
+                }
+                let (logarithm, coefficient) = if y < 1.0e-4 {
+                    (
+                        -x * (1.0 + y * (0.5 + y * (1.0 / 3.0 + y * (0.25 + y / 5.0)))),
+                        -(0.5
+                            + y * (2.0 / 3.0
+                                + y * (0.75 + y * (0.8 + y * (5.0 / 6.0))))),
+                    )
+                } else {
+                    let log_base = (-y).ln_1p();
+                    (
+                        log_base / c,
+                        (-y / (1.0 - y) - log_base) / (y * y),
+                    )
+                };
+                // Divide the score by max(data) before accumulation. Its
+                // sign is unchanged, without squaring a huge observation.
+                (x / maximum)
+                    * (1.0 / (1.0 - y)
+                        + coefficient * x * (-0.5 * logarithm).tanh())
+            }),
+            data.len(),
+        )
+    };
+    let limiting_nll = -compensated_mean(
+        data.iter()
+            .map(|&x| std::f64::consts::LN_2 - x - 2.0 * (-x).exp().ln_1p()),
+        data.len(),
+    );
+    let likelihood = |c: f64| {
+        let distribution = crate::GenHalfLogistic { c };
+        -compensated_mean(data.iter().map(|&x| distribution.logpdf(x)), data.len())
+    };
+    let mut best = if maximum == 1.0 {
+        let nll = likelihood(1.0);
+        (nll.is_finite() && nll < limiting_nll).then_some((1.0, nll))
+    } else {
+        None
+    };
+    for fraction in [0.05, 0.25, 0.5, 0.8, 0.95] {
+        let Ok(fitted) = fit_mle(
+            data,
+            &[MleParameter::Bounded {
+                initial: fraction * upper,
+                lower: 0.0,
+                upper,
+            }],
+            |p| (p[0] > 0.0).then_some(crate::GenHalfLogistic { c: p[0] }),
+            MleOptions {
+                parameter_tolerance: 1.0e-11 * upper,
+                likelihood_tolerance: 1.0e-12,
+                ..MleOptions::default()
+            },
+        ) else {
+            continue;
+        };
+        let c = fitted.distribution.c;
+        let mut lower = 0.999 * c;
+        let mut higher = c + (upper - c) * 0.001;
+        for _ in 0..64 {
+            if score(lower) > 0.0 && score(higher) < 0.0 {
+                break;
+            }
+            lower *= 0.5;
+            higher += 0.5 * (upper - higher);
+        }
+        let Some(c) = polish_shape_maximum(lower, higher, score) else {
+            continue;
+        };
+        if !c.is_finite() || c <= 0.0 {
+            continue;
+        }
+        let nll = likelihood(c);
+        if nll.is_finite()
+            && nll < limiting_nll
+            && best.is_none_or(|(_, old)| nll < old)
+        {
+            best = Some((c, nll));
+        }
+    }
+    best.map(|(c, _)| c).ok_or_else(|| {
+        FitError::NonConvergent(
+            "GenHalfLogistic MLE found no positive-shape maximum above the half-logistic limit".into(),
+        )
+    })
+}
+
 /// psi(a + 1/2) - psi(a), evaluated without subtracting nearly equal
 /// digammas for concentrated symmetric beta distributions. Shift to a >= 16
 /// by recurrence, then use the Bernoulli expansion through a^-12.
