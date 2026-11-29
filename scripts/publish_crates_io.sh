@@ -171,7 +171,10 @@ check_registry_version() {
   local ver="$2"
   local url="https://crates.io/api/v1/crates/${crate}/${ver}"
   local resp http_code body
-  resp="$(curl -sS -w $'\n%{http_code}' "$url" || true)"
+  # crates.io answers 403 to curl's default User-Agent; its data access policy
+  # asks clients to identify themselves.
+  resp="$(curl -sS -A "frankenscipy-publish-script (https://github.com/Dicklesworthstone/frankenscipy)" \
+    -w $'\n%{http_code}' "$url" || true)"
   http_code="${resp##*$'\n'}"
   body="${resp%$'\n'*}"
   if [ "$http_code" = "404" ]; then
