@@ -8701,15 +8701,17 @@ type KrylovPreconditioner<'a> = dyn Fn(&[f64]) -> SparseResult<Vec<f64>> + 'a;
 /// shared by LSMR and expm_multiply. A zero scalar then means cancellation,
 /// not that every nonzero product rounded to zero.
 fn cg_dot(left: &[f64], right: &[f64]) -> ScaledValue {
-    let mut sum = 0.0;
-    let mut ordinary = true;
-    for (&x, &y) in left.iter().zip(right) {
-        let product = x * y;
-        ordinary &= product.is_normal() || x == 0.0 || y == 0.0;
-        sum += product;
-        ordinary &= sum.is_finite();
-    }
-    if ordinary {
+    // The products are checked in a separate branch-free pass, which vectorizes;
+    // the sum keeps its sequential order. A non-finite partial sum stays
+    // non-finite, so checking the final sum is the same as checking every one.
+    let products_ordinary = left.iter().zip(right).fold(true, |ordinary, (&x, &y)| {
+        ordinary & (normal_f64(x * y) | (x == 0.0) | (y == 0.0))
+    });
+    let sum = left
+        .iter()
+        .zip(right)
+        .fold(0.0, |sum, (&x, &y)| sum + x * y);
+    if products_ordinary && sum.is_finite() {
         ScaledValue::from_f64(sum)
     } else {
         left.iter()
@@ -8729,6 +8731,13 @@ fn cg_within_tolerance(norm: ScaledValue, rhs_norm: ScaledValue, tolerance: f64)
     norm.mantissa == 0.0 || !rhs_norm.mul(ScaledValue::from_f64(tolerance)).abs_le(norm)
 }
 
+/// Whether every entry is finite, as a branch-free fold that vectorizes.
+fn all_finite(values: &[f64]) -> bool {
+    values
+        .iter()
+        .fold(true, |finite, value| finite & (value.abs() <= f64::MAX))
+}
+
 /// Do not let a partial user product inherit a previous iteration's entries.
 fn checked_krylov_matvec(a: &dyn LinearOperator, x: &[f64], out: &mut [f64]) -> SparseResult<()> {
     let expected = Shape2D::new(out.len(), x.len());
@@ -8737,7 +8746,7 @@ fn checked_krylov_matvec(a: &dyn LinearOperator, x: &[f64], out: &mut [f64]) -> 
             message: "Krylov operator changed shape during the solve".to_string(),
         });
     }
-    if x.iter().any(|value| !value.is_finite()) {
+    if !all_finite(x) {
         return Err(SparseError::NonFiniteInput {
             message: "Krylov iterate or search direction is not finite".to_string(),
         });
@@ -8751,7 +8760,7 @@ fn checked_krylov_matvec(a: &dyn LinearOperator, x: &[f64], out: &mut [f64]) -> 
             message: "Krylov operator changed shape while applying a product".to_string(),
         });
     }
-    if out.iter().any(|value| !value.is_finite()) {
+    if !all_finite(out) {
         return Err(SparseError::NonFiniteInput {
             message: "Krylov operator returned a non-finite or incomplete product".to_string(),
         });
@@ -11737,6 +11746,139 @@ fn minres_scalar(value: ScaledValue) -> SparseResult<f64> {
     })
 }
 
+/// `f64::is_normal` as two comparisons, so loops that combine it with `&` vectorize.
+// A non-short-circuit `&`, unlike `RangeInclusive::contains`, keeps this branch-free.
+#[allow(clippy::manual_range_contains)]
+#[inline]
+fn normal_f64(value: f64) -> bool {
+    let magnitude = value.abs();
+    (magnitude >= f64::MIN_POSITIVE) & (magnitude <= f64::MAX)
+}
+
+/// `base[i] = cg_add_scaled(base[i], coefficient, values[i])` for every entry, in
+/// order, with the same results and errors. When every entry takes
+/// [`cg_add_scaled`]'s plain-arithmetic path, a branch-free check and a plain
+/// update replace the per-entry calls.
+fn cg_axpy_scaled(base: &mut [f64], coefficient: ScaledValue, values: &[f64]) -> SparseResult<()> {
+    if let Some(factor) = coefficient.to_f64() {
+        let zero_coefficient = coefficient.mantissa == 0.0;
+        let ordinary = base
+            .iter()
+            .zip(values)
+            .fold(true, |ordinary, (&entry, &value)| {
+                let product = factor * value;
+                ordinary
+                    & ((entry + product).abs() <= f64::MAX)
+                    & (normal_f64(product) | zero_coefficient | (value == 0.0))
+            });
+        if ordinary {
+            for (entry, &value) in base.iter_mut().zip(values) {
+                *entry += factor * value;
+            }
+            return Ok(());
+        }
+    }
+    for (entry, &value) in base.iter_mut().zip(values) {
+        *entry = cg_add_scaled(*entry, coefficient, value)?;
+    }
+    Ok(())
+}
+
+/// One MINRES direction and iterate update:
+/// `next_w = (v - old_epsln*w2 - delta*w) / gamma`, then `x += phi*next_w`.
+///
+/// The result, including which error comes first, is that of the entry-by-entry
+/// update: [`ScaledValue`] arithmetic for `next_w[i]`, then [`cg_add_scaled`] for
+/// `x[i]`. Where every intermediate is a normal f64, ScaledValue's `mul`, `add`
+/// and `div` round exactly like f64 arithmetic (each is one rounding of the
+/// exact result, and power-of-two scaling is exact in the normal range), so
+/// plain arithmetic gives the same bits. It runs over the whole vector first,
+/// branch-free; only entries with a zero, subnormal or out-of-range
+/// intermediate are recomputed.
+#[allow(clippy::too_many_arguments)]
+fn minres_update_direction(
+    v: &[f64],
+    w2: &[f64],
+    w: &[f64],
+    next_w: &mut [f64],
+    x: &mut [f64],
+    old_epsln: f64,
+    delta: f64,
+    gamma: f64,
+    phi: f64,
+) -> SparseResult<()> {
+    let plain = |vi: f64, w2i: f64, wi: f64| {
+        let first = -old_epsln * w2i;
+        let partial = vi + first;
+        let second = -delta * wi;
+        let numerator = partial + second;
+        let quotient = numerator / gamma;
+        let ordinary = normal_f64(first)
+            & normal_f64(partial)
+            & normal_f64(second)
+            & normal_f64(numerator)
+            & normal_f64(quotient);
+        (quotient, ordinary)
+    };
+    let phi_scaled = ScaledValue::from_f64(phi);
+    let update_x = |xi: f64, wi: f64| -> SparseResult<f64> {
+        let product = phi * wi;
+        let sum = xi + product;
+        if sum.is_finite() && (product.is_normal() || phi == 0.0 || wi == 0.0) {
+            Ok(sum)
+        } else {
+            cg_add_scaled(xi, phi_scaled, wi)
+        }
+    };
+
+    let mut ordinary = true;
+    for (((slot, &vi), &w2i), &wi) in next_w.iter_mut().zip(v).zip(w2).zip(w) {
+        let (quotient, entry_ordinary) = plain(vi, w2i, wi);
+        *slot = quotient;
+        ordinary &= entry_ordinary;
+    }
+    if !ordinary {
+        for index in 0..v.len() {
+            if plain(v[index], w2[index], w[index]).1 {
+                continue;
+            }
+            let numerator = ScaledValue::from_f64(v[index])
+                .add(ScaledValue::from_f64(-old_epsln).mul(ScaledValue::from_f64(w2[index])))
+                .add(ScaledValue::from_f64(-delta).mul(ScaledValue::from_f64(w[index])));
+            match minres_scalar(numerator.div(ScaledValue::from_f64(gamma))) {
+                Ok(value) => next_w[index] = value,
+                Err(error) => {
+                    // Entry by entry, the x updates of the earlier entries come first.
+                    for earlier in 0..index {
+                        update_x(x[earlier], next_w[earlier])?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    let x_ordinary = x
+        .iter()
+        .zip(next_w.iter())
+        .fold(true, |ordinary, (&xi, &wi)| {
+            let product = phi * wi;
+            ordinary
+                & ((xi + product).abs() <= f64::MAX)
+                & (normal_f64(product) | (phi == 0.0) | (wi == 0.0))
+        });
+    if x_ordinary {
+        for (xi, &wi) in x.iter_mut().zip(next_w.iter()) {
+            *xi += phi * wi;
+        }
+    } else {
+        for (xi, &wi) in x.iter_mut().zip(next_w.iter()) {
+            *xi = update_x(*xi, wi)?;
+        }
+    }
+    Ok(())
+}
+
 fn minres_matvec(
     a: &dyn LinearOperator,
     shift: f64,
@@ -11745,10 +11887,7 @@ fn minres_matvec(
 ) -> SparseResult<()> {
     checked_krylov_matvec(a, x, out)?;
     if shift != 0.0 {
-        let shift = ScaledValue::from_f64(-shift);
-        for (entry, &xi) in out.iter_mut().zip(x) {
-            *entry = cg_add_scaled(*entry, shift, xi)?;
-        }
+        cg_axpy_scaled(out, ScaledValue::from_f64(-shift), x)?;
     }
     Ok(())
 }
@@ -11933,15 +12072,11 @@ pub fn minres_with_options(
         minres_matvec(a, options.shift, &v, &mut lanczos)?;
         if iteration > 0 {
             let scale = ScaledValue::from_f64(-beta).div(ScaledValue::from_f64(old_beta));
-            for (entry, &previous) in lanczos.iter_mut().zip(&r1) {
-                *entry = cg_add_scaled(*entry, scale, previous)?;
-            }
+            cg_axpy_scaled(&mut lanczos, scale, &r1)?;
         }
         let alpha = minres_scalar(cg_dot(&v, &lanczos))?;
         let scale = ScaledValue::from_f64(-alpha).div(ScaledValue::from_f64(beta));
-        for (entry, &previous) in lanczos.iter_mut().zip(&r2) {
-            *entry = cg_add_scaled(*entry, scale, previous)?;
-        }
+        cg_axpy_scaled(&mut lanczos, scale, &r2)?;
         std::mem::swap(&mut r1, &mut r2);
         std::mem::swap(&mut r2, &mut lanczos);
         old_beta = beta;
@@ -11974,13 +12109,17 @@ pub fn minres_with_options(
         sn = beta / gamma;
         let phi = cs * phibar;
         phibar *= sn;
-        for index in 0..n {
-            let numerator = ScaledValue::from_f64(v[index])
-                .add(ScaledValue::from_f64(-old_epsln).mul(ScaledValue::from_f64(w2[index])))
-                .add(ScaledValue::from_f64(-delta).mul(ScaledValue::from_f64(w[index])));
-            next_w[index] = minres_scalar(numerator.div(ScaledValue::from_f64(gamma)))?;
-            x[index] = cg_add_scaled(x[index], ScaledValue::from_f64(phi), next_w[index])?;
-        }
+        minres_update_direction(
+            &v,
+            &w2,
+            &w,
+            &mut next_w,
+            &mut x,
+            old_epsln,
+            delta,
+            gamma,
+            phi,
+        )?;
         std::mem::swap(&mut w2, &mut w);
         std::mem::swap(&mut w, &mut next_w);
         completed = iteration + 1;
@@ -12325,6 +12464,225 @@ mod minres_options_tests {
         )
         .unwrap_err();
         assert!(matches!(error, SparseError::Unsupported { .. }));
+    }
+
+    /// Zeros, subnormals, the range ends and pseudo-random normals over 120 binades.
+    fn update_samples() -> Vec<f64> {
+        let mut values = vec![
+            0.0,
+            -0.0,
+            5e-324,
+            -3e-320,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1e-300,
+            -1e-200,
+            1e-160,
+            0.75,
+            -1.0,
+            1.0 + f64::EPSILON,
+            3.0,
+            -1e8,
+            1e150,
+            -1e200,
+            1e300,
+            f64::MAX / 4.0,
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mantissa = 1.0 + (state >> 12) as f64 / (1_u64 << 52) as f64;
+            let exponent = ((state >> 3) % 120) as i32 - 60;
+            let sign = if state & 1 == 0 { 1.0 } else { -1.0 };
+            values.push(sign * mantissa * 2_f64.powi(exponent));
+        }
+        values
+    }
+
+    fn rotated(values: &[f64], step: usize, offset: usize) -> Vec<f64> {
+        (0..values.len())
+            .map(|index| values[(index * step + offset) % values.len()])
+            .collect()
+    }
+
+    fn error_text<T>(result: &SparseResult<T>) -> Option<String> {
+        result.as_ref().err().map(|error| format!("{error:?}"))
+    }
+
+    fn assert_same_bits(actual: &[f64], expected: &[f64], context: &str) {
+        for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{context} entry {index}: {a:e} != {e:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn minres_update_direction_matches_the_scaled_recurrence_bit_for_bit() {
+        let v = update_samples();
+        let w2 = rotated(&v, 7, 3);
+        let w = rotated(&v, 13, 5);
+        let x0 = rotated(&v, 17, 11);
+        let coefficients = [0.0, 1e-300, 0.37, -2.5, 1e12, -1e250];
+        let mut compared = 0_usize;
+        for &old_epsln in &coefficients {
+            for &delta in &coefficients {
+                for &gamma in &[f64::EPSILON, 0.5, 3.0, 1e200] {
+                    for &phi in &coefficients {
+                        // The per-entry exponent-retaining update this helper replaced.
+                        let mut x_expected = x0.clone();
+                        let mut w_expected = vec![0.0; v.len()];
+                        let expected = (0..v.len()).try_for_each(|index| {
+                            let numerator = ScaledValue::from_f64(v[index])
+                                .add(
+                                    ScaledValue::from_f64(-old_epsln)
+                                        .mul(ScaledValue::from_f64(w2[index])),
+                                )
+                                .add(
+                                    ScaledValue::from_f64(-delta)
+                                        .mul(ScaledValue::from_f64(w[index])),
+                                );
+                            w_expected[index] =
+                                minres_scalar(numerator.div(ScaledValue::from_f64(gamma)))?;
+                            x_expected[index] = cg_add_scaled(
+                                x_expected[index],
+                                ScaledValue::from_f64(phi),
+                                w_expected[index],
+                            )?;
+                            Ok::<(), SparseError>(())
+                        });
+                        let mut x_actual = x0.clone();
+                        let mut w_actual = vec![0.0; v.len()];
+                        let actual = minres_update_direction(
+                            &v,
+                            &w2,
+                            &w,
+                            &mut w_actual,
+                            &mut x_actual,
+                            old_epsln,
+                            delta,
+                            gamma,
+                            phi,
+                        );
+                        let context = format!("{old_epsln:e} {delta:e} {gamma:e} {phi:e}");
+                        assert_eq!(error_text(&actual), error_text(&expected), "{context}");
+                        if actual.is_ok() {
+                            assert_same_bits(&w_actual, &w_expected, &context);
+                            assert_same_bits(&x_actual, &x_expected, &context);
+                            compared += v.len();
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "only {compared} entries compared");
+    }
+
+    #[test]
+    fn minres_update_direction_reports_the_first_error_in_entry_order() {
+        // Entry 0's next_w is finite but its x update overflows; entry 1's next_w
+        // overflows. Entry by entry, the x[0] error comes first.
+        let mut next_w = [0.0; 2];
+        let mut x = [0.0; 2];
+        let error = minres_update_direction(
+            &[1e300, 0.0],
+            &[1.0, 1e200],
+            &[1.0, 1.0],
+            &mut next_w,
+            &mut x,
+            -1e250,
+            0.0,
+            0.5,
+            1e10,
+        )
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("CG recurrence"), "{error:?}");
+    }
+
+    #[test]
+    fn cg_dot_checks_only_the_final_partial_sum_with_the_same_result() {
+        // The previous loop, which checked every partial sum and short-circuited.
+        fn reference(left: &[f64], right: &[f64]) -> ScaledValue {
+            let mut sum = 0.0;
+            let mut ordinary = true;
+            for (&x, &y) in left.iter().zip(right) {
+                let product = x * y;
+                ordinary &= product.is_normal() || x == 0.0 || y == 0.0;
+                sum += product;
+                ordinary &= sum.is_finite();
+            }
+            if ordinary {
+                ScaledValue::from_f64(sum)
+            } else {
+                left.iter()
+                    .zip(right)
+                    .fold(ScaledValue::default(), |sum, (&x, &y)| {
+                        sum.add(ScaledValue::from_f64(x).mul(ScaledValue::from_f64(y)))
+                    })
+            }
+        }
+        let values = update_samples();
+        for (step, offset) in [(1, 0), (3, 1), (7, 3), (13, 5), (17, 11)] {
+            let other = rotated(&values, step, offset);
+            for length in [0, 1, 2, 9, 18, values.len()] {
+                let (left, right) = (&values[..length], &other[..length]);
+                let (actual, expected) = (cg_dot(left, right), reference(left, right));
+                assert_eq!(
+                    (actual.mantissa.to_bits(), actual.exponent),
+                    (expected.mantissa.to_bits(), expected.exponent),
+                    "step={step} offset={offset} length={length}"
+                );
+            }
+        }
+        // A partial sum that overflows and then meets an opposite infinity.
+        let left = [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX];
+        let right = [1.0; 4];
+        let (actual, expected) = (cg_dot(&left, &right), reference(&left, &right));
+        assert_eq!(
+            (actual.mantissa.to_bits(), actual.exponent),
+            (expected.mantissa.to_bits(), expected.exponent)
+        );
+    }
+
+    #[test]
+    fn cg_axpy_scaled_matches_cg_add_scaled_bit_for_bit() {
+        let values = update_samples();
+        let base = rotated(&values, 5, 1);
+        let huge = ScaledValue::from_f64(1e300).mul(ScaledValue::from_f64(1e300));
+        let tiny = ScaledValue::from_f64(1e-300).mul(ScaledValue::from_f64(1e-300));
+        for coefficient in [
+            ScaledValue::from_f64(0.0),
+            ScaledValue::from_f64(-0.3),
+            ScaledValue::from_f64(1e-310),
+            ScaledValue::from_f64(1e300),
+            huge,
+            tiny,
+        ] {
+            let mut expected = base.clone();
+            let expected_result =
+                expected
+                    .iter_mut()
+                    .zip(&values)
+                    .try_for_each(|(entry, &value)| {
+                        *entry = cg_add_scaled(*entry, coefficient, value)?;
+                        Ok::<(), SparseError>(())
+                    });
+            let mut actual = base.clone();
+            let actual_result = cg_axpy_scaled(&mut actual, coefficient, &values);
+            let context = format!("{:e} * 2^{}", coefficient.mantissa, coefficient.exponent);
+            assert_eq!(
+                error_text(&actual_result),
+                error_text(&expected_result),
+                "{context}"
+            );
+            if actual_result.is_ok() {
+                assert_same_bits(&actual, &expected, &context);
+            }
+        }
     }
 }
 
