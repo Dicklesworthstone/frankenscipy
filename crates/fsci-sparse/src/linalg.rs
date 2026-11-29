@@ -11662,74 +11662,250 @@ fn csr_transpose(a: &CsrMatrix) -> CsrMatrix {
 // MINRES — Minimum Residual Method
 // ══════════════════════════════════════════════════════════════════════
 
-/// MINRES solver for symmetric (possibly indefinite) sparse linear systems.
+/// Controls for [`minres_with_options`].
 ///
-/// Solves Ax = b where A is symmetric but may have negative eigenvalues.
-/// Uses the Lanczos process to reduce to a tridiagonal system, then applies
-/// Givens rotations for the QR factorization of the tridiagonal matrix.
-/// Matches `scipy.sparse.linalg.minres(A, b)`. `A` may be any symmetric [`LinearOperator`].
+/// The inverse preconditioner has SciPy's `M` convention: applying it to a
+/// residual approximates solving with the system matrix. It must be a fixed,
+/// symmetric positive-definite operator, even when `A - shift*I` is indefinite.
+/// MINRES retains only a few vectors and never materializes either operator.
+#[derive(Clone, Copy)]
+pub struct MinresOptions<'a> {
+    /// Relative true-residual tolerance, iteration budget and runtime mode.
+    pub iterative: IterativeSolveOptions,
+    /// Solve `(A - shift*I) x = b`. Must be finite; the default is zero.
+    pub shift: f64,
+    /// A caller-supplied inverse preconditioner, or identity when absent.
+    pub preconditioner: Option<&'a dyn LinearOperator>,
+    /// Perform sampled symmetry checks before iterating (SciPy's `check`).
+    /// These can detect a nonsymmetric operator without probing its entries;
+    /// passing the checks is not a proof of symmetry on every vector.
+    /// Positive preconditioner curvature is checked on every visited vector
+    /// regardless of this flag.
+    pub check_symmetry: bool,
+}
+
+impl Default for MinresOptions<'_> {
+    fn default() -> Self {
+        Self {
+            iterative: IterativeSolveOptions::default(),
+            shift: 0.0,
+            preconditioner: None,
+            check_symmetry: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for MinresOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MinresOptions")
+            .field("iterative", &self.iterative)
+            .field("shift", &self.shift)
+            .field(
+                "preconditioner",
+                &self.preconditioner.map(LinearOperator::shape),
+            )
+            .field("check_symmetry", &self.check_symmetry)
+            .finish()
+    }
+}
+
+/// MINRES for a symmetric, possibly indefinite, matrix or matrix-free operator.
+///
+/// Uses the short Lanczos/QR recurrence and verifies the final true residual.
+/// See [`minres_with_options`] for shifted systems and inverse preconditioning.
 pub fn minres(
     a: &dyn LinearOperator,
     b: &[f64],
     x0: Option<&[f64]>,
     options: IterativeSolveOptions,
 ) -> SparseResult<IterativeSolveResult> {
-    let shape = a.shape();
-    if !shape.is_square() {
-        return Err(SparseError::InvalidShape {
-            message: "MINRES requires a square matrix".to_string(),
-        });
-    }
-    let n = shape.rows;
-    if b.len() != n {
-        return Err(SparseError::IncompatibleShape {
-            message: "rhs length must match matrix rows".to_string(),
-        });
-    }
-    validate_iterative_finite_inputs(a, b, x0, options)?;
+    minres_with_options(
+        a,
+        b,
+        x0,
+        MinresOptions {
+            iterative: options,
+            ..MinresOptions::default()
+        },
+    )
+}
 
-    let b_norm = vec_norm(b);
-    if rhs_is_zero(b_norm) {
+fn minres_scalar(value: ScaledValue) -> SparseResult<f64> {
+    value.to_f64().ok_or_else(|| SparseError::NonFiniteInput {
+        message: "MINRES recurrence is outside the finite floating-point range".to_string(),
+    })
+}
+
+fn minres_matvec(
+    a: &dyn LinearOperator,
+    shift: f64,
+    x: &[f64],
+    out: &mut [f64],
+) -> SparseResult<()> {
+    checked_krylov_matvec(a, x, out)?;
+    if shift != 0.0 {
+        let shift = ScaledValue::from_f64(-shift);
+        for (entry, &xi) in out.iter_mut().zip(x) {
+            *entry = cg_add_scaled(*entry, shift, xi)?;
+        }
+    }
+    Ok(())
+}
+
+fn minres_residual(
+    a: &dyn LinearOperator,
+    shift: f64,
+    b: &[f64],
+    x: &[f64],
+) -> SparseResult<Vec<f64>> {
+    let mut residual = vec![0.0; b.len()];
+    minres_matvec(a, shift, x, &mut residual)?;
+    for (entry, &rhs) in residual.iter_mut().zip(b) {
+        *entry = rhs - *entry;
+    }
+    ensure_finite(&residual)?;
+    Ok(residual)
+}
+
+/// The Lanczos norm is sqrt(rᵀ M r). A nonzero r mapped to zero is a
+/// singular preconditioner, not a solved system. Exponent-aware products
+/// avoid treating an underflowed rᵀ M r as that singular case.
+fn minres_precondition(
+    preconditioner: Option<&dyn LinearOperator>,
+    residual: &[f64],
+    output: &mut [f64],
+) -> SparseResult<f64> {
+    if let Some(operator) = preconditioner {
+        checked_krylov_matvec(operator, residual, output)?;
+    } else {
+        output.copy_from_slice(residual);
+    }
+    let squared = cg_dot(residual, output);
+    if squared.mantissa < 0.0
+        || (squared.mantissa == 0.0 && residual.iter().any(|&value| value != 0.0))
+    {
+        return Err(SparseError::InvalidArgument {
+            message: "MINRES requires a positive-definite inverse preconditioner".to_string(),
+        });
+    }
+    minres_scalar(squared.sqrt())
+}
+
+/// For a symmetric operator S, ||S q||² = qᵀ S²q. Normalize both probes
+/// before applying S and retain their removed scales in the dot products.
+fn minres_check_symmetry(operator: &dyn LinearOperator, probe: &[f64]) -> SparseResult<()> {
+    let magnitude = probe.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    if magnitude == 0.0 {
+        return Ok(());
+    }
+    let q: Vec<f64> = probe.iter().map(|value| value / magnitude).collect();
+    let mut image = vec![0.0; q.len()];
+    checked_krylov_matvec(operator, &q, &mut image)?;
+    let image_scale = image.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    if image_scale == 0.0 {
+        return Ok(());
+    }
+    let normalized: Vec<f64> = image.iter().map(|value| value / image_scale).collect();
+    let mut second = vec![0.0; q.len()];
+    checked_krylov_matvec(operator, &normalized, &mut second)?;
+    let left = cg_dot(&image, &image);
+    let right = cg_dot(&q, &second).mul(ScaledValue::from_f64(image_scale));
+    let difference = left.add(ScaledValue {
+        mantissa: -right.mantissa,
+        exponent: right.exponent,
+    });
+    let tolerance = left
+        .abs()
+        .add(right.abs())
+        .mul(ScaledValue::from_f64(f64::EPSILON.cbrt()));
+    if !difference.abs_le(tolerance) {
+        return Err(SparseError::InvalidArgument {
+            message: "MINRES operator failed the sampled symmetry check".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Solve `(A - shift*I) x = b` by preconditioned MINRES.
+///
+/// The Lanczos recurrence uses the inverse preconditioner's inner product,
+/// preserving symmetry without forming `M*A`. This supports symmetric
+/// indefinite and saddle-point systems with diagonal, block, or matrix-free
+/// SPD preconditioners. Initial and final residuals include the shift, including
+/// when a nonzero initial guess is supplied.
+///
+/// `converged` requires the actual, unpreconditioned residual to satisfy
+/// `||b - (A - shift*I)x|| / ||b|| <= iterative.tol`; a small preconditioned
+/// residual alone cannot certify success. This is the existing FrankenSciPy
+/// MINRES contract, stricter than SciPy's backward-error/least-squares stopping
+/// rules. An inconsistent singular system can therefore return non-convergence
+/// even when SciPy returns `info=0`. `iterations` counts completed Lanczos steps,
+/// including early breakdown, and zero RHS returns the zero solution.
+///
+/// # Errors
+/// Invalid dimensions, controls, a nonpositive preconditioner quadratic form,
+/// nonfinite or incomplete products, and operator failures are returned. An
+/// opaque operator must keep its shape fixed. Positive definiteness and symmetry
+/// are caller contracts; the visited-vector checks cannot certify them globally.
+pub fn minres_with_options(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    options: MinresOptions<'_>,
+) -> SparseResult<IterativeSolveResult> {
+    let iterative = options.iterative;
+    let mut x = preconditioned_krylov_start("MINRES", a, b, x0, iterative)?;
+    let n = b.len();
+    if !options.shift.is_finite() {
+        return Err(SparseError::InvalidArgument {
+            message: "MINRES shift must be finite".to_string(),
+        });
+    }
+    ensure_finite(b)?;
+    ensure_finite(&x)?;
+    if let Some(preconditioner) = options.preconditioner {
+        if preconditioner.shape() != a.shape() {
+            return Err(SparseError::IncompatibleShape {
+                message: "MINRES preconditioner must match the system's square shape".to_string(),
+            });
+        }
+        validate_iterative_finite_inputs(preconditioner, b, x0, iterative)?;
+    }
+    let b_norm = cg_dot(b, b).sqrt();
+    if b_norm.mantissa == 0.0 {
         return Ok(IterativeSolveResult {
             solution: vec![0.0; n],
-            // status: ‖b‖ = 0 (rhs_is_zero), so x = 0 solves exactly
+            // status: the scaled norm is exactly zero, so the RHS is identically zero
             converged: true,
             iterations: 0,
             residual_norm: 0.0,
         });
     }
 
-    let mut x = match x0 {
-        Some(initial) => {
-            if initial.len() != n {
-                return Err(SparseError::IncompatibleShape {
-                    message: "initial guess length must match matrix rows".to_string(),
-                });
-            }
-            initial.to_vec()
-        }
-        None => vec![0.0; n],
-    };
-
-    let mut ax = vec![0.0; n];
-    a.matvec_into(&x, &mut ax)?;
-    let mut r1: Vec<f64> = b.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
-    let beta1 = vec_norm(&r1);
-    if beta1 / b_norm <= options.tol {
+    let mut r1 = minres_residual(a, options.shift, b, &x)?;
+    let initial_norm = cg_dot(&r1, &r1).sqrt();
+    let max_iter = iterative.max_iter.unwrap_or_else(|| n.saturating_mul(10));
+    let within_tolerance =
+        |norm: ScaledValue| norm.abs_le(b_norm.mul(ScaledValue::from_f64(iterative.tol)));
+    if within_tolerance(initial_norm) || max_iter == 0 {
         return Ok(IterativeSolveResult {
             solution: x,
-            // status: initial guess already solves: ‖b − Ax0‖/‖b‖ ≤ tol
-            converged: true,
+            converged: within_tolerance(initial_norm),
             iterations: 0,
-            residual_norm: beta1 / b_norm,
+            residual_norm: cg_relative_norm(initial_norm, b_norm),
         });
     }
 
-    // Paige-Saunders MINRES.  The three-term Lanczos recurrence and the
-    // short-recurrence QR update retain O(n) storage, unlike the restarted
-    // GMRES delegate this routine previously used.
-    let max_iter = options.max_iter.unwrap_or(n * 10);
     let mut r2 = r1.clone();
+    let mut preconditioned = vec![0.0; n];
+    let beta1 = minres_precondition(options.preconditioner, &r2, &mut preconditioned)?;
+    if options.check_symmetry {
+        minres_check_symmetry(a, &preconditioned)?;
+        if let Some(preconditioner) = options.preconditioner {
+            minres_check_symmetry(preconditioner, &r2)?;
+        }
+    }
     let mut beta = beta1;
     let mut old_beta = 0.0;
     let mut dbar = 0.0;
@@ -11739,95 +11915,417 @@ pub fn minres(
     let mut sn = 0.0;
     let mut w = vec![0.0; n];
     let mut w2 = vec![0.0; n];
+    let mut next_w = vec![0.0; n];
+    let mut v = vec![0.0; n];
     let mut lanczos = vec![0.0; n];
+    let mut completed = 0;
+    let mut lanczos_scale = 0.0_f64;
+    let mut rotation_clamped = false;
 
     for iteration in 0..max_iter {
-        if beta <= f64::MIN_POSITIVE {
+        if beta == 0.0 {
             break;
         }
-
-        let inv_beta = 1.0 / beta;
-        let v: Vec<f64> = r2.iter().map(|entry| entry * inv_beta).collect();
-        a.matvec_into(&v, &mut lanczos)?;
+        // Direct division retains subnormal residuals whose reciprocal overflows.
+        for (entry, &zi) in v.iter_mut().zip(&preconditioned) {
+            *entry = zi / beta;
+        }
+        minres_matvec(a, options.shift, &v, &mut lanczos)?;
         if iteration > 0 {
-            let scale = beta / old_beta;
-            for (entry, previous) in lanczos.iter_mut().zip(&r1) {
-                *entry -= scale * previous;
+            let scale = ScaledValue::from_f64(-beta).div(ScaledValue::from_f64(old_beta));
+            for (entry, &previous) in lanczos.iter_mut().zip(&r1) {
+                *entry = cg_add_scaled(*entry, scale, previous)?;
             }
         }
-
-        let alpha = dot_product(&v, &lanczos);
-        let inv_previous_beta = 1.0 / beta;
-        for (entry, previous) in lanczos.iter_mut().zip(&r2) {
-            *entry -= alpha * inv_previous_beta * previous;
+        let alpha = minres_scalar(cg_dot(&v, &lanczos))?;
+        let scale = ScaledValue::from_f64(-alpha).div(ScaledValue::from_f64(beta));
+        for (entry, &previous) in lanczos.iter_mut().zip(&r2) {
+            *entry = cg_add_scaled(*entry, scale, previous)?;
         }
-
-        let previous_r1 = std::mem::replace(&mut r1, r2);
-        r2 = std::mem::replace(&mut lanczos, previous_r1);
+        std::mem::swap(&mut r1, &mut r2);
+        std::mem::swap(&mut r2, &mut lanczos);
         old_beta = beta;
-        beta = vec_norm(&r2);
+        beta = minres_precondition(options.preconditioner, &r2, &mut preconditioned)?;
 
         let old_epsln = epsln;
-        let delta = cs * dbar + sn * alpha;
-        let gbar = sn * dbar - cs * alpha;
+        let delta = minres_scalar(
+            ScaledValue::from_f64(cs)
+                .mul(ScaledValue::from_f64(dbar))
+                .add(ScaledValue::from_f64(sn).mul(ScaledValue::from_f64(alpha))),
+        )?;
+        let gbar = minres_scalar(
+            ScaledValue::from_f64(sn)
+                .mul(ScaledValue::from_f64(dbar))
+                .add(ScaledValue::from_f64(-cs).mul(ScaledValue::from_f64(alpha))),
+        )?;
         epsln = sn * beta;
         dbar = -cs * beta;
-        // This absolute floor is PARITY, not an oversight, and it is why the
-        // routine gives up below a matrix scale of about 2^-53: SciPy's minres
-        // clamps the identical quantity the identical way (`gamma = max(gamma,
-        // eps)`, _isolve/minres.py). Measured live on scipy 1.17.1, both fail
-        // together and by the same amount — at A·2^-54 SciPy returns relative
-        // residual 7.392e-1 and we return 7.394e-1, at 2^-60 both return
-        // 9.999e-1 — so `minres_tracks_the_incumbent_across_the_scaling_
-        // crossover` pins it rather than fixing it (frankenscipy-pfet9 item 3).
-        // Making it relative here would be an improvement over the incumbent,
-        // which is a different decision from a conformance fix and needs its own
-        // bead: SciPy reports info=0 on those iterates, we report converged=false.
-        let gamma = gbar.hypot(beta).max(f64::EPSILON);
+        // Retain the incumbent's gamma floor (frankenscipy-pfet9). Any
+        // optimistic residual caused by it must still pass the true-residual test.
+        let unbounded_gamma = gbar.hypot(beta);
+        rotation_clamped |= unbounded_gamma < f64::EPSILON;
+        let gamma = unbounded_gamma.max(f64::EPSILON);
+        if !gamma.is_finite() {
+            return Err(SparseError::NonFiniteInput {
+                message: "MINRES rotation exceeds the floating-point range".to_string(),
+            });
+        }
         cs = gbar / gamma;
         sn = beta / gamma;
         let phi = cs * phibar;
         phibar *= sn;
-
-        let mut next_w = vec![0.0; n];
         for index in 0..n {
-            next_w[index] = (v[index] - old_epsln * w2[index] - delta * w[index]) / gamma;
-            x[index] += phi * next_w[index];
+            let numerator = ScaledValue::from_f64(v[index])
+                .add(ScaledValue::from_f64(-old_epsln).mul(ScaledValue::from_f64(w2[index])))
+                .add(ScaledValue::from_f64(-delta).mul(ScaledValue::from_f64(w[index])));
+            next_w[index] = minres_scalar(numerator.div(ScaledValue::from_f64(gamma)))?;
+            x[index] = cg_add_scaled(x[index], ScaledValue::from_f64(phi), next_w[index])?;
         }
-        w2 = w;
-        w = next_w;
+        std::mem::swap(&mut w2, &mut w);
+        std::mem::swap(&mut w, &mut next_w);
+        completed = iteration + 1;
 
-        let iterations = iteration + 1;
-        let estimated_residual = phibar.abs() / b_norm;
-        // β here is the Lanczos subdiagonal, which carries the units of ‖A‖ — so
-        // testing it against a bare `f64::EPSILON` asked whether the MATRIX was
-        // small, not whether the Krylov space was exhausted, and quit after one
-        // iteration on any system scaled below ~2^-51. SciPy's rule is relative
-        // (`if beta/beta1 <= 10*eps`, _isolve/minres.py) and that is the
-        // difference between the two in the one band where they disagree:
-        // measured live on scipy 1.17.1, at A·2^-52 SciPy solves to relative
-        // residual 7.271e-10 while this routine stopped at 1 iteration and
-        // 1.349e-1 (frankenscipy-pfet9 item 3).
-        if estimated_residual <= options.tol || beta / beta1 <= 10.0 * f64::EPSILON {
-            a.matvec_into(&x, &mut ax)?;
-            let residual_norm = vec_norm_diff(&ax, b) / b_norm;
-            return Ok(IterativeSolveResult {
-                solution: x,
-                converged: residual_norm <= options.tol,
-                iterations,
-                residual_norm,
-            });
+        lanczos_scale = lanczos_scale.max(alpha.abs()).max(beta);
+        // Compare Lanczos coefficients with the operator's scale, never the
+        // RHS scale: rescaling b must not truncate the Krylov space early.
+        let exhausted = beta == 0.0 || beta / lanczos_scale <= 10.0 * f64::EPSILON;
+        let estimated_small = if options.preconditioner.is_some() {
+            phibar.abs() / beta1 <= iterative.tol
+        } else {
+            within_tolerance(ScaledValue::from_f64(phibar.abs()))
+        };
+        if estimated_small || exhausted {
+            let residual = minres_residual(a, options.shift, b, &x)?;
+            let norm = cg_dot(&residual, &residual).sqrt();
+            if within_tolerance(norm) || exhausted || rotation_clamped {
+                return Ok(IterativeSolveResult {
+                    solution: x,
+                    converged: within_tolerance(norm),
+                    iterations: completed,
+                    residual_norm: cg_relative_norm(norm, b_norm),
+                });
+            }
         }
     }
 
-    a.matvec_into(&x, &mut ax)?;
-    let residual_norm = vec_norm_diff(&ax, b) / b_norm;
+    let residual = minres_residual(a, options.shift, b, &x)?;
+    let norm = cg_dot(&residual, &residual).sqrt();
     Ok(IterativeSolveResult {
         solution: x,
-        converged: residual_norm <= options.tol,
-        iterations: max_iter,
-        residual_norm,
+        converged: within_tolerance(norm),
+        iterations: completed,
+        residual_norm: cg_relative_norm(norm, b_norm),
     })
+}
+
+#[cfg(test)]
+mod minres_options_tests {
+    use super::*;
+    use crate::{DenseLinearOperator, FunctionOperator};
+    use std::cell::Cell;
+
+    fn options() -> MinresOptions<'static> {
+        MinresOptions {
+            iterative: IterativeSolveOptions {
+                tol: 1e-12,
+                max_iter: Some(100),
+                ..IterativeSolveOptions::default()
+            },
+            ..MinresOptions::default()
+        }
+    }
+
+    fn diagonal(values: &[f64]) -> FunctionOperator<'_> {
+        FunctionOperator::new(Shape2D::new(values.len(), values.len()), |x| {
+            Ok(values.iter().zip(x).map(|(a, x)| a * x).collect())
+        })
+    }
+
+    fn assert_solution(result: &IterativeSolveResult, expected: &[f64], scale: f64) {
+        assert!(result.converged, "{result:?}");
+        assert!(result.residual_norm <= 1e-12, "{result:?}");
+        for (&actual, &expected) in result.solution.iter().zip(expected) {
+            assert!(
+                ((actual - expected) / scale).abs() <= 1e-10,
+                "actual={actual:e}, expected={expected:e}; {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn minres_inverse_preconditioning_solves_a_graded_indefinite_system() {
+        let values = [1e-8_f64, -1e-4, 1.0, -1e4, 1e8];
+        let inverse: Vec<f64> = values.iter().map(|value| value.abs().recip()).collect();
+        let a = diagonal(&values);
+        let m = diagonal(&inverse);
+        let result = minres_with_options(
+            &a,
+            &values,
+            None,
+            MinresOptions {
+                preconditioner: Some(&m),
+                check_symmetry: true,
+                ..options()
+            },
+        )
+        .expect("SPD inverse preconditioner and indefinite system");
+        assert_solution(&result, &[1.0; 5], 1.0);
+        assert!(result.iterations <= 3, "M*A has only eigenvalues ±1");
+
+        let unpreconditioned = minres(&a, &values, None, options().iterative)
+            .expect("the unpreconditioned system is valid");
+        assert!(
+            unpreconditioned.iterations > result.iterations || !unpreconditioned.converged,
+            "the preconditioner must change the actual Lanczos solve"
+        );
+    }
+
+    #[test]
+    fn minres_shift_applies_to_warm_start_and_final_residuals() {
+        let a = diagonal(&[2.0, 4.0, 6.0]);
+        let m = diagonal(&[1.0, 1.0, 1.0 / 3.0]);
+        let opts = MinresOptions {
+            shift: 3.0,
+            preconditioner: Some(&m),
+            ..options()
+        };
+        let exact = [2.0, -1.0, 3.0];
+        let rhs = [-2.0, -1.0, 9.0];
+        let result = minres_with_options(&a, &rhs, Some(&exact), opts).unwrap();
+        assert_eq!(result.solution, exact);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.residual_norm, 0.0);
+        assert!(result.converged);
+
+        let result = minres_with_options(&a, &rhs, Some(&[1.0, 2.0, -3.0]), opts).unwrap();
+        assert_solution(&result, &exact, 1.0);
+        assert!(result.iterations <= 3);
+    }
+
+    #[test]
+    fn minres_block_preconditioning_preserves_a_saddle_point_solution() {
+        let rows = vec![
+            vec![2.0, 0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 3.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 4.0, 0.0, 1.0],
+            vec![1.0, 1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 1.0, 0.0, 0.0],
+        ];
+        let a = DenseLinearOperator::from_rows(&rows).unwrap();
+        let m = diagonal(&[0.5, 1.0 / 3.0, 0.25, 1.0, 1.0]);
+        let expected = [1.0, -2.0, 3.0, 4.0, -5.0];
+        let rhs = a.matvec(&expected).unwrap();
+        let result = minres_with_options(
+            &a,
+            &rhs,
+            None,
+            MinresOptions {
+                preconditioner: Some(&m),
+                check_symmetry: true,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_solution(&result, &expected, 1.0);
+        assert!(result.iterations <= 7);
+    }
+
+    #[test]
+    fn minres_rhs_scaling_does_not_end_the_lanczos_process_early() {
+        let a = diagonal(&[2.0, -3.0, 4.0]);
+        for scale in [1e-300, 1.0, 1e200] {
+            let rhs = [2.0 * scale, -6.0 * scale, 12.0 * scale];
+            let result = minres(&a, &rhs, None, options().iterative).unwrap();
+            assert_solution(&result, &[scale, 2.0 * scale, 3.0 * scale], scale);
+            assert_eq!(result.iterations, 3);
+        }
+    }
+
+    #[test]
+    fn minres_breakdown_and_zero_budget_report_completed_steps() {
+        let a = diagonal(&[1.0, 1.0]);
+        let result = minres_with_options(
+            &a,
+            &[1.0, 2.0],
+            None,
+            MinresOptions {
+                shift: 1.0,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert!(!result.converged);
+        assert_eq!(result.iterations, 1);
+        assert_eq!(result.residual_norm, 1.0);
+        assert_eq!(result.solution, vec![0.0, 0.0]);
+
+        let result = minres(
+            &a,
+            &[1.0, 2.0],
+            None,
+            IterativeSolveOptions {
+                max_iter: Some(0),
+                ..options().iterative
+            },
+        )
+        .unwrap();
+        assert!(!result.converged);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.residual_norm, 1.0);
+    }
+
+    #[test]
+    fn minres_validates_options_even_for_zero_rhs() {
+        let a = diagonal(&[1.0, 1.0]);
+        assert!(minres(&a, &[0.0; 2], Some(&[0.0]), options().iterative).is_err());
+        assert!(minres(&a, &[0.0; 2], Some(&[f64::NAN, 0.0]), options().iterative).is_err());
+        for shift in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                minres_with_options(&a, &[0.0; 2], None, MinresOptions { shift, ..options() })
+                    .is_err()
+            );
+        }
+        let m = diagonal(&[1.0]);
+        assert!(
+            minres_with_options(
+                &a,
+                &[0.0; 2],
+                None,
+                MinresOptions {
+                    preconditioner: Some(&m),
+                    ..options()
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn minres_rejects_indefinite_singular_and_nonsymmetric_preconditioners() {
+        let a = diagonal(&[2.0, 3.0]);
+        for inverse in [[-1.0, -1.0], [0.0, 0.0]] {
+            let m = diagonal(&inverse);
+            assert!(matches!(
+                minres_with_options(
+                    &a,
+                    &[1.0, 2.0],
+                    None,
+                    MinresOptions {
+                        preconditioner: Some(&m),
+                        ..options()
+                    },
+                ),
+                Err(SparseError::InvalidArgument { .. })
+            ));
+        }
+        let nonsymmetric =
+            DenseLinearOperator::from_rows(&[vec![1.0, 2.0], vec![0.0, 1.0]]).unwrap();
+        for (a, preconditioner) in [
+            (&nonsymmetric as &dyn LinearOperator, None),
+            (
+                &a as &dyn LinearOperator,
+                Some(&nonsymmetric as &dyn LinearOperator),
+            ),
+        ] {
+            assert!(matches!(
+                minres_with_options(
+                    a,
+                    &[1.0, 2.0],
+                    None,
+                    MinresOptions {
+                        preconditioner,
+                        check_symmetry: true,
+                        ..options()
+                    },
+                ),
+                Err(SparseError::InvalidArgument { .. })
+            ));
+        }
+    }
+
+    struct PoisonProduct {
+        calls: Cell<usize>,
+        poison_at: usize,
+        partial: bool,
+    }
+
+    impl LinearOperator for PoisonProduct {
+        fn shape(&self) -> Shape2D {
+            Shape2D::new(2, 2)
+        }
+
+        fn matvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
+            let call = self.calls.get() + 1;
+            self.calls.set(call);
+            if call == self.poison_at {
+                y[0] = x[0];
+                if !self.partial {
+                    y[1] = f64::NAN;
+                }
+            } else {
+                y.copy_from_slice(x);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn minres_checks_initial_iteration_and_final_operator_products() {
+        for poison_at in 1..=3 {
+            for partial in [false, true] {
+                let a = PoisonProduct {
+                    calls: Cell::new(0),
+                    poison_at,
+                    partial,
+                };
+                assert!(matches!(
+                    minres(&a, &[1.0, -2.0], None, options().iterative),
+                    Err(SparseError::NonFiniteInput { .. })
+                ));
+                assert_eq!(a.calls.get(), poison_at);
+            }
+        }
+    }
+
+    #[test]
+    fn minres_checks_preconditioner_products_and_propagates_errors() {
+        let a = diagonal(&[2.0, 3.0]);
+        for poison_at in 1..=2 {
+            let m = PoisonProduct {
+                calls: Cell::new(0),
+                poison_at,
+                partial: true,
+            };
+            assert!(matches!(
+                minres_with_options(
+                    &a,
+                    &[1.0, -2.0],
+                    None,
+                    MinresOptions {
+                        preconditioner: Some(&m),
+                        ..options()
+                    },
+                ),
+                Err(SparseError::NonFiniteInput { .. })
+            ));
+        }
+        let m = FunctionOperator::new(Shape2D::new(2, 2), |_| {
+            Err(SparseError::Unsupported {
+                feature: "preconditioner failure".to_string(),
+            })
+        });
+        let error = minres_with_options(
+            &a,
+            &[1.0, 2.0],
+            None,
+            MinresOptions {
+                preconditioner: Some(&m),
+                ..options()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, SparseError::Unsupported { .. }));
+    }
 }
 
 // ══════════════════════════════════════════════════════════════════════
