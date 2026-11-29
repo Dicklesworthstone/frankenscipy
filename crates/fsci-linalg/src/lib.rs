@@ -1011,8 +1011,64 @@ pub struct EigResult {
 pub struct EighResult {
     /// Real eigenvalues in ascending order.
     pub eigenvalues: Vec<f64>,
-    /// Orthogonal eigenvectors as columns (row-major storage).
+    /// Eigenvectors as columns (row-major storage). Standard problems use
+    /// Euclidean normalization; generalized problems use the metric in
+    /// [`GeneralizedEigenType`]. Empty when only eigenvalues were requested.
     pub eigenvectors: Vec<Vec<f64>>,
+}
+
+/// The three symmetric/Hermitian definite generalized eigenvalue problems.
+///
+/// The columns of `X` are eigenvectors. Here `H` denotes conjugate transpose,
+/// which is ordinary transpose for real input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GeneralizedEigenType {
+    /// `A*x = lambda*B*x`, with `Xᴴ*B*X = I` (SciPy `type=1`).
+    #[default]
+    Type1,
+    /// `A*B*x = lambda*x`, with `Xᴴ*B*X = I` (SciPy `type=2`).
+    Type2,
+    /// `B*A*x = lambda*x`, with `Xᴴ*B⁻¹*X = I` (SciPy `type=3`).
+    Type3,
+}
+
+/// Select from the ascending eigenvalues of a symmetric/Hermitian problem.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum EigenvalueSubset {
+    /// Return the whole spectrum.
+    #[default]
+    All,
+    /// Zero-based inclusive endpoints, as in [`eigh_subset`] and SciPy.
+    Index { start: usize, end: usize },
+    /// The interval `lower < lambda <= upper`. Infinite endpoints are accepted;
+    /// the endpoints must be strictly increasing and neither may be NaN.
+    Value { lower: f64, upper: f64 },
+}
+
+/// Options for [`eigh_generalized`] and [`complex::eigh_generalized`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeneralizedEighOptions {
+    /// Runtime mode and full-array finiteness checks.
+    pub decomposition: DecompOptions,
+    pub problem_type: GeneralizedEigenType,
+    /// Read the lower triangles when true (default), the upper triangles otherwise.
+    /// The unused triangles do not define the matrices.
+    pub lower: bool,
+    /// Return no eigenvectors and skip the generalized back-transformation.
+    pub eigvals_only: bool,
+    pub subset: EigenvalueSubset,
+}
+
+impl Default for GeneralizedEighOptions {
+    fn default() -> Self {
+        Self {
+            decomposition: DecompOptions::default(),
+            problem_type: GeneralizedEigenType::Type1,
+            lower: true,
+            eigvals_only: false,
+            subset: EigenvalueSubset::All,
+        }
+    }
 }
 
 /// Result of Schur decomposition.
@@ -10268,6 +10324,435 @@ pub fn eigvalsh(a: &[Vec<f64>], options: DecompOptions) -> Result<Vec<f64>, Lina
     });
 
     Ok(eigenvalues)
+}
+
+fn generalized_eigh_validate_subset(n: usize, subset: EigenvalueSubset) -> Result<(), LinalgError> {
+    match subset {
+        EigenvalueSubset::Index { start, end } if start > end || end >= n => {
+            Err(LinalgError::InvalidArgument {
+                detail: format!(
+                    "generalized eigh: ({start}, {end}) is not an inclusive index range for order {n}"
+                ),
+            })
+        }
+        EigenvalueSubset::Value { lower, upper }
+            if lower.is_nan() || upper.is_nan() || lower >= upper =>
+        {
+            Err(LinalgError::InvalidArgument {
+                detail: "generalized eigh: value bounds must satisfy lower < upper".into(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn generalized_eigh_range_error() -> LinalgError {
+    LinalgError::ConvergenceFailure {
+        detail:
+            "generalized eigh: a reduction or result is outside the finite floating-point range"
+                .into(),
+    }
+}
+
+// Homogeneous scaling keeps the reduction in range without discarding nonzero
+// entries of a matrix with an exceptionally wide dynamic range.
+fn generalized_eigh_matrix_scale(values: impl Iterator<Item = f64> + Clone) -> f64 {
+    let maximum = values.clone().map(f64::abs).fold(0.0, f64::max);
+    if maximum == 0.0 || values.clone().any(|x| x != 0.0 && x / maximum == 0.0) {
+        1.0
+    } else {
+        maximum
+    }
+}
+
+// Combine the positive scale factors before rounding to binary64. Forming
+// alpha * beta or alpha / beta first can lose a representable final eigenvalue.
+fn generalized_eigh_rescale(value: f64, numerators: &[f64], denominators: &[f64]) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    let (mut fraction, mut exponent) = jacobi_frexp(value);
+    for &scale in numerators {
+        let (part, power) = jacobi_frexp(scale);
+        fraction *= part;
+        exponent += power;
+    }
+    for &scale in denominators {
+        let (part, power) = jacobi_frexp(scale);
+        fraction /= part;
+        exponent -= power;
+    }
+    let (fraction, adjustment) = jacobi_frexp(fraction);
+    exponent += adjustment;
+    if exponent > 1024 {
+        return f64::INFINITY.copysign(fraction);
+    }
+    if exponent < -1074 {
+        return 0.0_f64.copysign(fraction);
+    }
+    let outer = exponent.clamp(-1022, 1023);
+    (fraction * 2.0_f64.powi(exponent - outer)) * 2.0_f64.powi(outer)
+}
+
+fn generalized_eigh_restore_value(
+    value: f64,
+    problem_type: GeneralizedEigenType,
+    a_scale: f64,
+    b_scale: f64,
+    reduced_scale: f64,
+) -> f64 {
+    match problem_type {
+        GeneralizedEigenType::Type1 => {
+            generalized_eigh_rescale(value, &[a_scale, reduced_scale], &[b_scale])
+        }
+        GeneralizedEigenType::Type2 | GeneralizedEigenType::Type3 => {
+            generalized_eigh_rescale(value, &[a_scale, b_scale, reduced_scale], &[])
+        }
+    }
+}
+
+fn generalized_eigh_reduced_bound(
+    value: f64,
+    problem_type: GeneralizedEigenType,
+    a_scale: f64,
+    b_scale: f64,
+    reduced_scale: f64,
+) -> f64 {
+    match problem_type {
+        GeneralizedEigenType::Type1 => {
+            generalized_eigh_rescale(value, &[b_scale], &[a_scale, reduced_scale])
+        }
+        GeneralizedEigenType::Type2 | GeneralizedEigenType::Type3 => {
+            generalized_eigh_rescale(value, &[], &[a_scale, b_scale, reduced_scale])
+        }
+    }
+}
+
+// Decide value selection before rejecting an unrepresentable restored value.
+// An overflowing eigenvalue outside finite bounds must not prevent a valid
+// requested subset. For underflow, preserve the sign of the nonzero value when
+// comparing with a zero endpoint; a requested eigenvalue still fails below.
+fn generalized_eigh_value_selected(restored: f64, reduced: f64, subset: EigenvalueSubset) -> bool {
+    let EigenvalueSubset::Value { lower, upper } = subset else {
+        return true;
+    };
+    if restored == f64::INFINITY {
+        upper == f64::INFINITY
+    } else if restored == f64::NEG_INFINITY {
+        lower == f64::NEG_INFINITY
+    } else if restored == 0.0 && reduced != 0.0 {
+        if reduced > 0.0 {
+            lower <= 0.0 && upper > 0.0
+        } else {
+            lower < 0.0 && upper >= 0.0
+        }
+    } else {
+        restored.is_nan() || (lower < restored && restored <= upper)
+    }
+}
+
+// Independent normalization can make a product underflow even when the final
+// physical eigenvalue would fit (for example opposite diagonal scales in A
+// and B). Do not silently replace such a contribution with zero. Ordinary
+// inputs need only the inexpensive minimum-magnitude check.
+fn generalized_eigh_matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, LinalgError> {
+    let minimum = |matrix: &[Vec<f64>]| {
+        matrix
+            .iter()
+            .flatten()
+            .map(|x| x.abs())
+            .filter(|&x| x != 0.0)
+            .fold(f64::INFINITY, f64::min)
+    };
+    if minimum(a) * minimum(b) == 0.0 {
+        for row in a {
+            for (k, &left) in row.iter().enumerate() {
+                if left != 0.0
+                    && b[k]
+                        .iter()
+                        .any(|&right| right != 0.0 && left * right == 0.0)
+                {
+                    return Err(generalized_eigh_range_error());
+                }
+            }
+        }
+    }
+    matmul(a, b)
+}
+
+// A skipped B scaling can leave very large Cholesky diagonals. Refuse a
+// reduction whose nonzero RHS contributions could disappear on division. This
+// is deliberately conservative: resolving every cancellation at these extreme
+// dynamic ranges would require a separately scaled triangular solver.
+fn generalized_eigh_check_triangular_range(
+    rhs: impl Iterator<Item = f64>,
+    diagonal: impl Iterator<Item = f64>,
+) -> Result<(), LinalgError> {
+    let largest = diagonal.map(f64::abs).fold(0.0, f64::max);
+    if largest > 1.0 && rhs.filter(|&x| x != 0.0).any(|x| x / largest == 0.0) {
+        return Err(generalized_eigh_range_error());
+    }
+    Ok(())
+}
+
+fn generalized_eigh_triangular_columns(
+    factor: &[Vec<f64>],
+    rhs: &[Vec<f64>],
+    trans: TriangularTranspose,
+) -> Result<Vec<Vec<f64>>, LinalgError> {
+    let n = factor.len();
+    generalized_eigh_check_triangular_range(
+        rhs.iter().flatten().copied(),
+        (0..n).map(|i| factor[i][i]),
+    )?;
+    let columns = rhs.first().map_or(0, Vec::len);
+    let mut result = vec![vec![0.0; columns]; n];
+    for column in 0..columns {
+        let b: Vec<f64> = rhs.iter().map(|row| row[column]).collect();
+        let x = solve_triangular_internal(factor, &b, trans, true, false)?.x;
+        for (row, value) in result.iter_mut().zip(x) {
+            row[column] = value;
+        }
+    }
+    if result.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(generalized_eigh_range_error());
+    }
+    Ok(result)
+}
+
+/// Solve a real symmetric definite generalized eigenvalue problem.
+///
+/// `b` must be positive definite. The default solves `A*x = lambda*B*x`;
+/// [`GeneralizedEigenType`] also supports `A*B*x = lambda*x` and
+/// `B*A*x = lambda*x`, with their corresponding `B` or inverse-`B`
+/// eigenvector normalization. Eigenvalues are returned in ascending order.
+///
+/// Only the selected triangles define `a` and `b`. When `check_finite` is
+/// enabled, or in hardened mode, the entire arrays are checked, including the
+/// unused triangles. Non-finite entries in the selected triangles are always
+/// rejected before entering a numerical kernel.
+///
+/// A Cholesky congruence reduces the pair to a symmetric standard problem,
+/// without forming an inverse or treating `B^-1*A` as symmetric. Index and value
+/// selections reuse the selected-spectrum kernels; eigenvalues-only calls skip
+/// the generalized eigenvector back-transformation. Homogeneous matrix scaling
+/// protects representable results from avoidable intermediate overflow.
+///
+/// # Errors
+///
+/// Returns shape and finiteness errors, an invalid argument for a non-positive
+/// definite `b` or an invalid subset, and [`LinalgError::ConvergenceFailure`] for
+/// an out-of-range reduction or result. Extremely wide dynamic ranges can be
+/// refused conservatively when a nonzero reduction contribution could underflow,
+/// even if the final physical eigenvalues would be representable.
+///
+/// # Examples
+///
+/// ```
+/// use fsci_linalg::{GeneralizedEighOptions, eigh_generalized};
+///
+/// let a = [vec![4.0, 1.0], vec![1.0, 3.0]];
+/// let b = [vec![2.0, 0.0], vec![0.0, 1.0]];
+/// let result = eigh_generalized(&a, &b, GeneralizedEighOptions::default()).unwrap();
+/// assert!((result.eigenvalues[0] - (5.0 - 3.0_f64.sqrt()) / 2.0).abs() < 1e-12);
+/// ```
+pub fn eigh_generalized(
+    a: &[Vec<f64>],
+    b: &[Vec<f64>],
+    options: GeneralizedEighOptions,
+) -> Result<EighResult, LinalgError> {
+    let (n, columns) = matrix_shape(a)?;
+    let (b_rows, b_columns) = matrix_shape(b)?;
+    if n != columns || b_rows != b_columns {
+        return Err(LinalgError::ExpectedSquareMatrix);
+    }
+    if n != b_rows {
+        return Err(LinalgError::IncompatibleShapes {
+            a_shape: (n, n),
+            b_len: b_rows,
+        });
+    }
+    let decomp = options.decomposition;
+    hardened_dimension_check(decomp.mode, n, n)?;
+    validate_finite_matrix(a, decomp.mode, decomp.check_finite)?;
+    validate_finite_matrix(b, decomp.mode, decomp.check_finite)?;
+    generalized_eigh_validate_subset(n, options.subset)?;
+    if n == 0 {
+        return Ok(EighResult {
+            eigenvalues: Vec::new(),
+            eigenvectors: Vec::new(),
+        });
+    }
+
+    let complete = |matrix: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        if i == j || (i > j) == options.lower {
+                            matrix[i][j]
+                        } else {
+                            matrix[j][i]
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let mut a = complete(a);
+    let mut b = complete(b);
+    if a.iter().chain(&b).flatten().any(|x| !x.is_finite()) {
+        return Err(LinalgError::NonFiniteInput);
+    }
+    let a_scale = generalized_eigh_matrix_scale(a.iter().flatten().copied());
+    let b_scale = generalized_eigh_matrix_scale(b.iter().flatten().copied());
+    for value in a.iter_mut().flatten() {
+        *value /= a_scale;
+    }
+    for value in b.iter_mut().flatten() {
+        *value /= b_scale;
+    }
+    let factor = cholesky(&b, true, decomp)?.factor;
+    let mut reduced = match options.problem_type {
+        GeneralizedEigenType::Type1 => {
+            // L^-1*A*L^-T: the second solve operates on transposed rows.
+            let left =
+                generalized_eigh_triangular_columns(&factor, &a, TriangularTranspose::NoTranspose)?;
+            transpose(&generalized_eigh_triangular_columns(
+                &factor,
+                &transpose(&left),
+                TriangularTranspose::NoTranspose,
+            )?)
+        }
+        GeneralizedEigenType::Type2 | GeneralizedEigenType::Type3 => {
+            generalized_eigh_matmul(&transpose(&factor), &generalized_eigh_matmul(&a, &factor)?)?
+        }
+    };
+    if reduced.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(generalized_eigh_range_error());
+    }
+    for i in 0..n {
+        for j in 0..i {
+            reduced[j][i] = reduced[i][j];
+        }
+    }
+    let reduced_scale = generalized_eigh_matrix_scale(reduced.iter().flatten().copied());
+    for value in reduced.iter_mut().flatten() {
+        *value /= reduced_scale;
+    }
+
+    let mut result = match options.subset {
+        EigenvalueSubset::All if options.eigvals_only => EighResult {
+            eigenvalues: eigvalsh(&reduced, decomp)?,
+            eigenvectors: Vec::new(),
+        },
+        EigenvalueSubset::All => eigh(&reduced, decomp)?,
+        EigenvalueSubset::Index { start, end } => {
+            eigh_subset(&reduced, (start, end), options.eigvals_only, decomp)?
+        }
+        EigenvalueSubset::Value { lower, upper } => {
+            let mut reduced_lower = generalized_eigh_reduced_bound(
+                lower.next_down(),
+                options.problem_type,
+                a_scale,
+                b_scale,
+                reduced_scale,
+            );
+            let mut reduced_upper = generalized_eigh_reduced_bound(
+                upper.next_up(),
+                options.problem_type,
+                a_scale,
+                b_scale,
+                reduced_scale,
+            );
+            // A round trip cannot reliably detect inward rounding: distinct
+            // reduced values can restore to the same physical endpoint. The
+            // scale conversion has at most three fraction operations in each
+            // direction. Expand candidates by eight ULPs, after widening the
+            // physical endpoints to also cover final subnormal rounding. Then
+            // enforce the original bounds on restored values; the requested
+            // interval itself is never relaxed.
+            for _ in 0..8 {
+                reduced_lower = reduced_lower.next_down();
+                reduced_upper = reduced_upper.next_up();
+            }
+            eigh_subset_by_value(
+                &reduced,
+                (reduced_lower, reduced_upper),
+                options.eigvals_only,
+                decomp,
+            )?
+        }
+    };
+    let mut selected_values = Vec::with_capacity(result.eigenvalues.len());
+    let mut keep = Vec::with_capacity(result.eigenvalues.len());
+    for (index, &value) in result.eigenvalues.iter().enumerate() {
+        let restored = generalized_eigh_restore_value(
+            value,
+            options.problem_type,
+            a_scale,
+            b_scale,
+            reduced_scale,
+        );
+        if !generalized_eigh_value_selected(restored, value, options.subset) {
+            continue;
+        }
+        if !restored.is_finite() || (value != 0.0 && restored == 0.0) {
+            return Err(generalized_eigh_range_error());
+        }
+        selected_values.push(restored);
+        keep.push(index);
+    }
+    result.eigenvalues = selected_values;
+    if let EigenvalueSubset::Value { .. } = options.subset {
+        if !options.eigvals_only {
+            result.eigenvectors = result
+                .eigenvectors
+                .iter()
+                .map(|row| keep.iter().map(|&i| row[i]).collect())
+                .collect();
+        }
+    }
+    if !options.eigvals_only && !result.eigenvalues.is_empty() {
+        result.eigenvectors = match options.problem_type {
+            GeneralizedEigenType::Type1 | GeneralizedEigenType::Type2 => {
+                generalized_eigh_triangular_columns(
+                    &factor,
+                    &result.eigenvectors,
+                    TriangularTranspose::Transpose,
+                )?
+            }
+            GeneralizedEigenType::Type3 => generalized_eigh_matmul(&factor, &result.eigenvectors)?,
+        };
+        let metric_scale = b_scale.sqrt();
+        for value in result.eigenvectors.iter_mut().flatten() {
+            *value = match options.problem_type {
+                GeneralizedEigenType::Type1 | GeneralizedEigenType::Type2 => *value / metric_scale,
+                GeneralizedEigenType::Type3 => *value * metric_scale,
+            };
+            if !value.is_finite() {
+                return Err(generalized_eigh_range_error());
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Return only the generalized symmetric eigenvalues.
+///
+/// The problem type, selected triangle and subset have the same meaning as in
+/// [`eigh_generalized`]. This forces `eigvals_only` and returns no eigenvectors.
+///
+/// # Errors
+///
+/// As [`eigh_generalized`].
+pub fn eigvalsh_generalized(
+    a: &[Vec<f64>],
+    b: &[Vec<f64>],
+    mut options: GeneralizedEighOptions,
+) -> Result<Vec<f64>, LinalgError> {
+    options.eigvals_only = true;
+    Ok(eigh_generalized(a, b, options)?.eigenvalues)
 }
 
 #[allow(dead_code)] // Lanczos band-eig path retained only for the values-match test; eig_banded now uses the dense values-only route

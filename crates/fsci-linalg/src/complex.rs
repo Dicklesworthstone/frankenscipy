@@ -35,8 +35,9 @@
 //!   recomputation.
 
 use crate::{
-    DecompOptions, LinalgError, LinalgWarning, MatrixAssumption, NormKind, SolveOptions,
-    TriangularSolveOptions, TriangularTranspose, hardened_dimension_check,
+    DecompOptions, GeneralizedEigenType, GeneralizedEighOptions, LinalgError, LinalgWarning,
+    MatrixAssumption, NormKind, SolveOptions, TriangularSolveOptions, TriangularTranspose,
+    hardened_dimension_check,
 };
 use fsci_runtime::RuntimeMode;
 use nalgebra::{Complex, DMatrix};
@@ -126,8 +127,9 @@ pub struct ComplexEigResult {
     pub eigenvectors: ComplexMatrix,
 }
 
-/// `scipy.linalg.eigh` on a Hermitian matrix: real ascending eigenvalues and orthonormal
-/// eigenvectors as columns.
+/// `scipy.linalg.eigh` on a Hermitian matrix: real ascending eigenvalues and
+/// eigenvectors as columns. Standard problems use Euclidean normalization;
+/// generalized problems use the metric in [`GeneralizedEigenType`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComplexEighResult {
     pub eigenvalues: Vec<f64>,
@@ -2164,6 +2166,217 @@ pub fn eigh(a: &[Vec<C64>], options: DecompOptions) -> Result<ComplexEighResult,
 /// As [`eigh`].
 pub fn eigvalsh(a: &[Vec<C64>], options: DecompOptions) -> Result<Vec<f64>, LinalgError> {
     Ok(hermitian_eigen(a, options)?.0)
+}
+
+fn generalized_eigh_matmul(a: &[Vec<C64>], b: &[Vec<C64>]) -> Result<ComplexMatrix, LinalgError> {
+    let minimum = |matrix: &[Vec<C64>]| {
+        matrix
+            .iter()
+            .flatten()
+            .flat_map(|z| [z.re.abs(), z.im.abs()])
+            .filter(|&x| x != 0.0)
+            .fold(f64::INFINITY, f64::min)
+    };
+    if minimum(a) * minimum(b) == 0.0 {
+        for row in a {
+            for (k, left) in row.iter().enumerate() {
+                for right in &b[k] {
+                    for (x, y) in [
+                        (left.re, right.re),
+                        (left.im, right.im),
+                        (left.re, right.im),
+                        (left.im, right.re),
+                    ] {
+                        if x != 0.0 && y != 0.0 && x * y == 0.0 {
+                            return Err(super::generalized_eigh_range_error());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    matmul(a, b)
+}
+
+fn generalized_eigh_triangular_columns(
+    factor: &[Vec<C64>],
+    rhs: &[Vec<C64>],
+    options: TriangularSolveOptions,
+) -> Result<ComplexMatrix, LinalgError> {
+    super::generalized_eigh_check_triangular_range(
+        rhs.iter().flatten().flat_map(|z| [z.re, z.im]),
+        (0..factor.len()).map(|i| factor[i][i].re),
+    )?;
+    let result = solve_triangular_matrix(factor, rhs, options)?;
+    if result.iter().flatten().any(|&z| !is_finite(z)) {
+        return Err(super::generalized_eigh_range_error());
+    }
+    Ok(result)
+}
+
+/// Solve a complex Hermitian definite generalized eigenvalue problem.
+///
+/// This is the complex counterpart of [`crate::eigh_generalized`]. The selected
+/// triangles define Hermitian `a` and positive definite `b`. The imaginary parts
+/// of the diagonal are ignored by the Hermitian problem, but the full input,
+/// including those parts and the unused triangles, is checked when
+/// `check_finite` is enabled or in hardened mode.
+///
+/// All three [`GeneralizedEigenType`] problems and their corresponding `B` or
+/// inverse-`B` eigenvector normalization are supported. The Hermitian kernel
+/// computes the full spectrum before applying the subset. Eigenvalues-only
+/// calls skip the generalized eigenvector back-transformation.
+///
+/// # Errors
+///
+/// Shape and finiteness errors, invalid arguments for a non-positive definite
+/// `b` or invalid subset, and [`LinalgError::ConvergenceFailure`] for an
+/// out-of-range reduction or result. Extremely wide dynamic ranges can be
+/// refused conservatively when a nonzero reduction contribution could underflow,
+/// even if the final physical eigenvalues would be representable.
+pub fn eigh_generalized(
+    a: &[Vec<C64>],
+    b: &[Vec<C64>],
+    options: GeneralizedEighOptions,
+) -> Result<ComplexEighResult, LinalgError> {
+    let decomp = options.decomposition;
+    let n = square(a, decomp)?;
+    let b_rows = square(b, decomp)?;
+    if n != b_rows {
+        return Err(LinalgError::IncompatibleShapes {
+            a_shape: (n, n),
+            b_len: b_rows,
+        });
+    }
+    super::generalized_eigh_validate_subset(n, options.subset)?;
+    if n == 0 {
+        return Ok(ComplexEighResult {
+            eigenvalues: Vec::new(),
+            eigenvectors: Vec::new(),
+        });
+    }
+    let mut a = rows_of(&symmetric_from_triangle(a, options.lower, true));
+    let mut b = rows_of(&symmetric_from_triangle(b, options.lower, true));
+    if a.iter().chain(&b).flatten().any(|&z| !is_finite(z)) {
+        return Err(LinalgError::NonFiniteInput);
+    }
+    let a_scale =
+        super::generalized_eigh_matrix_scale(a.iter().flatten().flat_map(|z| [z.re, z.im]));
+    let b_scale =
+        super::generalized_eigh_matrix_scale(b.iter().flatten().flat_map(|z| [z.re, z.im]));
+    for z in a.iter_mut().flatten() {
+        *z /= a_scale;
+    }
+    for z in b.iter_mut().flatten() {
+        *z /= b_scale;
+    }
+    let factor = cholesky(&b, true, decomp)?;
+    let triangular = TriangularSolveOptions {
+        mode: decomp.mode,
+        check_finite: false,
+        lower: true,
+        ..TriangularSolveOptions::default()
+    };
+    let mut reduced = match options.problem_type {
+        GeneralizedEigenType::Type1 => {
+            let left = generalized_eigh_triangular_columns(&factor, &a, triangular)?;
+            conj_transpose(&generalized_eigh_triangular_columns(
+                &factor,
+                &conj_transpose(&left),
+                triangular,
+            )?)
+        }
+        GeneralizedEigenType::Type2 | GeneralizedEigenType::Type3 => generalized_eigh_matmul(
+            &conj_transpose(&factor),
+            &generalized_eigh_matmul(&a, &factor)?,
+        )?,
+    };
+    if reduced.iter().flatten().any(|&z| !is_finite(z)) {
+        return Err(super::generalized_eigh_range_error());
+    }
+    reduced = rows_of(&symmetric_from_triangle(&reduced, true, true));
+    let reduced_scale =
+        super::generalized_eigh_matrix_scale(reduced.iter().flatten().flat_map(|z| [z.re, z.im]));
+    for z in reduced.iter_mut().flatten() {
+        *z /= reduced_scale;
+    }
+    let (values, vectors) = hermitian_eigen(&reduced, decomp)?;
+    let candidates = match options.subset {
+        super::EigenvalueSubset::Index { start, end } => start..end + 1,
+        _ => 0..values.len(),
+    };
+    let mut eigenvalues = Vec::with_capacity(candidates.len());
+    let mut keep = Vec::with_capacity(candidates.len());
+    for index in candidates {
+        let value = values[index];
+        let restored = super::generalized_eigh_restore_value(
+            value,
+            options.problem_type,
+            a_scale,
+            b_scale,
+            reduced_scale,
+        );
+        if !super::generalized_eigh_value_selected(restored, value, options.subset) {
+            continue;
+        }
+        if !restored.is_finite() || (value != 0.0 && restored == 0.0) {
+            return Err(super::generalized_eigh_range_error());
+        }
+        eigenvalues.push(restored);
+        keep.push(index);
+    }
+    let mut eigenvectors: ComplexMatrix = if options.eigvals_only {
+        Vec::new()
+    } else {
+        (0..n)
+            .map(|row| keep.iter().map(|&column| vectors[(row, column)]).collect())
+            .collect()
+    };
+    if !options.eigvals_only && !eigenvalues.is_empty() {
+        eigenvectors = match options.problem_type {
+            GeneralizedEigenType::Type1 | GeneralizedEigenType::Type2 => {
+                generalized_eigh_triangular_columns(
+                    &factor,
+                    &eigenvectors,
+                    TriangularSolveOptions {
+                        trans: TriangularTranspose::ConjugateTranspose,
+                        ..triangular
+                    },
+                )?
+            }
+            GeneralizedEigenType::Type3 => generalized_eigh_matmul(&factor, &eigenvectors)?,
+        };
+        let metric_scale = b_scale.sqrt();
+        for z in eigenvectors.iter_mut().flatten() {
+            *z = match options.problem_type {
+                GeneralizedEigenType::Type1 | GeneralizedEigenType::Type2 => *z / metric_scale,
+                GeneralizedEigenType::Type3 => *z * metric_scale,
+            };
+            if !is_finite(*z) {
+                return Err(super::generalized_eigh_range_error());
+            }
+        }
+    }
+    Ok(ComplexEighResult {
+        eigenvalues,
+        eigenvectors,
+    })
+}
+
+/// Return only the generalized Hermitian eigenvalues.
+///
+/// Forces `eigvals_only`, preserving the problem type, triangle and subset.
+///
+/// # Errors
+///
+/// As [`eigh_generalized`].
+pub fn eigvalsh_generalized(
+    a: &[Vec<C64>],
+    b: &[Vec<C64>],
+    mut options: GeneralizedEighOptions,
+) -> Result<Vec<f64>, LinalgError> {
+    options.eigvals_only = true;
+    Ok(eigh_generalized(a, b, options)?.eigenvalues)
 }
 
 /// Thin SVD `A = U·diag(s)·Vᴴ` with `s` descending (U m×k, V n×k).
