@@ -2,7 +2,42 @@
 
 ## [Unreleased]
 
-## [0.5.2] — 2026-11-27
+Commits after the 0.5.2 release commit (`620d9a77e`).
+
+### Added
+
+- **`fsci-sparse`:** `minres_with_options` with `MinresOptions`: shifted
+  `(A - shift I)` solves, SPD inverse preconditioners and warm starts for
+  sparse and matrix-free operators, with the true residual checked
+  (`ceb1483c6`, `71411a43f`).
+- **`fsci-stats`:** `GenHalfLogistic::try_fit`, maximum likelihood with
+  location 0 and scale 1, including the attained c = 1 endpoint
+  (`fa0fe4c2a`).
+
+### Fixed
+
+- **`fsci-stats`:** Bradford is fitted by positive-shape maximum likelihood
+  instead of a moment surrogate (`fa0fe4c2a`).
+- **`fsci-opt`:** CASP minimization keeps one objective-evaluation budget
+  across landscape probing, primary solves, Newton refinement and the
+  Hardened fallback. It reports exact evaluation counts, returns an evaluated
+  finite point when the budget runs out, and never restarts after a callback
+  or budget stop (`90186824c`).
+
+### Changed
+
+- **`fsci-sparse`:** `minres` checks every operator product for finite values
+  and verifies the true residual before it returns. Its updates use plain f64
+  arithmetic wherever that gives the same bits as the exponent-retaining path
+  (`452348383`). On a 5-point Laplacian with no preconditioner, a solve takes
+  about 1.3 times as long as in 0.5.2, with the same iteration count.
+
+### Maintenance
+
+- `rustfmt` applied to the new fit files (`ecc6c5533`), and two clippy fixes
+  in the new MINRES and CASP tests (`22df5fc1c`).
+
+## [0.5.2] — 2026-11-29
 
 ### Changed
 
@@ -218,8 +253,6 @@
   while SciPy on Haswell kernels reports success
   ([#17](https://github.com/Dicklesworthstone/frankenscipy/issues/17)).
 - **Still open:**
-  credential revocation for the token in the publish script's history, an
-  owner action ([#1](https://github.com/Dicklesworthstone/frankenscipy/issues/1));
   full scale and decomposition parity for `Covariance`
   ([#3](https://github.com/Dicklesworthstone/frankenscipy/issues/3));
   the `sha2` 0.11 formatting migration for the optional perf and ELF probes
