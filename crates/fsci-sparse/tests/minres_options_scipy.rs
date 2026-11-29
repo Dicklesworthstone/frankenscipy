@@ -6,6 +6,9 @@
 //! established contract is relative residual, so iteration counts need not agree.
 //! For nonzero shifted warm starts, the oracle passes A-shift*I explicitly:
 //! SciPy 1.17.1's shift argument is omitted from its initial b-A*x0 residual.
+//! Extreme right-hand sides are normalized only for the SciPy reference solve
+//! and its solution is rescaled. A raw large-RHS negative control records the
+//! pinned oracle's false success; fsci always solves the original inputs.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -158,14 +161,29 @@ for case in json.load(sys.stdin):
     # actual shifted operator for this combination so the oracle solves the
     # requested equation, while zero-start cases exercise its shift argument.
     oracle_a, oracle_shift = (a, shift) if x0 is None else (shifted, 0.0)
+    # At extreme RHS scales the pinned SciPy implementation can report info=0
+    # with a large true residual. Homogeneity permits a normalized reference
+    # solve followed by solution rescaling. Keep the raw failure observable.
+    rhs_scale = float(np.max(np.abs(b))) if b.size else 0.0
+    scale = rhs_scale if rhs_scale > 1e50 or 0.0 < rhs_scale < 1e-50 else 1.0
+    raw_scale_control = None
+    if case["id"] == "large_rhs":
+        raw_x, raw_info = minres(oracle_a, b, x0=x0, shift=oracle_shift, M=m,
+                                rtol=1e-12, maxiter=case["maxiter"])
+        raw_scale_control = {"info": int(raw_info),
+            "residual": float(np.linalg.norm(b-shifted@raw_x)/np.linalg.norm(b))}
     steps = []
-    x, info = minres(oracle_a, b, x0=x0, shift=oracle_shift, M=m, rtol=1e-12,
-                     maxiter=case["maxiter"], callback=lambda x: steps.append(1))
+    oracle_x0 = None if x0 is None else x0/scale
+    x, info = minres(oracle_a, b/scale, x0=oracle_x0, shift=oracle_shift, M=m,
+                     rtol=1e-12, maxiter=case["maxiter"],
+                     callback=lambda x: steps.append(1))
+    x *= scale
     assert np.isfinite(x).all(), case["id"]
     norm_b = np.linalg.norm(b)
     residual = 0.0 if norm_b == 0 else np.linalg.norm(b-shifted@x)/norm_b
     out.append({"id": case["id"], "x": x.tolist(), "info": int(info),
-                "iterations": len(steps), "residual": float(residual)})
+                "iterations": len(steps), "residual": float(residual),
+                "raw_scale_control": raw_scale_control, "oracle_rhs_scale": scale})
 print(json.dumps(out, allow_nan=False))
 "#;
     let required = std::env::var_os("FSCI_REQUIRE_SCIPY_ORACLE").is_some();
@@ -221,8 +239,23 @@ fn minres_preconditioning_and_shifts_match_live_scipy() {
     let expected = expected.as_array().unwrap();
     assert_eq!(expected.len(), cases.len());
     let mut compared = 0;
+    let mut raw_scale_controls = 0;
     for (case, expected) in cases.iter().zip(expected) {
         assert_eq!(expected["id"].as_str(), Some(case.id));
+        if case.id == "large_rhs" {
+            let control = &expected["raw_scale_control"];
+            assert_eq!(control["info"].as_i64(), Some(0));
+            let raw_residual = control["residual"].as_f64().unwrap();
+            assert!(
+                raw_residual > 1e-3,
+                "pinned SciPy raw-scale negative control: {control}"
+            );
+            assert!(expected["oracle_rhs_scale"].as_f64().unwrap() > 1e50);
+            eprintln!(
+                "large_rhs pinned SciPy raw-scale false-success negative control: residual={raw_residual:e}"
+            );
+            raw_scale_controls += 1;
+        }
         let n = case.rhs.len();
         let mut values = Vec::new();
         let mut rows = Vec::new();
@@ -288,6 +321,31 @@ fn minres_preconditioning_and_shifts_match_live_scipy() {
                 },
             )
             .unwrap();
+            let image = product(&case.matrix, &result.solution);
+            let actual_norm = case
+                .rhs
+                .iter()
+                .zip(&image)
+                .zip(&result.solution)
+                .map(|((&b, &ax), &x)| b - ax + case.shift * x)
+                .fold(0.0_f64, f64::hypot);
+            let rhs_norm = case.rhs.iter().copied().fold(0.0_f64, f64::hypot);
+            let actual_residual = if rhs_norm == 0.0 {
+                actual_norm
+            } else {
+                actual_norm / rhs_norm
+            };
+            assert!(
+                actual_residual.is_finite(),
+                "{} {storage}: nonfinite true residual",
+                case.id
+            );
+            assert!(
+                (actual_residual - result.residual_norm).abs() <= 5e-14,
+                "{} {storage}: reported={}, actual={actual_residual:e}",
+                case.id,
+                result.residual_norm
+            );
             assert_eq!(
                 result.converged,
                 expected["info"].as_i64() == Some(0),
@@ -316,6 +374,11 @@ fn minres_preconditioning_and_shifts_match_live_scipy() {
             );
             if result.converged {
                 assert!(result.residual_norm <= 1e-12, "{} {result:?}", case.id);
+                assert!(
+                    actual_residual <= 1e-12,
+                    "{} {storage}: actual residual={actual_residual:e}",
+                    case.id
+                );
             }
             if case.id == "shifted_exact_start" {
                 assert_eq!(result.iterations, 0);
@@ -331,5 +394,6 @@ fn minres_preconditioning_and_shifts_match_live_scipy() {
         }
     }
     assert_eq!(compared, 24);
+    assert_eq!(raw_scale_controls, 1);
     eprintln!("MINRES live SciPy comparisons: {compared}");
 }
