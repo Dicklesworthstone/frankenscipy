@@ -118,7 +118,7 @@ For per-symbol parity assessment see [`docs/planning/FEATURE_PARITY.md`](docs/pl
 
 ## Quick Example
 
-Add the crates you need (published on crates.io at 0.5.1; the examples below use `fsci-runtime` for `RuntimeMode` and `SolverPortfolio`):
+Add the crates you need (published on crates.io at 0.5.2; the examples below use `fsci-runtime` for `RuntimeMode` and `SolverPortfolio`):
 
 ```toml
 [dependencies]
@@ -1822,7 +1822,7 @@ The active beads tracker (`.beads/issues.jsonl`) is the internal-state-of-truth 
 
 ## Installation
 
-FrankenSciPy is pre-1.0. Every `fsci-*` crate is published on crates.io at 0.5.1 (tags `v0.1.0` through `v0.5.1`); `main` moves ahead of the last release, so use a Git dependency to track it.
+FrankenSciPy is pre-1.0. Every `fsci-*` crate is published on crates.io at 0.5.2 (tags `v0.1.0` through `v0.5.2`); `main` moves ahead of the last release, so use a Git dependency to track it.
 
 ### Prerequisites
 
@@ -1845,7 +1845,7 @@ fsci-stats  = "0.5"
 [dependencies]
 fsci-linalg = { git = "https://github.com/Dicklesworthstone/frankenscipy" }
 fsci-stats  = { git = "https://github.com/Dicklesworthstone/frankenscipy" }
-# or pin: { git = "...", tag = "v0.5.1" } / { git = "...", rev = "<commit-sha>" }
+# or pin: { git = "...", tag = "v0.5.2" } / { git = "...", rev = "<commit-sha>" }
 ```
 
 ### From source (workspace clone)
@@ -2124,7 +2124,7 @@ The `fsci-conformance` writer for `parity_report.{json,raptorq.json,decode_proof
 
 FrankenSciPy is pre-1.0. The following are intentional and tracked:
 
-- **Tagged release available.** The workspace is released at `0.5.1` across all crates on crates.io with strict `#![forbid(unsafe_code)]` enforcement.
+- **Tagged release available.** The workspace is released at `0.5.2` across all crates on crates.io with strict `#![forbid(unsafe_code)]` enforcement.
 - **Name coverage vs behavioural parity.** Across 33<!-- fact:census_modules --> `scipy.*` modules (`1,555`<!-- fact:census_scipy --> public symbols; `17`<!-- fact:census_na --> N/A; `1,538`<!-- fact:census_applicable --> applicable), `scripts/symbol_census.py` counts **`1,498`<!-- fact:census_declared --> declared (`97.4%`)**, **`1,531`<!-- fact:census_real --> real (`99.5%`)**, and **`904`<!-- fact:census_compared --> differentially compared (`58.8%`)** (see [`docs/planning/PARITY-COVERAGE.md`](docs/planning/PARITY-COVERAGE.md) and [`docs/planning/symbol_census.json`](docs/planning/symbol_census.json)). The 7 missing symbols are recorded in `docs/planning/census_dispositions.toml`. The earlier 1,300-symbol census listed `optimize.direct`, `stats.CensoredData` and `stats.Covariance` as residual focus areas; they are implemented and are not in that missing list.
 - **No GPU or distributed backends.** All kernels are single-process CPU.
 - **No FFI to BLAS / LAPACK.** All linear algebra is implemented in safe Rust; we lose hand-tuned-vendor-kernel performance for the largest matrices in exchange for memory safety and embeddability. Profile-first optimization closes this gap routine by routine.
