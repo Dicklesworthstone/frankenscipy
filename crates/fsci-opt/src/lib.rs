@@ -2092,28 +2092,65 @@ where
     F: Fn(&[f64]) -> f64,
 {
     // Every point is feasible, so the tournament below reduces exactly to `f_trial <= f_orig`.
-    differential_evolution_core(|x| (func(x), 0.0), bounds, opts).map(|(result, _)| result)
+    differential_evolution_core(|x| Ok((func(x), 0.0)), bounds, opts).map(|(result, _)| result)
 }
 
-/// SciPy's `_accept_trial` for one scalar violation `v >= 0` (0 = feasible): a feasible trial
-/// needs a lower-or-equal objective against a feasible original and always beats an infeasible
-/// one; an infeasible trial needs a lower-or-equal violation.
-fn de_accepts(trial: (f64, f64), orig: (f64, f64)) -> bool {
-    match (trial.1 == 0.0, orig.1 == 0.0) {
+/// A scalar constraint keeps the existing allocation-free path. Structured
+/// constraints retain every component: Lampinen selection requires *all*
+/// violations to improve, whereas best-member promotion compares their sum.
+trait DeViolation: Clone {
+    fn is_feasible(&self) -> bool;
+    fn no_worse_than(&self, other: &Self) -> bool;
+    fn total(&self) -> f64;
+}
+
+impl DeViolation for f64 {
+    fn is_feasible(&self) -> bool {
+        *self == 0.0
+    }
+
+    fn no_worse_than(&self, other: &Self) -> bool {
+        self <= other
+    }
+
+    fn total(&self) -> f64 {
+        *self
+    }
+}
+
+impl DeViolation for Vec<f64> {
+    fn is_feasible(&self) -> bool {
+        self.iter().all(|&value| value == 0.0)
+    }
+
+    fn no_worse_than(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other).all(|(a, b)| a <= b)
+    }
+
+    fn total(&self) -> f64 {
+        self.iter().sum()
+    }
+}
+
+/// SciPy's feasibility tournament: among infeasible candidates, improvement
+/// in one constraint never compensates for worsening another constraint.
+fn de_accepts<V: DeViolation>(trial: (f64, &V), orig: (f64, &V)) -> bool {
+    match (trial.1.is_feasible(), orig.1.is_feasible()) {
         (true, true) => trial.0 <= orig.0,
         (true, false) => true,
-        (false, _) => trial.1 <= orig.1,
+        (false, true) => false,
+        (false, false) => trial.1.no_worse_than(orig.1),
     }
 }
 
 /// Strict "ranks before" for the best member (SciPy's `_promote_lowest_energy`): the lowest
 /// objective among feasible members, else the least violation.
-fn de_ranks_before(a: (f64, f64), b: (f64, f64)) -> bool {
-    match (a.1 == 0.0, b.1 == 0.0) {
+fn de_ranks_before<V: DeViolation>(a: (f64, &V), b: (f64, &V)) -> bool {
+    match (a.1.is_feasible(), b.1.is_feasible()) {
         (true, true) => a.0 < b.0,
         (true, false) => true,
         (false, true) => false,
-        (false, false) => a.1 < b.1,
+        (false, false) => a.1.total() < b.1.total(),
     }
 }
 
@@ -2144,13 +2181,14 @@ fn de_population_converged(fitness: &[f64], tol: f64, atol: f64) -> bool {
 /// Differential evolution over `evaluate(x) = (objective, violation)`. Returns the result and
 /// the violation of the reported point. The evaluator calls the objective only
 /// when the constraint violation is zero; infeasible points have infinite energy.
-fn differential_evolution_core<E>(
+fn differential_evolution_core<E, V>(
     evaluate: E,
     bounds: &[(f64, f64)],
     opts: DifferentialEvolutionOptions,
-) -> Result<(OptimizeResult, f64), OptError>
+) -> Result<(OptimizeResult, V), OptError>
 where
-    E: Fn(&[f64]) -> (f64, f64),
+    E: Fn(&[f64]) -> Result<(f64, V), OptError>,
+    V: DeViolation,
 {
     let ndim = bounds.len();
     if ndim == 0 {
@@ -2306,16 +2344,22 @@ where
         }
         evaluate(&evaluation_point)
     };
-    let (mut fitness, mut violation): (Vec<f64>, Vec<f64>) =
-        population.iter().map(|x| evaluate_point(x)).unzip();
-    let mut nfev = violation.iter().filter(|&&value| value == 0.0).count();
+    let mut fitness = Vec::with_capacity(pop_count);
+    let mut violation = Vec::with_capacity(pop_count);
+    let mut nfev = 0;
+    for point in &population {
+        let (energy, violations) = evaluate_point(point)?;
+        nfev += usize::from(violations.is_feasible());
+        fitness.push(energy);
+        violation.push(violations);
+    }
 
     // Track best.
     let mut best_idx = 0;
     for i in 1..pop_count {
         if de_ranks_before(
-            (fitness[i], violation[i]),
-            (fitness[best_idx], violation[best_idx]),
+            (fitness[i], &violation[i]),
+            (fitness[best_idx], &violation[best_idx]),
         ) {
             best_idx = i;
         }
@@ -2358,12 +2402,18 @@ where
             }
 
             // Selection.
-            let scored_trial = evaluate_point(&trial);
-            nfev += usize::from(scored_trial.1 == 0.0);
-            if de_accepts(scored_trial, (fitness[i], violation[i])) {
+            let scored_trial = evaluate_point(&trial)?;
+            nfev += usize::from(scored_trial.1.is_feasible());
+            if de_accepts(
+                (scored_trial.0, &scored_trial.1),
+                (fitness[i], &violation[i]),
+            ) {
                 population[i].copy_from_slice(&trial);
                 (fitness[i], violation[i]) = scored_trial;
-                if de_ranks_before(scored_trial, (fitness[best_idx], violation[best_idx])) {
+                if de_ranks_before(
+                    (fitness[i], &violation[i]),
+                    (fitness[best_idx], &violation[best_idx]),
+                ) {
                     best_idx = i;
                 }
             }
@@ -2371,7 +2421,7 @@ where
 
         // As SciPy, whose infeasible members carry infinite energy: no spread test passes while
         // any member is infeasible.
-        if violation.iter().all(|&v| v == 0.0)
+        if violation.iter().all(DeViolation::is_feasible)
             && de_population_converged(&fitness, opts.tol, opts.atol)
         {
             // status: all members feasible and std(fitness) ≤ atol + tol·|mean(fitness)|
@@ -2380,7 +2430,7 @@ where
         }
     }
 
-    let best_violation = violation[best_idx];
+    let best_violation = violation[best_idx].clone();
     let mut best_point = population[best_idx].clone();
     for (j, value) in best_point.iter_mut().enumerate() {
         if let Some((lower, upper)) = integer_bounds[j] {
@@ -2449,7 +2499,7 @@ where
         } else {
             f64::INFINITY
         };
-        (objective, violation)
+        Ok((objective, violation))
     };
     let (mut result, violation) = differential_evolution_core(scored, bounds, opts)?;
     result.maxcv = Some(violation);
@@ -2460,6 +2510,222 @@ where
             format!("The solution does not satisfy the constraints, MAXCV = {violation:e}");
     }
     Ok(result)
+}
+
+/// Differential evolution with vector-valued equality and inequality constraints.
+///
+/// Uses the same [`Constraint`] objects as [`minimize()`], including borrowed
+/// closures and conversions from [`LinearConstraint`] and [`NonlinearConstraint`].
+/// Equality components must be zero; inequality components must be nonnegative.
+/// New-style objects retain their original lower/upper bounds: a two-sided
+/// component contributes one violation, and a converted object split into
+/// equality/inequality pieces is evaluated only once per candidate.
+///
+/// Selection follows SciPy's componentwise Lampinen rule. Between two infeasible
+/// points, every constraint violation must be no worse before replacing a
+/// population member. Reducing total violation alone is insufficient. The best
+/// infeasible member is selected by total violation, while `maxcv` reports the
+/// largest individual violation at the returned point. A nonfinite constraint
+/// value counts as infinite violation and can never establish feasibility.
+///
+/// Objectives are called only at feasible points, after integer coordinates have
+/// been rounded. `nfev` counts those actual calls. Constraint output dimensions
+/// must remain fixed; malformed metadata or changing/empty outputs return an
+/// error instead of silently ignoring components. Constraint Jacobians are not
+/// used. As in [`differential_evolution_constrained`], no local polishing step is
+/// performed; exact equalities over real-valued search coordinates can therefore
+/// require reparameterization or a subsequent constrained local solver.
+///
+/// ```
+/// use fsci_opt::{Constraint, DifferentialEvolutionOptions,
+///                differential_evolution_with_constraints};
+///
+/// let minimum_sum = 1.0;
+/// let constraints = [Constraint::ineq(|x| vec![x[0] + x[1] - minimum_sum])];
+/// let result = differential_evolution_with_constraints(
+///     |x| x[0] * x[0] + x[1] * x[1],
+///     &[(0.0, 2.0), (0.0, 2.0)],
+///     &constraints,
+///     DifferentialEvolutionOptions { seed: Some(42), ..Default::default() },
+/// )?;
+/// assert_eq!(result.maxcv, Some(0.0));
+/// assert!((result.fun.unwrap() - 0.5).abs() < 1e-5);
+/// # Ok::<(), fsci_opt::OptError>(())
+/// ```
+pub fn differential_evolution_with_constraints<F>(
+    func: F,
+    bounds: &[(f64, f64)],
+    constraints: &[Constraint<'_>],
+    opts: DifferentialEvolutionOptions,
+) -> Result<OptimizeResult, OptError>
+where
+    F: Fn(&[f64]) -> f64,
+{
+    let prepared = prepare_de_constraints(constraints, bounds.len())?;
+    let dimensions = std::cell::RefCell::new(vec![None; prepared.len()]);
+    let scored = |x: &[f64]| {
+        let mut violations = Vec::new();
+        for (index, constraint) in prepared.iter().enumerate() {
+            let values = constraint.values(x);
+            let expected = constraint.bounds().map(|(lower, _)| lower.len());
+            {
+                let mut dimensions = dimensions.borrow_mut();
+                let dimension = dimensions[index].get_or_insert(values.len());
+                if values.is_empty()
+                    || values.len() != *dimension
+                    || expected.is_some_and(|expected| values.len() != expected)
+                {
+                    return Err(OptError::InvalidArgument {
+                        detail: format!(
+                            "constraint {index} returned {} components; expected {} nonempty components",
+                            values.len(),
+                            expected.unwrap_or(*dimension)
+                        ),
+                    });
+                }
+            }
+            if let Some((lower, upper)) = constraint.bounds() {
+                violations.extend(values.iter().zip(lower).zip(upper).map(
+                    |((&value, &lower), &upper)| {
+                        if value.is_finite() {
+                            (lower - value).max(value - upper).max(0.0)
+                        } else {
+                            f64::INFINITY
+                        }
+                    },
+                ));
+            } else {
+                let DeConstraint::Residual { kind, .. } = constraint else {
+                    unreachable!("native constraints always have bounds");
+                };
+                violations.extend(values.iter().map(|&value| {
+                    if !value.is_finite() {
+                        f64::INFINITY
+                    } else if *kind == ConstraintType::Eq {
+                        value.abs()
+                    } else {
+                        (-value).max(0.0)
+                    }
+                }));
+            }
+        }
+        let objective = if violations.is_feasible() {
+            func(x)
+        } else {
+            f64::INFINITY
+        };
+        Ok((objective, violations))
+    };
+    let (mut result, violations) = differential_evolution_core(scored, bounds, opts)?;
+    let maxcv = violations.into_iter().fold(0.0_f64, f64::max);
+    result.maxcv = Some(maxcv);
+    if maxcv > 0.0 {
+        result.success = false;
+        result.status = ConvergenceStatus::Infeasible;
+        result.message =
+            format!("The solution does not satisfy the constraints, MAXCV = {maxcv:e}");
+    }
+    Ok(result)
+}
+
+enum DeConstraint<'a> {
+    Residual {
+        kind: ConstraintType,
+        fun: &'a (dyn Fn(&[f64]) -> Vec<f64> + Send + Sync),
+    },
+    Linear(&'a LinearConstraint),
+    Nonlinear(&'a NonlinearConstraint),
+}
+
+impl DeConstraint<'_> {
+    fn values(&self, x: &[f64]) -> Vec<f64> {
+        match self {
+            Self::Residual { fun, .. } => fun(x),
+            Self::Linear(constraint) => constraint
+                .a
+                .iter()
+                .map(|row| row.iter().zip(x).map(|(a, x)| a * x).sum())
+                .collect(),
+            Self::Nonlinear(constraint) => (constraint.fun)(x),
+        }
+    }
+
+    fn bounds(&self) -> Option<(&[f64], &[f64])> {
+        match self {
+            Self::Residual { .. } => None,
+            Self::Linear(constraint) => Some((&constraint.lb, &constraint.ub)),
+            Self::Nonlinear(constraint) => Some((&constraint.lb, &constraint.ub)),
+        }
+    }
+
+    fn same_object(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Linear(a), Self::Linear(b)) => std::ptr::eq(*a, *b),
+            (Self::Nonlinear(a), Self::Nonlinear(b)) => std::ptr::eq(*a, *b),
+            _ => false,
+        }
+    }
+}
+
+fn prepare_de_constraints<'a>(
+    constraints: &'a [Constraint<'_>],
+    dimension: usize,
+) -> Result<Vec<DeConstraint<'a>>, OptError> {
+    let mut prepared = Vec::with_capacity(constraints.len());
+    for (index, constraint) in constraints.iter().enumerate() {
+        let candidate = match constraint.origin {
+            Some(origin) => match origin.object {
+                NewConstraint::Linear(linear) => {
+                    if linear.a.is_empty()
+                        || linear.a.len() != linear.lb.len()
+                        || linear.a.iter().any(|row| row.len() != dimension)
+                    {
+                        return Err(OptError::InvalidArgument {
+                            detail: format!(
+                                "linear constraint {index} must have one bound per row and {dimension} columns"
+                            ),
+                        });
+                    }
+                    if linear.a.iter().flatten().any(|value| !value.is_finite()) {
+                        return Err(OptError::NonFiniteInput {
+                            detail: format!("linear constraint {index} has nonfinite coefficients"),
+                        });
+                    }
+                    DeConstraint::Linear(linear)
+                }
+                NewConstraint::Nonlinear(nonlinear) => DeConstraint::Nonlinear(nonlinear),
+            },
+            None => DeConstraint::Residual {
+                kind: constraint.kind,
+                fun: &*constraint.fun,
+            },
+        };
+        if let Some((lower, upper)) = candidate.bounds() {
+            if lower.is_empty() || lower.len() != upper.len() {
+                return Err(OptError::InvalidArgument {
+                    detail: format!(
+                        "constraint {index} needs equally sized nonempty lower and upper bounds"
+                    ),
+                });
+            }
+            if lower
+                .iter()
+                .zip(upper)
+                .any(|(&lo, &hi)| lo.is_nan() || hi.is_nan() || lo > hi)
+            {
+                return Err(OptError::InvalidBounds {
+                    detail: format!("constraint {index} has invalid lower/upper bounds"),
+                });
+            }
+        }
+        if !prepared
+            .iter()
+            .any(|previous: &DeConstraint<'_>| previous.same_object(&candidate))
+        {
+            prepared.push(candidate);
+        }
+    }
+    Ok(prepared)
 }
 
 /// Select three distinct random indices from [0, n), all different from `exclude`.
@@ -9783,18 +10049,29 @@ mod tests {
     #[test]
     fn de_tournament_matches_scipy_accept_trial() {
         use crate::{de_accepts, de_ranks_before};
+        let accepts = |a: (f64, f64), b: (f64, f64)| de_accepts((a.0, &a.1), (b.0, &b.1));
+        let ranks_before = |a: (f64, f64), b: (f64, f64)| de_ranks_before((a.0, &a.1), (b.0, &b.1));
         // both feasible: objective decides, ties accepted
-        assert!(de_accepts((1.0, 0.0), (1.0, 0.0)));
-        assert!(!de_accepts((2.0, 0.0), (1.0, 0.0)));
+        assert!(accepts((1.0, 0.0), (1.0, 0.0)));
+        assert!(!accepts((2.0, 0.0), (1.0, 0.0)));
         // feasible trial always beats an infeasible original, whatever the objective
-        assert!(de_accepts((1e9, 0.0), (-1e9, 0.5)));
+        assert!(accepts((1e9, 0.0), (-1e9, 0.5)));
         // infeasible trial never replaces a feasible original
-        assert!(!de_accepts((-1e9, 1e-12), (1e9, 0.0)));
+        assert!(!accepts((-1e9, 1e-12), (1e9, 0.0)));
         // infeasible vs infeasible: violation decides
-        assert!(de_accepts((5.0, 0.1), (0.0, 0.2)));
-        assert!(!de_accepts((0.0, 0.3), (5.0, 0.2)));
-        assert!(de_ranks_before((0.0, 0.1), (0.0, 0.2)));
-        assert!(!de_ranks_before((-5.0, 0.1), (5.0, 0.0)));
+        assert!(accepts((5.0, 0.1), (0.0, 0.2)));
+        assert!(!accepts((0.0, 0.3), (5.0, 0.2)));
+        assert!(ranks_before((0.0, 0.1), (0.0, 0.2)));
+        assert!(!ranks_before((-5.0, 0.1), (5.0, 0.0)));
+
+        // The sum improves, but one component worsens: SciPy rejects the
+        // replacement even though it would promote this point as best.
+        let original = vec![0.8, 0.2];
+        let tradeoff = vec![0.1, 0.3];
+        assert!(!de_accepts((0.0, &tradeoff), (0.0, &original)));
+        assert!(de_ranks_before((0.0, &tradeoff), (0.0, &original)));
+        assert!(de_accepts((0.0, &vec![0.4, 0.1]), (0.0, &original)));
+        assert!(!de_accepts((0.0, &vec![0.1]), (0.0, &original)));
     }
 
     // ── Basinhopping tests ─────────────────────────────────────────
