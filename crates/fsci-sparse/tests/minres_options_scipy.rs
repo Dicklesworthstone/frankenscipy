@@ -73,7 +73,7 @@ fn cases() -> Vec<Case> {
     for i in 0..12 {
         indefinite.matrix[i][i] *= if i % 2 == 0 { 1.0 } else { -1.0 };
     }
-    indefinite.rhs = product(&indefinite.matrix, &vec![1.0; 12]);
+    indefinite.rhs = product(&indefinite.matrix, &[1.0; 12]);
     cases.push(indefinite);
 
     let mut shifted = tridiagonal("shifted", 8, 1.0);

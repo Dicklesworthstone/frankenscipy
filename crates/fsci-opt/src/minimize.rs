@@ -10266,7 +10266,7 @@ mod tests {
                 ..MinimizeOptions::default()
             };
             assert!(matches!(
-                minimize_with_casp(&objective, &[1.0, 1.0], options, &mut portfolio),
+                minimize_with_casp(objective, &[1.0, 1.0], options, &mut portfolio),
                 Err(OptError::InvalidArgument { .. })
             ));
             assert_eq!(calls.get(), 0);
