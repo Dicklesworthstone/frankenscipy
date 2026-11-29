@@ -113,12 +113,15 @@ impl<F: FnMut(f64, &[f64]) -> Vec<f64>> Ode<F> {
     /// Integrate to `t_target`. On failure the state is left at the last time the
     /// solver reached and [`Ode::successful`] returns false, as in SciPy.
     pub fn integrate(&mut self, t_target: f64) -> Result<&[f64], IntegrateValidationError> {
-        let options = SolveIvpOptions {
-            t_span: (self.t, t_target),
-            y0: &self.y,
-            ..SolveIvpOptions::default()
+        let result = {
+            let options = SolveIvpOptions {
+                t_span: (self.t, t_target),
+                y0: &self.y,
+                ..SolveIvpOptions::default()
+            };
+            solve_ivp(&mut self.fun, &options)
         };
-        let res = match solve_ivp(&mut self.fun, &options) {
+        let res = match result {
             Ok(res) => res,
             Err(err) => {
                 self.success = false;

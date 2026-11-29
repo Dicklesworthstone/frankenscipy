@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use fsci_opt::root::brentq;
 use fsci_opt::types::RootOptions;
 use fsci_runtime::{
@@ -18,38 +20,84 @@ use crate::validation::{
     validate_tol_scoped,
 };
 
+/// Signature of a bare event function. [`EventSpec`] also accepts closures that
+/// own or borrow model parameters through its constructors.
 pub type EventFn = fn(f64, &[f64]) -> f64;
 
-#[derive(Debug, Clone, Copy)]
-pub struct EventSpec {
-    pub func: EventFn,
+/// A zero-crossing event with optional direction and termination controls.
+///
+/// The callback can capture owned data or borrow data that outlives the solve.
+/// Cloning an event shares its callback, including any synchronized state it
+/// captures. `Send + Sync` lets the same event participate in [`solve_ivp_many`];
+/// callbacks should be deterministic functions of time, state, and captured
+/// parameters because event refinement may evaluate them repeatedly and out of
+/// time order. No callback is retained by the returned solution.
+///
+/// Equality compares callback identity and the controls, not callback outputs.
+/// A clone has the same identity; separately constructed events are distinct
+/// even if they use the same function or capture equal parameters.
+///
+/// ```
+/// use fsci_integrate::{EventSpec, SolveIvpOptions, ToleranceValue, solve_ivp};
+///
+/// let threshold = 0.25_f64;
+/// let rate = 2.0_f64;
+/// let event = EventSpec::terminal(|_, y| y[0] - threshold).with_direction(-1.0);
+/// let result = solve_ivp(&mut |_, y| vec![-rate * y[0]], &SolveIvpOptions {
+///     t_span: (0.0, 2.0),
+///     y0: &[1.0],
+///     events: Some(vec![event]),
+///     rtol: 1e-9,
+///     atol: ToleranceValue::Scalar(1e-11),
+///     ..SolveIvpOptions::default()
+/// })?;
+/// let time = result.t_events.unwrap()[0][0];
+/// assert!((time + threshold.ln() / rate).abs() < 1e-8);
+/// # Ok::<(), fsci_integrate::IntegrateValidationError>(())
+/// ```
+#[derive(Clone)]
+pub struct EventSpec<'a> {
+    pub func: Arc<dyn Fn(f64, &[f64]) -> f64 + Send + Sync + 'a>,
     pub direction: f64,
     pub max_events: Option<usize>,
 }
 
-impl PartialEq for EventSpec {
+impl std::fmt::Debug for EventSpec<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventSpec")
+            .field("func", &"<callback>")
+            .field("direction", &self.direction)
+            .field("max_events", &self.max_events)
+            .finish()
+    }
+}
+
+impl PartialEq for EventSpec<'_> {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::fn_addr_eq(self.func, other.func)
+        Arc::ptr_eq(&self.func, &other.func)
             && self.direction.to_bits() == other.direction.to_bits()
             && self.max_events == other.max_events
     }
 }
 
-impl EventSpec {
-    pub fn new(func: EventFn) -> Self {
+impl<'a> EventSpec<'a> {
+    pub fn new<F>(func: F) -> Self
+    where
+        F: Fn(f64, &[f64]) -> f64 + Send + Sync + 'a,
+    {
         Self {
-            func,
+            func: Arc::new(func),
             direction: 0.0,
             max_events: None,
         }
     }
 
-    pub fn terminal(func: EventFn) -> Self {
-        Self {
-            func,
-            direction: 0.0,
-            max_events: Some(1),
-        }
+    pub fn terminal<F>(func: F) -> Self
+    where
+        F: Fn(f64, &[f64]) -> f64 + Send + Sync + 'a,
+    {
+        Self::new(func).with_max_events(1)
     }
 
     pub fn with_direction(mut self, direction: f64) -> Self {
@@ -217,7 +265,7 @@ pub struct SolveIvpOptions<'a> {
     pub method: SolverKind,
     pub t_eval: Option<&'a [f64]>,
     pub dense_output: bool,
-    pub events: Option<Vec<EventSpec>>,
+    pub events: Option<Vec<EventSpec<'a>>>,
     pub rtol: f64,
     pub atol: ToleranceValue,
     pub first_step: Option<f64>,
@@ -251,8 +299,8 @@ pub struct SolveIvpOptions<'a> {
     pub uband: Option<usize>,
 }
 
-/// Field by field, with Jacobian callbacks compared by address (`fn_addr_eq`),
-/// as [`EventSpec`] compares its event functions.
+/// Field by field, with Jacobian callbacks compared by address (`fn_addr_eq`)
+/// and event callbacks compared by the shared identity documented by [`EventSpec`].
 impl PartialEq for SolveIvpOptions<'_> {
     fn eq(&self, other: &Self) -> bool {
         let jac_eq = match (self.jac, other.jac) {
@@ -364,7 +412,7 @@ fn validate_t_eval_with_audit(
 }
 
 fn validate_events_with_audit(
-    events: Option<&[EventSpec]>,
+    events: Option<&[EventSpec<'_>]>,
     audit: Option<&AuditScope<'_>>,
 ) -> Result<(), IntegrateValidationError> {
     let Some(events) = events else {
@@ -575,7 +623,7 @@ fn eval_time_in_range(t_eval: f64, t_old: f64, t_new: f64, direction: f64) -> bo
 /// `solve_event_equation` uses `sol`).
 fn solve_event_equation(
     event_index: usize,
-    event_fn: EventFn,
+    event_fn: &dyn Fn(f64, &[f64]) -> f64,
     t_old: f64,
     t_new: f64,
     interp: &dyn Fn(f64) -> Vec<f64>,
@@ -1431,7 +1479,8 @@ where
                     for (i, ev_spec) in evs.iter().enumerate() {
                         let val = new_vals[i];
                         if event_active(old_vals[i], val, ev_spec.direction) {
-                            let t_ev = solve_event_equation(i, ev_spec.func, t_old, t, &interp)?;
+                            let t_ev =
+                                solve_event_equation(i, ev_spec.func.as_ref(), t_old, t, &interp)?;
                             counts[i] += 1;
                             let terminal_hit = ev_spec
                                 .max_events
@@ -2660,6 +2709,251 @@ mod tests {
     use fsci_runtime::AuditAction;
 
     #[test]
+    fn solve_ivp_captured_event_parameters_and_clones_work_for_all_methods() {
+        let velocity = [1.5, -0.25];
+        let offset = [-0.2, 0.8];
+        let projection = vec![0.7, -1.1];
+        let stop_time = 0.63;
+        let threshold = projection
+            .iter()
+            .enumerate()
+            .map(|(i, weight)| weight * (offset[i] + velocity[i] * stop_time))
+            .sum::<f64>();
+        // The callback borrows a heap-backed model projection and a threshold
+        // computed at runtime. Neither can be represented by a bare fn pointer.
+        let event = EventSpec::terminal(|_t, y| {
+            projection
+                .iter()
+                .zip(y)
+                .map(|(weight, state)| weight * state)
+                .sum::<f64>()
+                - threshold
+        });
+        assert_eq!(event, event.clone());
+        assert_ne!(
+            event,
+            EventSpec::terminal(|_t, y| {
+                projection
+                    .iter()
+                    .zip(y)
+                    .map(|(weight, state)| weight * state)
+                    .sum::<f64>()
+                    - threshold
+            }),
+            "separately constructed callbacks have distinct identities"
+        );
+        for method in [
+            SolverKind::Rk23,
+            SolverKind::Rk45,
+            SolverKind::Dop853,
+            SolverKind::Radau,
+            SolverKind::Bdf,
+            SolverKind::Lsoda,
+        ] {
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                for backward in [false, true] {
+                    let (t0, tf, grid) = if backward {
+                        (1.0, 0.0, [1.0, 0.75, 0.25, 0.0])
+                    } else {
+                        (0.0, 1.0, [0.0, 0.25, 0.75, 1.0])
+                    };
+                    let y0 = [offset[0] + velocity[0] * t0, offset[1] + velocity[1] * t0];
+                    let options = SolveIvpOptions {
+                        t_span: (t0, tf),
+                        y0: &y0,
+                        method,
+                        mode,
+                        t_eval: Some(&grid),
+                        dense_output: true,
+                        events: Some(vec![event.clone().with_direction(if backward {
+                            -1.0
+                        } else {
+                            1.0
+                        })]),
+                        first_step: Some(1.0),
+                        max_step: 1.0,
+                        rtol: 1.0e-9,
+                        atol: ToleranceValue::Scalar(1.0e-11),
+                        ..SolveIvpOptions::default()
+                    };
+                    let cloned = options.clone();
+                    assert_eq!(options, cloned);
+                    let result = solve_ivp(&mut |_t, _y| velocity.to_vec(), &cloned)
+                        .expect("captured projection event must integrate");
+                    assert!(result.success, "{method:?} {mode:?} backward={backward}");
+                    assert_eq!(result.status, 1);
+                    assert_eq!(result.t.as_slice(), &grid[..2]);
+                    let times = result.t_events.as_ref().unwrap();
+                    assert_eq!(times[0].len(), 1);
+                    let root = times[0][0];
+                    assert!((root - stop_time).abs() < 5.0e-12);
+                    let states = result.y_events.as_ref().unwrap();
+                    for component in 0..2 {
+                        let exact = offset[component] + velocity[component] * stop_time;
+                        assert!((states[0][0][component] - exact).abs() < 5.0e-12);
+                    }
+                    let solution = result.sol.as_ref().unwrap();
+                    assert_eq!(solution.knots.last(), Some(&root));
+                    let sample = solution.evaluate(grid[1]).unwrap();
+                    for component in 0..2 {
+                        let exact = offset[component] + velocity[component] * grid[1];
+                        assert!((sample[component] - exact).abs() < 5.0e-12);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solve_ivp_captured_event_owned_parameters_preserve_terminal_counts() {
+        for method in [
+            SolverKind::Rk23,
+            SolverKind::Rk45,
+            SolverKind::Dop853,
+            SolverKind::Radau,
+            SolverKind::Bdf,
+            SolverKind::Lsoda,
+        ] {
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                for backward in [false, true] {
+                    let phase = 0.17;
+                    let event = {
+                        let waveform = vec![std::f64::consts::TAU, phase];
+                        EventSpec::new(move |_t, y| (waveform[0] * (y[0] - waveform[1])).sin())
+                            .with_max_events(3)
+                    };
+                    let (t0, tf) = if backward { (3.0, 0.0) } else { (0.0, 3.0) };
+                    let y0 = [t0];
+                    let result = solve_ivp(
+                        &mut |_t, _y| vec![1.0],
+                        &SolveIvpOptions {
+                            t_span: (t0, tf),
+                            y0: &y0,
+                            method,
+                            mode,
+                            events: Some(vec![event]),
+                            first_step: Some(0.125),
+                            max_step: 0.125,
+                            rtol: 1.0e-9,
+                            atol: ToleranceValue::Scalar(1.0e-11),
+                            ..SolveIvpOptions::default()
+                        },
+                    )
+                    .expect("owned periodic event must integrate");
+                    assert!(result.success, "{method:?} {mode:?} backward={backward}");
+                    assert_eq!(result.status, 1);
+                    let roots = &result.t_events.as_ref().unwrap()[0];
+                    assert_eq!(roots.len(), 3);
+                    for (index, &root) in roots.iter().enumerate() {
+                        let exact = if backward {
+                            phase + 2.5 - 0.5 * index as f64
+                        } else {
+                            phase + 0.5 * index as f64
+                        };
+                        assert!((root - exact).abs() < 5.0e-11);
+                    }
+                    assert_eq!(result.t.last(), roots.last());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solve_ivp_captured_event_callbacks_work_in_casp_and_parallel_solves() {
+        let model = vec![1.3_f64, 0.15];
+        let rhs = |_t: f64, y: &[f64]| vec![-model[0] * y[0]];
+        let event = EventSpec::terminal(|_t, y| y[0] - model[1]).with_direction(-1.0);
+        let initial_states: Vec<_> = (0..8).map(|i| vec![0.5 + 0.125 * f64::from(i)]).collect();
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let template = SolveIvpOptions {
+                t_span: (0.0, 3.0),
+                y0: &initial_states[0],
+                method: SolverKind::Rk45,
+                mode,
+                events: Some(vec![event.clone()]),
+                dense_output: true,
+                rtol: 1.0e-10,
+                atol: ToleranceValue::Scalar(1.0e-12),
+                max_step: 0.1,
+                ..SolveIvpOptions::default()
+            };
+            let batch = solve_ivp_many(rhs, &initial_states, &template);
+            assert_eq!(batch.len(), initial_states.len());
+            for (initial, actual) in initial_states.iter().zip(batch) {
+                let mut options = template.clone();
+                options.y0 = initial;
+                let serial = solve_ivp(&mut |t, y| rhs(t, y), &options).unwrap();
+                let actual = actual.expect("parallel captured event solve");
+                assert_eq!(
+                    actual, serial,
+                    "each ensemble member preserves callback parameters"
+                );
+                assert_eq!(actual.status, 1);
+                let expected_time = (initial[0] / model[1]).ln() / model[0];
+                let time = actual.t_events.as_ref().unwrap()[0][0];
+                assert!((time - expected_time).abs() < 1.0e-8);
+                assert!((actual.y_events.as_ref().unwrap()[0][0][0] - model[1]).abs() < 1.0e-11);
+            }
+
+            for force_retry in [false, true] {
+                let mut portfolio = OdeSolverPortfolio::new(mode, 4);
+                if force_retry {
+                    // Existing hook is thread-local and consumed by this call.
+                    force_next_casp_first_attempt_failure();
+                }
+                let selected =
+                    solve_ivp_with_casp(&mut |t, y| rhs(t, y), &template, &mut portfolio)
+                        .expect("CASP must preserve captured event callbacks");
+                assert!(selected.result.success);
+                assert_eq!(selected.result.status, 1);
+                assert_eq!(selected.fallback_active, force_retry);
+                assert_eq!(selected.attempts.len(), if force_retry { 2 } else { 1 });
+                let time = selected.result.t_events.as_ref().unwrap()[0][0];
+                let expected_time = (initial_states[0][0] / model[1]).ln() / model[0];
+                assert!((time - expected_time).abs() < 1.0e-8);
+                assert_eq!(portfolio.evidence_len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn solve_ivp_captured_event_non_finite_values_are_rejected() {
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            for fail_at_start in [false, true] {
+                let forbidden_interval = if fail_at_start {
+                    (-0.1, 0.1)
+                } else {
+                    (0.4, 0.6)
+                };
+                let event = EventSpec::terminal(|t, _y| {
+                    if t > forbidden_interval.0 && t < forbidden_interval.1 {
+                        f64::NAN
+                    } else {
+                        t - 0.5
+                    }
+                });
+                let error = solve_ivp(
+                    &mut |_t, _y| vec![1.0],
+                    &SolveIvpOptions {
+                        t_span: (0.0, 1.0),
+                        y0: &[0.0],
+                        mode,
+                        events: Some(vec![event]),
+                        first_step: Some(1.0),
+                        max_step: 1.0,
+                        ..SolveIvpOptions::default()
+                    },
+                )
+                .expect_err("captured event must fail at initialization or root refinement");
+                assert_eq!(
+                    error,
+                    IntegrateValidationError::NonFiniteEventValue { index: 0 }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn solve_ivp_event_refinement_preserves_short_step_roots_and_output_grid() {
         let methods = [
             SolverKind::Rk23,
@@ -3491,7 +3785,7 @@ mod tests {
                         y0: &[t_span.0],
                         first_step: Some(1.0),
                         max_step: 1.0,
-                        events: Some(cases.iter().map(|(event, _)| *event).collect()),
+                        events: Some(cases.iter().map(|(event, _)| event.clone()).collect()),
                         ..SolveIvpOptions::default()
                     },
                 )
@@ -3742,7 +4036,7 @@ mod tests {
                 y0: &[0.0],
                 method: SolverKind::Rk45,
                 events: Some(vec![EventSpec {
-                    func: event_at_half,
+                    func: Arc::new(event_at_half),
                     direction: 0.0,
                     max_events: Some(0),
                 }]),
