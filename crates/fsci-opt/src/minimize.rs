@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -529,6 +530,10 @@ where
 /// When `options.bounds` constrains any variable, only methods that honour bounds are
 /// candidates: L-BFGS-B, Nelder-Mead, plus DIRECT when every bound is finite.
 /// Hardened mode is enforced when either the options or the portfolio requests it.
+/// `maxfev` is a single hard budget shared by the landscape probe, primary solver,
+/// Newton refinement, and Hardened recovery. On exhaustion the best finite point
+/// evaluated within that budget is returned with `MaxEvaluations`. Callback stops
+/// are terminal and never start a refinement or recovery attempt.
 pub fn minimize_with_casp_portfolio<F>(
     fun: F,
     x0: &[f64],
@@ -578,6 +583,95 @@ where
     })
 }
 
+/// One evaluation counter for the entire portfolio invocation. Some standalone
+/// solvers check their SciPy-compatible budget only between iterations, so passing
+/// each one a remaining count alone cannot enforce the portfolio's hard limit.
+struct CaspObjective<'a, F> {
+    fun: &'a F,
+    limit: Option<usize>,
+    evaluations: Cell<usize>,
+    refused: Cell<bool>,
+    best: RefCell<Option<(Vec<f64>, f64)>>,
+}
+
+impl<'a, F: Fn(&[f64]) -> f64> CaspObjective<'a, F> {
+    fn new(fun: &'a F, limit: Option<usize>) -> Self {
+        Self {
+            fun,
+            limit,
+            evaluations: Cell::new(0),
+            refused: Cell::new(false),
+            best: RefCell::new(None),
+        }
+    }
+
+    fn remaining(&self) -> Option<usize> {
+        self.limit
+            .map(|limit| limit.saturating_sub(self.evaluations.get()))
+    }
+
+    fn eval(&self, x: &[f64]) -> f64 {
+        if self.remaining() == Some(0) {
+            self.refused.set(true);
+            // This sentinel stops the numerical driver without invoking the
+            // user's objective. The portfolio translates it to MaxEvaluations,
+            // including a Hardened driver's non-finite error.
+            return f64::NAN;
+        }
+        let value = (self.fun)(x);
+        self.evaluations
+            .set(self.evaluations.get().saturating_add(1));
+        // Unlimited calls do not need to retain trial points: the solver owns
+        // its accepted iterate, and the counter alone fixes retry accounting.
+        if self.limit.is_some() && value.is_finite() && x.iter().all(|v| v.is_finite()) {
+            let mut best = self.best.borrow_mut();
+            if best.as_ref().is_none_or(|(_, old)| value < *old) {
+                *best = Some((x.to_vec(), value));
+            }
+        }
+        value
+    }
+
+    fn exhausted_result(&self, x0: &[f64], previous: Option<OptimizeResult>) -> OptimizeResult {
+        let mut result = previous.unwrap_or_else(|| OptimizeResult {
+            x: x0.to_vec(),
+            fun: None,
+            success: false,
+            status: ConvergenceStatus::MaxEvaluations,
+            message: String::new(),
+            nfev: 0,
+            njev: 0,
+            nhev: 0,
+            nit: 0,
+            jac: None,
+            hess_inv: None,
+            maxcv: None,
+        });
+        if let Some((x, value)) = self.best.borrow().as_ref() {
+            if result.x != *x {
+                // A trial point need not be the solver's accepted iterate;
+                // its derivative diagnostics must not be reused at another x.
+                result.jac = None;
+                result.hess_inv = None;
+            }
+            result.x.clone_from(x);
+            result.fun = Some(*value);
+        }
+        result.success = false;
+        result.status = ConvergenceStatus::MaxEvaluations;
+        result.message = String::from("CASP objective evaluation budget exhausted");
+        result.nfev = self.evaluations.get();
+        result
+    }
+}
+
+fn casp_requested_stop(status: ConvergenceStatus) -> bool {
+    matches!(
+        status,
+        ConvergenceStatus::CallbackStop | ConvergenceStatus::MaxEvaluations
+    )
+}
+
 fn minimize_with_casp_portfolio_impl<F>(
     fun: F,
     x0: &[f64],
@@ -619,6 +713,11 @@ where
         });
     }
     validate_bounds_for_x0(x0, options.bounds)?;
+    if options.maxfev == Some(0) {
+        return Err(OptError::InvalidArgument {
+            detail: String::from("maxfev must be >= 1"),
+        });
+    }
 
     // br-szq1n.9 / frankenscipy-7tb8d.8: bounds are a feasibility constraint, not a preference.
     // L-BFGS-B and Nelder-Mead honour arbitrary bounds, and DIRECT requires every side finite;
@@ -654,6 +753,8 @@ where
         }
     };
 
+    let objective = CaspObjective::new(&fun, options.maxfev);
+    let fun = |x: &[f64]| objective.eval(x);
     let probe = probe_objective_landscape(&fun, x0, options, is_noisy, is_multimodal)?;
     let cond_estimate = probe.cond_estimate;
     let effective_noisy = probe.is_noisy;
@@ -666,138 +767,156 @@ where
         &feasible,
     );
 
+    if action == OptSolverAction::DIRECT && !all_bounds_finite {
+        return Err(OptError::InvalidArgument {
+            detail: String::from(
+                "DIRECT requires explicit finite lower and upper bounds on every variable",
+            ),
+        });
+    }
+
     let solver_options = MinimizeOptions {
-        maxfev: options
-            .maxfev
-            .map(|limit| limit.saturating_sub(probe.probe_nfev).max(1)),
+        maxfev: objective.remaining(),
         ..options
     };
 
-    let (result, fallback_active) = match action {
-        OptSolverAction::BFGS => {
-            let res = bfgs(&fun, x0, solver_options)?;
-            (res, false)
+    let primary = || -> Result<OptimizeResult, OptError> {
+        if objective.remaining() == Some(0) {
+            return Ok(objective.exhausted_result(x0, None));
         }
-        OptSolverAction::LBFGSB => {
-            let res = lbfgsb(&fun, x0, solver_options, solver_options.bounds)?;
-            (res, false)
-        }
-        OptSolverAction::NelderMead => {
-            let res = nelder_mead(&fun, x0, solver_options)?;
-            (res, false)
-        }
-        OptSolverAction::TrustRegionNewtonCG => {
-            let mut res = newton_cg(&fun, x0, solver_options)?;
-            // When called with a bare closure (`gradient: None`), the first Newton-CG pass
-            // steps the stiff coordinates into the valley bottom (dropping f(x) by orders of
-            // magnitude), where a single warm-started Newton-CG pass resolves the soft
-            // coordinates without f(x0) cancellation roundoff. When `gradient`/`hess`/`hessp`
-            // is supplied, preserve the single SciPy Newton-CG run verbatim.
-            if solver_options.gradient.is_none()
-                && solver_options.hess.is_none()
-                && solver_options.hessp.is_none()
-                && res.nit > 0
-                && res.x.as_slice() != x0
-            {
-                let refine_options = MinimizeOptions {
-                    maxfev: solver_options
-                        .maxfev
-                        .map(|limit| limit.saturating_sub(res.nfev).max(1)),
-                    ..solver_options
-                };
-                if let Ok(polished) = newton_cg(&fun, &res.x, refine_options)
-                    && (polished.success
-                        || polished.fun.unwrap_or(f64::INFINITY) < res.fun.unwrap_or(f64::INFINITY))
+        match action {
+            OptSolverAction::BFGS => bfgs(&fun, x0, solver_options),
+            OptSolverAction::LBFGSB => lbfgsb(&fun, x0, solver_options, solver_options.bounds),
+            OptSolverAction::NelderMead => nelder_mead(&fun, x0, solver_options),
+            OptSolverAction::TrustRegionNewtonCG => {
+                let mut res = newton_cg(&fun, x0, solver_options)?;
+                // When called with a bare closure (`gradient: None`), the first Newton-CG pass
+                // steps the stiff coordinates into the valley bottom (dropping f(x) by orders of
+                // magnitude), where a single warm-started Newton-CG pass resolves the soft
+                // coordinates without f(x0) cancellation roundoff. When `gradient`/`hess`/`hessp`
+                // is supplied, preserve the single SciPy Newton-CG run verbatim.
+                if solver_options.gradient.is_none()
+                    && solver_options.hess.is_none()
+                    && solver_options.hessp.is_none()
+                    && res.nit > 0
+                    && res.x.as_slice() != x0
+                    && !casp_requested_stop(res.status)
+                    && objective.remaining() != Some(0)
                 {
-                    res = OptimizeResult {
-                        success: res.success || polished.success,
-                        status: if polished.success {
-                            polished.status
-                        } else {
-                            res.status
-                        },
-                        message: if polished.success {
-                            polished.message
-                        } else {
-                            res.message
-                        },
-                        nfev: res.nfev.saturating_add(polished.nfev),
-                        njev: res.njev.saturating_add(polished.njev),
-                        nhev: res.nhev.saturating_add(polished.nhev),
-                        nit: res.nit.saturating_add(polished.nit),
-                        ..polished
+                    let refine_options = MinimizeOptions {
+                        maxfev: objective.remaining(),
+                        ..solver_options
                     };
+                    if let Ok(mut polished) = newton_cg(&fun, &res.x, refine_options) {
+                        let njev = res.njev.saturating_add(polished.njev);
+                        let nhev = res.nhev.saturating_add(polished.nhev);
+                        let nit = res.nit.saturating_add(polished.nit);
+                        if casp_requested_stop(polished.status)
+                            || polished.success
+                            || (!res.success
+                                && polished.fun.unwrap_or(f64::INFINITY)
+                                    < res.fun.unwrap_or(f64::INFINITY))
+                        {
+                            polished.njev = njev;
+                            polished.nhev = nhev;
+                            polished.nit = nit;
+                            res = polished;
+                        } else {
+                            res.njev = njev;
+                            res.nhev = nhev;
+                            res.nit = nit;
+                        }
+                    }
                 }
+                Ok(res)
             }
-            (res, false)
-        }
-        OptSolverAction::DIRECT => {
-            if !all_bounds_finite {
-                return Err(OptError::InvalidArgument {
-                    detail: String::from(
-                        "DIRECT requires explicit finite lower and upper bounds on every variable",
-                    ),
-                });
+            OptSolverAction::DIRECT => {
+                let bnds = options.bounds.expect("verified all_bounds_finite");
+                let (lb, ub): (Vec<f64>, Vec<f64>) = bnds
+                    .iter()
+                    .map(|&(lo, hi)| (lo.expect("finite lower"), hi.expect("finite upper")))
+                    .unzip();
+                let direct_bounds = Bounds::new(lb, ub)?;
+                let direct_defaults = crate::direct::DirectOptions::default();
+                let direct_res = crate::direct::direct(
+                    &fun,
+                    &direct_bounds,
+                    crate::direct::DirectOptions {
+                        maxfun: solver_options.maxfev,
+                        maxiter: solver_options.maxiter.unwrap_or(direct_defaults.maxiter),
+                        mode: solver_options.mode,
+                        ..direct_defaults
+                    },
+                )?;
+                let res = OptimizeResult {
+                    x: direct_res.x,
+                    fun: Some(direct_res.fun),
+                    nit: direct_res.nit,
+                    nfev: direct_res.nfev,
+                    njev: 0,
+                    nhev: 0,
+                    success: direct_res.success,
+                    status: if direct_res.success {
+                        ConvergenceStatus::Success
+                    } else if direct_res.status == 1 {
+                        ConvergenceStatus::MaxEvaluations
+                    } else {
+                        ConvergenceStatus::MaxIterations
+                    },
+                    message: direct_res.message,
+                    jac: None,
+                    hess_inv: None,
+                    maxcv: None,
+                };
+                Ok(res)
             }
-            let bnds = options.bounds.expect("verified all_bounds_finite");
-            let (lb, ub): (Vec<f64>, Vec<f64>) = bnds
-                .iter()
-                .map(|&(lo, hi)| (lo.expect("finite lower"), hi.expect("finite upper")))
-                .unzip();
-            let direct_bounds = Bounds::new(lb, ub)?;
-            let direct_defaults = crate::direct::DirectOptions::default();
-            let direct_res = crate::direct::direct(
-                &fun,
-                &direct_bounds,
-                crate::direct::DirectOptions {
-                    maxfun: solver_options.maxfev,
-                    maxiter: solver_options.maxiter.unwrap_or(direct_defaults.maxiter),
-                    mode: solver_options.mode,
-                    ..direct_defaults
-                },
-            )?;
-            let res = OptimizeResult {
-                x: direct_res.x,
-                fun: Some(direct_res.fun),
-                nit: direct_res.nit,
-                nfev: direct_res.nfev,
-                njev: 0,
-                nhev: 0,
-                success: direct_res.success,
-                status: if direct_res.success {
-                    ConvergenceStatus::Success
-                } else if direct_res.status == 1 {
-                    ConvergenceStatus::MaxEvaluations
-                } else {
-                    ConvergenceStatus::MaxIterations
-                },
-                message: direct_res.message,
-                jac: None,
-                hess_inv: None,
-                maxcv: None,
-            };
-            (res, false)
         }
+    };
+
+    let result = match primary() {
+        Ok(result) => result,
+        Err(_) if objective.refused.get() => objective.exhausted_result(x0, None),
+        Err(error) => return Err(error),
     };
 
     // The Hardened retry uses Nelder-Mead, which receives the same `options` and so
-    // honours the same bounds (br-szq1n.7).
+    // honours the same bounds (br-szq1n.7). It receives only the remaining shared
+    // budget and must never restart an intentional callback or evaluation stop.
     let (mut final_res, final_fallback) = if !result.success
-        && action != OptSolverAction::DIRECT
+        && !casp_requested_stop(result.status)
+        && !matches!(
+            action,
+            OptSolverAction::DIRECT | OptSolverAction::NelderMead
+        )
         && options.mode == RuntimeMode::Hardened
+        && objective.remaining() != Some(0)
+        && !objective.refused.get()
     {
-        match nelder_mead(&fun, x0, solver_options) {
+        let fallback_options = MinimizeOptions {
+            maxfev: objective.remaining(),
+            ..solver_options
+        };
+        match nelder_mead(&fun, x0, fallback_options) {
             Ok(mut nm) => {
-                nm.nfev = nm.nfev.saturating_add(result.nfev);
+                nm.njev = nm.njev.saturating_add(result.njev);
+                nm.nhev = nm.nhev.saturating_add(result.nhev);
+                nm.nit = nm.nit.saturating_add(result.nit);
                 (nm, true)
             }
-            Err(_) => (result, fallback_active),
+            Err(_) => (result, true),
         }
     } else {
-        (result, fallback_active)
+        (result, false)
     };
 
-    final_res.nfev = final_res.nfev.saturating_add(probe.probe_nfev);
+    if objective.refused.get()
+        || (!final_res.success
+            && final_res.status != ConvergenceStatus::CallbackStop
+            && objective.remaining() == Some(0))
+    {
+        final_res = objective.exhausted_result(x0, Some(final_res));
+    }
+    final_res.nfev = objective.evaluations.get();
 
     // Note: Newton-CG's `result.jac` is the gradient at the start of the last outer iteration
     // (before the final Newton step), not at `result.x`.
@@ -826,9 +945,11 @@ where
         expected_losses: expected_losses.to_vec(),
         chosen_expected_loss: chosen_loss,
         fallback_active: final_fallback,
-        gradient_norm: Some(final_grad_norm),
+        // Caller-requested termination is not evidence that a solver failed
+        // on this landscape. Do not train the stability calibrator on it.
+        gradient_norm: (!casp_requested_stop(final_res.status)).then_some(final_grad_norm),
     });
-    if !final_res.success {
+    if !final_res.success && !casp_requested_stop(final_res.status) {
         portfolio.observe_step_failure(final_grad_norm.max(1.0));
     }
 
@@ -861,7 +982,7 @@ where
             },
             &format!("CASP selected {action:?}"),
         );
-        if final_fallback {
+        if final_fallback && final_res.success {
             audit.recover(
                 "casp_opt_to_nelder_mead_fallback",
                 "recovered: Nelder-Mead fallback succeeded after primary solver non-convergence",
@@ -5289,6 +5410,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10054,13 +10176,212 @@ mod tests {
             if maxiter == Some(1) {
                 assert_eq!(result.result.nit, 1);
             } else {
-                // DIRECT checks maxfun between rectangle subdivisions, as SciPy does.
-                assert!(
-                    calls.get() < 40,
-                    "caller budget must replace the DIRECT default"
-                );
+                // The standalone driver checks maxfun between subdivisions;
+                // CASP's shared budget must also bound those extra samples.
+                assert!(calls.get() <= maxfev.expect("bounded case"));
             }
         }
+    }
+
+    #[test]
+    fn casp_shared_budget_bounds_every_action_and_recovery() {
+        let bounds = [(Some(-10.0), Some(10.0)); 2];
+        let limits = [1, 2, 7, 9, 14, 15, 16, 17, 20, 31, 45, 80];
+        let mut seen = Vec::new();
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            for route in 0..5 {
+                for limit in limits {
+                    let calls = Cell::new(0);
+                    let mut portfolio = OptSolverPortfolio::new(mode, 4);
+                    let result = minimize_with_casp_portfolio(
+                        |x| {
+                            calls.set(calls.get() + 1);
+                            assert!(
+                                calls.get() <= limit,
+                                "route={route}, {mode:?}, limit={limit}"
+                            );
+                            if route == 4 {
+                                (x[0] - 2.0).powi(2) + 1e8 * (x[1] + 3.0).powi(2)
+                            } else {
+                                convex_bowl(x)
+                            }
+                        },
+                        &[1.0, 1.0],
+                        MinimizeOptions {
+                            maxfev: Some(limit),
+                            // A short primary run also exercises Hardened recovery.
+                            maxiter: Some(2),
+                            tol: Some(1e-12),
+                            bounds: matches!(route, 1 | 3).then_some(bounds.as_slice()),
+                            mode,
+                            ..MinimizeOptions::default()
+                        },
+                        &mut portfolio,
+                        route == 2,
+                        route == 3,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("route={route}, {mode:?}, limit={limit}: {error}")
+                    });
+                    if !seen.contains(&result.chosen_action) {
+                        seen.push(result.chosen_action);
+                    }
+                    assert_eq!(result.result.nfev, calls.get());
+                    assert!(calls.get() <= limit);
+                    assert!(result.result.x.iter().all(|x| x.is_finite()));
+                    assert!(result.result.fun.is_some_and(f64::is_finite));
+                    if !result.result.success && calls.get() == limit {
+                        assert_eq!(result.result.status, ConvergenceStatus::MaxEvaluations);
+                    }
+                    if limit <= 15 {
+                        assert!(!result.fallback_active, "probe consumed the entire budget");
+                        assert_eq!(portfolio.calibrator().total_predictions(), 0);
+                    }
+                }
+            }
+        }
+        for action in OptSolverAction::ALL {
+            assert!(
+                seen.contains(&action),
+                "budget test did not exercise {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn casp_exhausted_probe_returns_an_evaluated_point_and_rejects_zero_budget() {
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let mut portfolio = OptSolverPortfolio::new(mode, 4);
+            let calls = Cell::new(0);
+            let seen = RefCell::new(Vec::new());
+            let objective = |x: &[f64]| {
+                calls.set(calls.get() + 1);
+                let value = convex_bowl(x);
+                seen.borrow_mut().push((x.to_vec(), value));
+                value
+            };
+            let options = MinimizeOptions {
+                mode,
+                maxfev: Some(0),
+                ..MinimizeOptions::default()
+            };
+            assert!(matches!(
+                minimize_with_casp(&objective, &[1.0, 1.0], options, &mut portfolio),
+                Err(OptError::InvalidArgument { .. })
+            ));
+            assert_eq!(calls.get(), 0);
+            let result = minimize_with_casp(
+                objective,
+                &[1.0, 1.0],
+                MinimizeOptions {
+                    maxfev: Some(4),
+                    ..options
+                },
+                &mut portfolio,
+            )
+            .expect("probe exhausts budget without starting a solver");
+            assert_eq!(calls.get(), 4);
+            assert_eq!(result.result.nfev, 4);
+            assert_eq!(result.result.status, ConvergenceStatus::MaxEvaluations);
+            assert!(!result.result.success);
+            let samples = seen.borrow();
+            let best = samples.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            assert_eq!(result.result.x, best.0);
+            assert_eq!(result.result.fun, Some(best.1));
+        }
+    }
+
+    #[test]
+    fn casp_callback_stop_is_terminal_in_strict_and_hardened_modes() {
+        thread_local! {
+            static STOPS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn stop(_: &[f64]) -> bool {
+            STOPS.with(|count| count.set(count.get() + 1));
+            false
+        }
+        let bounds = [(Some(-10.0), Some(10.0)); 2];
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            for route in 0..4 {
+                STOPS.with(|count| count.set(0));
+                let calls = Cell::new(0);
+                let mut portfolio = OptSolverPortfolio::new(mode, 4);
+                let ledger = crate::audit::sync_audit_ledger();
+                let result = minimize_with_casp_portfolio_and_audit(
+                    |x| {
+                        STOPS.with(|count| {
+                            assert_eq!(count.get(), 0, "evaluated after callback stop")
+                        });
+                        calls.set(calls.get() + 1);
+                        if route == 3 {
+                            (x[0] - 2.0).powi(2) + 1e8 * (x[1] + 3.0).powi(2)
+                        } else {
+                            convex_bowl(x)
+                        }
+                    },
+                    &[1.0, 1.0],
+                    MinimizeOptions {
+                        callback: Some(stop),
+                        bounds: (route == 1).then_some(bounds.as_slice()),
+                        mode,
+                        ..MinimizeOptions::default()
+                    },
+                    &mut portfolio,
+                    route == 2,
+                    false,
+                    &ledger,
+                )
+                .expect("callback stop returns its final iterate");
+                assert_eq!(result.result.status, ConvergenceStatus::CallbackStop);
+                assert!(!result.result.success);
+                assert!(!result.fallback_active);
+                assert_eq!(result.result.nfev, calls.get());
+                STOPS.with(|count| assert_eq!(count.get(), 1));
+                assert_eq!(portfolio.calibrator().total_predictions(), 0);
+                assert!(ledger.lock().unwrap().entries().iter().all(|event| {
+                    !matches!(
+                        event.action,
+                        fsci_runtime::AuditAction::BoundedRecovery { .. }
+                    )
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn casp_failed_recovery_is_counted_without_a_success_certificate() {
+        let calls = Cell::new(0);
+        let mut portfolio = OptSolverPortfolio::new(RuntimeMode::Hardened, 4);
+        let ledger = crate::audit::sync_audit_ledger();
+        let result = minimize_with_casp_portfolio_and_audit(
+            |x| {
+                calls.set(calls.get() + 1);
+                convex_bowl(x)
+            },
+            &[1.0, 1.0],
+            MinimizeOptions {
+                maxiter: Some(1),
+                tol: Some(1e-14),
+                mode: RuntimeMode::Hardened,
+                ..MinimizeOptions::default()
+            },
+            &mut portfolio,
+            false,
+            false,
+            &ledger,
+        )
+        .expect("primary and recovery iteration limits are non-convergence");
+        assert_eq!(result.chosen_action, OptSolverAction::BFGS);
+        assert!(result.fallback_active);
+        assert!(!result.result.success);
+        assert_eq!(result.result.status, ConvergenceStatus::MaxIterations);
+        assert_eq!(result.result.nfev, calls.get());
+        assert!(ledger.lock().unwrap().entries().iter().all(|event| {
+            !matches!(
+                event.action,
+                fsci_runtime::AuditAction::BoundedRecovery { .. }
+            )
+        }));
     }
 
     #[test]
