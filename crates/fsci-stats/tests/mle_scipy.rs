@@ -10,10 +10,11 @@ use std::process::Command;
 use fsci_runtime::RuntimeMode;
 use fsci_stats::{
     Alpha, Argus, BetaDist, Burr3, Burr12, CensoredData, Chi, ChiSquared, ContinuousDistribution,
-    CrystalBall, DiscreteDistribution, ExponWeibull, FDistribution, FitError, FoldedCauchy,
+    CrystalBall, DiscreteDistribution, ExponPow, ExponWeibull, FDistribution, FitError, FoldedCauchy,
     GammaDist, JohnsonSU, Kappa3, Landau, LocationScale, LogSeries, Lognormal, Mielke, MleOptions,
     MleParameter, MleResult, Nakagami, NormInvGauss, Normal, RDist, RandInt, Rice, SkewCauchy,
-    StatsError, StudentT, Trapezoid, TruncNormal, TruncPareto, TruncWeibullMin, Weibull, Zipfian,
+    StatsError, StudentT, Trapezoid, TruncNormal, TruncPareto, TruncWeibullMin, VonMises, VonmisesLine,
+    Weibull, Zipfian,
     fit_mle, fit_mle_censored, fit_mle_location_scale, fit_mle_location_scale_censored,
     with_hardened_stats_caps, with_stats_runtime_mode,
 };
@@ -5463,4 +5464,399 @@ for sample in samples:
     }
     assert_eq!(compared, 40, "normal range MLE cases must all be compared");
     eprintln!("Normal range MLE compared cases = {compared}");
+}
+
+#[test]
+fn exponpow_mle_uses_likelihood_and_covers_the_positive_support() {
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            for data in [
+                vec![0.2_f64, 0.4, 0.6, 0.9],
+                vec![2.0, 3.0, 4.0],
+                vec![2.0, 2.0],
+                vec![0.01, 1.0, 1.0],
+                vec![1.0e-300, 1.0e-200],
+                vec![1.0e200, 1.0e300],
+                vec![f64::from_bits(1), 1.0e-300],
+                vec![
+                    f64::from_bits(1.0_f64.to_bits() - 1),
+                    f64::from_bits(1.0_f64.to_bits() - 2),
+                ],
+            ] {
+                let fitted = ExponPow::try_fit(&data).unwrap();
+                assert_eq!(ExponPow::fit(&data), fitted);
+                assert!(fitted.b.is_finite() && fitted.b > 0.0);
+                // Differentiate the density with respect to b directly;
+                // the fitter instead solves in normalized log coordinates.
+                let derivative = data
+                    .iter()
+                    .map(|&x| {
+                        let power = x.powf(fitted.b);
+                        fitted.b.recip() + x.ln() * (1.0 + power * (1.0 - power.exp()))
+                    })
+                    .sum::<f64>()
+                    / data.len() as f64;
+                assert!(
+                    (fitted.b * derivative).abs() < 2.0e-12,
+                    "ExponPow likelihood score: data={data:?}, fit={fitted:?}, score={derivative}"
+                );
+                let nll = likelihood(&fitted, &data);
+                assert!(nll.is_finite());
+                for factor in [0.99, 1.01] {
+                    assert!(nll < likelihood(&ExponPow::new(factor * fitted.b), &data));
+                }
+            }
+
+            let generator = ExponPow::new(2.5);
+            let sample = [0.25, 0.5, 0.75].map(|q| generator.ppf(q));
+            let fitted = ExponPow::try_fit(&sample).unwrap();
+            assert!(likelihood(&generator, &sample) - likelihood(&fitted, &sample) > 0.2);
+            assert!(matches!(
+                ExponPow::try_fit(&[1.0, 1.0]),
+                Err(FitError::NonConvergent(_))
+            ));
+        });
+    }
+}
+
+#[test]
+fn von_mises_mle_solves_the_score_and_preserves_high_concentration() {
+    use std::f64::consts::{PI, TAU};
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            let sample = [-1.0_f64, -0.2, 0.0, 0.3, 1.8];
+            let fitted = VonMises::try_fit(&sample).unwrap();
+            assert_eq!(VonMises::fit(&sample), fitted);
+            let resultant = sample.iter().map(|x| (x - fitted.loc).cos()).sum::<f64>()
+                / sample.len() as f64;
+            let ratio = fsci_special::i1e_scalar(fitted.kappa)
+                / fsci_special::i0e_scalar(fitted.kappa);
+            assert!((resultant - ratio).abs() < 2.0e-14);
+            let direction_score = sample.iter().map(|x| (x - fitted.loc).sin()).sum::<f64>();
+            assert!(direction_score.abs() < 2.0e-14);
+            let old_kappa = if resultant < 0.53 {
+                2.0 * resultant + resultant.powi(3) + 5.0 * resultant.powi(5) / 6.0
+            } else if resultant < 0.85 {
+                -0.4 + 1.39 * resultant + 0.43 / (1.0 - resultant)
+            } else {
+                1.0 / (resultant.powi(3) - 4.0 * resultant.powi(2) + 3.0 * resultant)
+            };
+            assert!(
+                likelihood(&VonMises::new(old_kappa, fitted.loc), &sample)
+                    - likelihood(&fitted, &sample)
+                    > 1.0e-6
+            );
+            let shifted = sample.map(|x| x + 20.0 * TAU);
+            let shifted_fit = VonMises::try_fit(&shifted).unwrap();
+            assert!((shifted_fit.kappa / fitted.kappa - 1.0).abs() < 2.0e-13);
+            assert!((shifted_fit.loc - fitted.loc).abs() < 2.0e-13);
+
+            for width in [1.0e-3_f64, 1.0e-8, 1.0e-150, 1.0e-154] {
+                let sample = [-width, 0.0, width];
+                let fit = VonMises::try_fit(&sample).unwrap();
+                assert!(fit.loc.abs() <= 8.0 * f64::EPSILON * width);
+                assert!(fit.kappa.is_finite() && fit.kappa > 0.0);
+                // As the sample contracts, the exact MLE tends to the normal
+                // precision 1/mean(x^2). The O(width^2) correction vanishes
+                // below machine precision for the last three widths.
+                let tolerance = if width == 1.0e-3 { 1.0e-6 } else { 2.0e-14 };
+                assert!((fit.kappa * width * width - 1.5).abs() < tolerance);
+                assert!(
+                    sample
+                        .iter()
+                        .all(|&x| fit.pdf(x).is_finite() && fit.pdf(x) > 0.0)
+                );
+                assert!(sample.iter().all(|&x| fit.logpdf(x).is_finite()));
+                assert!(fit.entropy().is_finite());
+                if width < 1.0e-3 {
+                    let normal_log_peak = 0.5 * (fit.kappa.ln() - (2.0 * PI).ln());
+                    assert!((fit.logpdf(0.0) - normal_log_peak).abs() < 1.0e-12);
+                    assert!((fit.logpdf(width) - (normal_log_peak - 0.75)).abs() < 1.0e-12);
+                    assert!((fit.entropy() - (0.5 - normal_log_peak)).abs() < 1.0e-12);
+                }
+                let densities = fit.pdf_many(&sample);
+                let log_densities = fit.logpdf_many(&sample);
+                for (i, (&density, &log_density)) in
+                    densities.iter().zip(&log_densities).enumerate()
+                {
+                    assert_eq!(density.to_bits(), fit.pdf(sample[i]).to_bits());
+                    assert_eq!(log_density.to_bits(), fit.logpdf(sample[i]).to_bits());
+                }
+            }
+            // Wrapping a circular mean can round by an appreciable fraction
+            // of an adjacent-float sample's spread. Concentration must maximize
+            // the likelihood at the location that the returned model stores.
+            for center in [4.0_f64, -4.0] {
+                let sample = [center, center.next_up()];
+                let fit = VonMises::try_fit(&sample).unwrap();
+                let nll = likelihood(&fit, &sample);
+                assert!(nll.is_finite());
+                for factor in [0.99, 1.01] {
+                    let neighbor = VonMises::new(factor * fit.kappa, fit.loc);
+                    assert!(nll < likelihood(&neighbor, &sample));
+                }
+            }
+            assert!(matches!(
+                VonMises::try_fit(&[0.0, 0.0]),
+                Err(FitError::NonConvergent(_))
+            ));
+            assert!(matches!(
+                VonMises::try_fit(&[-1.0e-200, 1.0e-200]),
+                Err(FitError::NonConvergent(_))
+            ));
+        });
+    }
+}
+
+#[test]
+fn von_mises_line_mle_keeps_observations_inside_the_fitted_support() {
+    use std::f64::consts::PI;
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            for sample in [
+                vec![5.0, 5.1, 5.5],
+                vec![-3.0, 1.0, 1.0, 1.0],
+                vec![-6.9, -6.9, -6.9, -2.9],
+                vec![0.1, 4.1, 4.1, 4.1],
+                vec![-3.0, -2.9, 2.9, 3.0],
+                vec![-PI, PI],
+            ] {
+                let fitted = VonmisesLine::try_fit(&sample).unwrap();
+                let (lower, upper) = fitted.support();
+                assert!(sample.iter().all(|&x| x >= lower && x <= upper));
+                assert!(likelihood(&fitted, &sample).is_finite());
+                let average_cos = sample.iter().map(|&x| (x - fitted.loc).cos()).sum::<f64>()
+                    / sample.len() as f64;
+                if fitted.kappa > 0.0 {
+                    let ratio = fsci_special::i1e_scalar(fitted.kappa)
+                        / fsci_special::i0e_scalar(fitted.kappa);
+                    assert!((ratio - average_cos).abs() < 1.0e-13);
+                } else {
+                    assert!(average_cos <= 0.0);
+                }
+            }
+            let sample = [-3.0, 1.0, 1.0, 1.0];
+            let fitted = VonmisesLine::try_fit(&sample).unwrap();
+            assert_eq!(fitted.loc, PI - 3.0);
+            assert!(fitted.kappa > 0.0);
+            assert!(
+                likelihood(&fitted, &sample)
+                    < likelihood(&VonmisesLine::new(fitted.kappa, fitted.loc - 0.01), &sample)
+            );
+            assert!(matches!(
+                VonmisesLine::try_fit(&[-4.0, 4.0]),
+                Err(FitError::UnsupportedData(_))
+            ));
+            assert!(VonMises::try_fit(&[-4.0, 4.0]).is_ok());
+        });
+    }
+}
+
+#[test]
+fn exponpow_and_von_mises_mle_validate_inputs_and_honor_caps() {
+    for sample in [vec![], vec![0.5]] {
+        assert!(matches!(
+            ExponPow::try_fit(&sample),
+            Err(FitError::InsufficientData { .. })
+        ));
+        assert!(matches!(
+            VonMises::try_fit(&sample),
+            Err(FitError::InsufficientData { .. })
+        ));
+        assert!(matches!(
+            VonmisesLine::try_fit(&sample),
+            Err(FitError::InsufficientData { .. })
+        ));
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            ExponPow::try_fit(&[0.5, bad]),
+            Err(FitError::UnsupportedData(_))
+        ));
+        assert!(matches!(
+            VonMises::try_fit(&[0.5, bad]),
+            Err(FitError::UnsupportedData(_))
+        ));
+        assert!(matches!(
+            VonmisesLine::try_fit(&[0.5, bad]),
+            Err(FitError::UnsupportedData(_))
+        ));
+    }
+    for bad in [-1.0, 0.0] {
+        assert!(matches!(
+            ExponPow::try_fit(&[0.5, bad]),
+            Err(FitError::UnsupportedData(_))
+        ));
+    }
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(2, 2, || {
+            let sample = [0.2, 0.3, 0.4];
+            assert!(matches!(
+                ExponPow::try_fit(&sample),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+            assert!(matches!(
+                VonMises::try_fit(&sample),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+            assert!(matches!(
+                VonmisesLine::try_fit(&sample),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+            assert!(ExponPow::try_fit(&sample[..2]).is_ok());
+            assert!(VonMises::try_fit(&sample[..2]).is_ok());
+            assert!(VonmisesLine::try_fit(&sample[..2]).is_ok());
+        });
+    });
+}
+
+#[test]
+fn exponpow_and_von_mises_mle_match_live_scipy() {
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let available = Command::new(&python)
+        .args(["-c", "import numpy; import scipy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(!required, "required SciPy oracle is unavailable via {python}");
+        eprintln!("SKIP ExponPow/VonMises MLE: SciPy oracle unavailable; compared cases = 0");
+        return;
+    }
+    let script = r#"
+import os
+import numpy as np
+import scipy
+from scipy import optimize, stats
+
+print('versions', scipy.__version__, np.__version__)
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+
+def optimizer(func, x0, args=(), disp=0):
+    return optimize.fmin(func, x0, args=args, disp=disp,
+                         xtol=2e-11, ftol=1e-10, maxiter=10000, maxfun=20000)
+
+def emit(family, index, data, shape, loc, distribution):
+    nll = -np.sum(distribution.logpdf(data, shape, loc=loc, scale=1))
+    assert np.isfinite(nll), (family, index, shape, loc, nll)
+    print(family, index, *(format(x, '.17g') for x in [shape, loc, nll]))
+    print(' '.join(format(x, '.17g') for x in data))
+
+for index, shape in enumerate([0.15, 0.6, 2.0, 8.0, 50.0]):
+    data = stats.exponpow.rvs(shape, size=2000,
+                             random_state=np.random.default_rng(13000 + index))
+    fitted, loc, _ = stats.exponpow.fit(data, shape, floc=0, fscale=1,
+                                       optimizer=optimizer)
+    emit('exponpow', index, data, fitted, loc, stats.exponpow)
+for index, sample in enumerate([[2., 3., 4.], [0.01, 1., 1.]], start=5):
+    data = np.array(sample)
+    fitted, loc, _ = stats.exponpow.fit(data, floc=0, fscale=1,
+                                       optimizer=optimizer)
+    emit('exponpow', index, data, fitted, loc, stats.exponpow)
+
+for index, (shape, loc) in enumerate(zip([0.05, 0.7, 3., 20., 2000.],
+                                        [-2.6, 0.4, 2.8, -3., 1.2])):
+    data = stats.vonmises.rvs(shape, loc=loc, size=2000,
+                             random_state=np.random.default_rng(14000 + index))
+    fitted, fitted_loc, _ = stats.vonmises.fit(data, fscale=1)
+    emit('vonmises', index, data, fitted, fitted_loc, stats.vonmises)
+
+for index, (shape, loc) in enumerate(zip([2., 10., 100.], [0., 5., -6.])):
+    # Keep observations on the actual finite support rather than wrapping
+    # the translated sample into the circular distribution's principal range.
+    data = np.random.default_rng(15000 + index).vonmises(0., shape, 2000) + loc
+    fitted, fitted_loc, _ = stats.vonmises_line.fit(
+        data, shape, loc=loc, fscale=1, optimizer=optimizer)
+    emit('vonmises_line', index, data, fitted, fitted_loc, stats.vonmises_line)
+
+# The generic line optimizer can return locations that exclude observations.
+# At this constrained endpoint, solve concentration with fixed loc and still
+# evaluate the finite-support SciPy density; an infinite oracle is an error.
+data = np.array([-3., 1., 1., 1.])
+loc = np.pi - 3.
+fitted, _, _ = stats.vonmises.fit(data, floc=loc, fscale=1)
+emit('vonmises_line', 3, data, fitted, loc, stats.vonmises_line)
+# Here every feasible location has negative mean cosine, so kappa=0 attains
+# the constrained maximum. Concentration is zero and location is unidentified.
+data = np.array([-3., -2.9, 2.9, 3.])
+emit('vonmises_line', 4, data, 0., 0., stats.vonmises_line)
+"#;
+    let output = Command::new(&python).args(["-c", script]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "SciPy ExponPow/VonMises MLE oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let versions = lines.next().expect("oracle version metadata");
+    eprintln!("ExponPow/VonMises MLE oracle {versions}");
+    if required {
+        assert_eq!(versions, "versions 1.17.1 2.4.3");
+    }
+    let mut compared = 0;
+    while let Some(header) = lines.next() {
+        let fields: Vec<_> = header.split_whitespace().collect();
+        assert_eq!(fields.len(), 5);
+        let family = fields[0];
+        let index = fields[1];
+        let expected_shape: f64 = fields[2].parse().unwrap();
+        let expected_loc: f64 = fields[3].parse().unwrap();
+        let expected_nll: f64 = fields[4].parse().unwrap();
+        assert!(expected_nll.is_finite());
+        let data: Vec<f64> = lines
+            .next()
+            .expect("oracle observations")
+            .split_whitespace()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            with_stats_runtime_mode(mode, || {
+                let (shape, loc, nll) = match family {
+                    "exponpow" => {
+                        let fit = ExponPow::try_fit(&data).unwrap();
+                        (fit.b, 0.0, likelihood(&fit, &data))
+                    }
+                    "vonmises" => {
+                        let fit = VonMises::try_fit(&data).unwrap();
+                        (fit.kappa, fit.loc, likelihood(&fit, &data))
+                    }
+                    "vonmises_line" => {
+                        let fit = VonmisesLine::try_fit(&data).unwrap();
+                        let (lower, upper) = fit.support();
+                        assert!(data.iter().all(|&x| x >= lower && x <= upper));
+                        (fit.kappa, fit.loc, likelihood(&fit, &data))
+                    }
+                    _ => panic!("unexpected oracle family {family}"),
+                };
+                let shape_tolerance = if family == "vonmises" { 2.0e-9 } else { 2.0e-5 };
+                assert!(
+                    (shape - expected_shape).abs()
+                        <= shape_tolerance * expected_shape.abs().max(1.0),
+                    "{family}[{index}], {mode:?}: shape={shape}, scipy={expected_shape}"
+                );
+                if expected_shape > 0.0 {
+                    let delta = loc - expected_loc;
+                    let error = if family == "vonmises" {
+                        delta.sin().atan2(delta.cos()).abs()
+                    } else {
+                        delta.abs()
+                    };
+                    assert!(
+                        error < 2.0e-6,
+                        "{family}[{index}], {mode:?}: loc={loc}, scipy={expected_loc}"
+                    );
+                }
+                assert!(
+                    nll.is_finite()
+                        && nll <= expected_nll + 1.0e-8 * expected_nll.abs().max(1.0),
+                    "{family}[{index}], {mode:?}: nll={nll}, scipy={expected_nll}"
+                );
+            });
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 34, "all ExponPow/VonMises oracle cases must be compared");
+    eprintln!("ExponPow/VonMises MLE compared cases = {compared}");
 }

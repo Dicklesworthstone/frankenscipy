@@ -1257,6 +1257,253 @@ fn compensated_mean(values: impl Iterator<Item = f64>, count: usize) -> f64 {
     mean
 }
 
+/// With location zero and scale one, the ExponPow log likelihood is strictly
+/// concave in b > 0. Its score is
+/// 1/b + mean(log(x) * (1 - x^b * expm1(x^b))). Scale the logarithms first so
+/// adjacent-to-one observations and extreme positive samples use the same
+/// bounded root problem. Only an all-ones sample has an unbounded likelihood.
+pub(crate) fn exponpow_shape_mle(data: &[f64]) -> Result<f64, FitError> {
+    validate_shape_sample(data, 2, "ExponPow")?;
+    if data.iter().any(|&x| x <= 0.0) {
+        return Err(FitError::UnsupportedData(
+            "ExponPow MLE requires strictly positive observations".into(),
+        ));
+    }
+    let mut logarithms: Vec<_> = data.iter().map(|x| x.ln()).collect();
+    let scale = logarithms.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Err(FitError::NonConvergent(
+            "ExponPow likelihood is unbounded when every observation is one".into(),
+        ));
+    }
+    for value in &mut logarithms {
+        *value /= scale;
+    }
+    let score = |scaled_shape: f64| {
+        1.0 + compensated_mean(
+            logarithms.iter().map(|&log_x| {
+                let t = scaled_shape * log_x;
+                let power = t.exp();
+                t * (1.0 - power * power.exp_m1())
+            }),
+            data.len(),
+        )
+    };
+    let mut upper = 1.0;
+    for _ in 0..128 {
+        let value = score(upper);
+        if value <= 0.0 {
+            let root = if value == 0.0 {
+                Some(upper)
+            } else {
+                polish_shape_maximum(0.0, upper, score)
+            };
+            let shape = root.unwrap_or(f64::NAN) / scale;
+            if shape.is_finite() && shape > 0.0 {
+                return Ok(shape);
+            }
+            break;
+        }
+        if value.is_nan() {
+            break;
+        }
+        upper *= 2.0;
+    }
+    Err(FitError::NonConvergent(
+        "ExponPow likelihood score has no resolved finite positive root".into(),
+    ))
+}
+
+/// 1 - I1(kappa)/I0(kappa), without subtracting two numbers rounded to one
+/// in the concentrated regime. The asymptotic coefficients follow from
+/// A' = 1 - A^2 - A/kappa for A = I1/I0. At kappa >= 50 the omitted terms
+/// are below f64 precision; below it the scaled Bessel functions are safe.
+pub(crate) fn von_mises_ratio_complement(kappa: f64) -> f64 {
+    if kappa < 50.0 {
+        return 1.0 - fsci_special::i1e_scalar(kappa) / fsci_special::i0e_scalar(kappa);
+    }
+    const COEFFICIENTS: [f64; 16] = [
+        0.5,
+        0.125,
+        0.125,
+        25.0 / 128.0,
+        13.0 / 32.0,
+        1073.0 / 1024.0,
+        103.0 / 32.0,
+        375733.0 / 32768.0,
+        23797.0 / 512.0,
+        55384775.0 / 262144.0,
+        2180461.0 / 2048.0,
+        24713030909.0 / 4194304.0,
+        72763141.0 / 2048.0,
+        7780757249041.0 / 33554432.0,
+        13342715521.0 / 8192.0,
+        26308967412122125.0 / 2147483648.0,
+    ];
+    let inverse = kappa.recip();
+    inverse
+        * COEFFICIENTS
+            .iter()
+            .rev()
+            .fold(0.0, |sum, &coefficient| coefficient + inverse * sum)
+}
+
+fn von_mises_concentration(resultant: f64, gap: f64) -> Result<f64, FitError> {
+    if resultant <= 0.0 {
+        // This attained boundary matters for the line distribution when the
+        // best location allowed by the sample's support still has r <= 0.
+        return Ok(0.0);
+    }
+    if !gap.is_finite() || gap <= 0.0 {
+        return Err(FitError::NonConvergent(
+            "VonMises likelihood has no finite concentration maximum".into(),
+        ));
+    }
+    let score = |kappa: f64| {
+        if resultant < 0.5 {
+            resultant - fsci_special::i1e_scalar(kappa) / fsci_special::i0e_scalar(kappa)
+        } else {
+            von_mises_ratio_complement(kappa) - gap
+        }
+    };
+    let mut upper = if resultant < 0.5 {
+        2.0 * resultant / (1.0 - resultant)
+    } else {
+        0.5 / gap
+    };
+    if !upper.is_finite() {
+        return Err(FitError::NonConvergent(
+            "VonMises MLE concentration exceeds the finite numeric range".into(),
+        ));
+    }
+    for _ in 0..128 {
+        let value = score(upper);
+        if value == 0.0 {
+            return Ok(upper);
+        }
+        if value < 0.0 {
+            return polish_shape_maximum(0.0, upper, score).ok_or_else(|| {
+                FitError::NonConvergent("VonMises concentration score did not converge".into())
+            });
+        }
+        if value.is_nan() || upper == f64::MAX {
+            break;
+        }
+        upper = (2.0 * upper).min(f64::MAX);
+    }
+    Err(FitError::NonConvergent(
+        "VonMises concentration score has no resolved finite root".into(),
+    ))
+}
+
+/// Fit the mean direction and concentration. The circular family is periodic;
+/// the line family must also fit every observation inside [loc-pi, loc+pi].
+/// Maximizing its mean cosine on that feasible location interval requires the
+/// circular mean or one of the two endpoints, followed by the same shape solve.
+pub(crate) fn von_mises_mle(data: &[f64], on_line: bool) -> Result<crate::VonMises, FitError> {
+    use std::f64::consts::{PI, TAU};
+
+    let family = if on_line { "VonmisesLine" } else { "VonMises" };
+    validate_shape_sample(data, 2, family)?;
+    if data.iter().all(|&x| x == data[0]) {
+        return Err(FitError::NonConvergent(format!(
+            "{family} likelihood is unbounded for a constant sample"
+        )));
+    }
+    let minimum = data.iter().copied().fold(f64::INFINITY, f64::min);
+    let maximum = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let width = maximum - minimum;
+    if on_line && (!width.is_finite() || width > TAU) {
+        return Err(FitError::UnsupportedData(
+            "VonmisesLine observations cannot span more than one period with scale fixed at one"
+                .into(),
+        ));
+    }
+    let origin = if on_line {
+        minimum + 0.5 * width
+    } else {
+        data[0]
+    };
+    let (origin_sine, origin_cosine) = origin.sin_cos();
+    let offsets: Vec<_> = data
+        .iter()
+        .map(|&x| {
+            let difference = x - origin;
+            if on_line || difference.abs() <= PI {
+                // Subtraction preserves a tiny spread around a common large
+                // offset; converting each observation to sin/cos first would
+                // round many distinct nearby directions to the same vector.
+                difference
+            } else {
+                // Separate argument reduction avoids overflow or lost phase
+                // when subtracting widely separated finite angles.
+                let (sine, cosine) = x.sin_cos();
+                (sine * origin_cosine - cosine * origin_sine)
+                    .atan2(cosine * origin_cosine + sine * origin_sine)
+            }
+        })
+        .collect();
+    let sine = compensated_mean(offsets.iter().map(|x| x.sin()), data.len());
+    let cosine = compensated_mean(offsets.iter().map(|x| x.cos()), data.len());
+    let mut shift = sine.atan2(cosine);
+    let loc = if on_line {
+        let mut lower_loc = maximum - PI;
+        let mut upper_loc = minimum + PI;
+        // Undoing the subtraction/addition can round an extreme observation
+        // just outside the public support. Move each endpoint inward by one
+        // representable location before maximizing on the feasible interval.
+        if lower_loc + PI < maximum {
+            lower_loc = lower_loc.next_up();
+        }
+        if upper_loc - PI > minimum {
+            upper_loc = upper_loc.next_down();
+        }
+        if lower_loc > upper_loc {
+            return Err(FitError::UnsupportedData(
+                "VonmisesLine has no representable location containing every observation".into(),
+            ));
+        }
+        let lower = lower_loc - origin;
+        let upper = upper_loc - origin;
+        if shift < lower || shift > upper {
+            let resultant = |direction: f64| sine * direction.sin() + cosine * direction.cos();
+            shift = if resultant(lower) >= resultant(upper) {
+                lower
+            } else {
+                upper
+            };
+        }
+        let loc = (origin + shift).clamp(lower_loc, upper_loc);
+        shift = loc - origin;
+        loc
+    } else {
+        let direction = origin + shift;
+        if (-PI..=PI).contains(&direction) {
+            shift = direction - origin;
+            direction
+        } else {
+            let (shift_sine, shift_cosine) = shift.sin_cos();
+            (origin_sine * shift_cosine + origin_cosine * shift_sine)
+                .atan2(origin_cosine * shift_cosine - origin_sine * shift_sine)
+        }
+    };
+    let resultant = sine * shift.sin() + cosine * shift.cos();
+    // Computing 1-hypot(mean(sin), mean(cos)) erases a concentration above
+    // about 1e16. Evaluate the half-angle identity at the returned location:
+    // rounding a wrapped circular mean can matter for a very narrow sample.
+    // Sharing the density's kernel keeps the fitted concentration consistent
+    // with the representable model, including that final location rounding.
+    let gap = compensated_mean(
+        data.iter().map(|&x| {
+            let half_sine = crate::von_mises_half_angle_sine(loc, x);
+            (2.0 * half_sine) * half_sine
+        }),
+        data.len(),
+    );
+    let kappa = von_mises_concentration(resultant, gap)?;
+    Ok(crate::VonMises { kappa, loc })
+}
+
 /// Shape MLE for a standardized skew normal. The score
 /// sum(x * phi(a*x) / Phi(a*x)) decreases strictly when both signs occur.
 /// Solve in a*max|x| coordinates and compare signed score sums in log space,
@@ -3790,5 +4037,41 @@ mod location_scale_fit_tests {
         let uniform = Trapezoid::new(0.0, 1.0, 0.0, 1.0e308);
         assert_eq!(uniform.logpdf(-1.0e-100), f64::NEG_INFINITY);
         assert!(uniform.logpdf(f64::NAN).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod shape_likelihood_regressions {
+    use super::*;
+    use crate::{ExponPow, VonMises};
+
+    #[test]
+    fn von_mises_ratio_complement_resolves_concentrated_limits() {
+        // 70-digit modified-Bessel references. Directly subtracting I1/I0
+        // from one loses significant digits and eventually returns zero.
+        for (kappa, expected) in [
+            (50.0, 0.010_051_032_621_502_247),
+            (100.0, 0.005_012_626_994_831_235),
+            (1_000.0, 0.000_500_125_125_195_719_8),
+            (1.0e16, 5.0e-17),
+        ] {
+            let actual = von_mises_ratio_complement(kappa);
+            assert!((actual / expected - 1.0).abs() <= 3.0 * f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn likelihood_fits_reject_unattained_maxima() {
+        assert!(matches!(
+            ExponPow::try_fit(&[1.0, 1.0]),
+            Err(FitError::NonConvergent(_))
+        ));
+        assert!(matches!(
+            VonMises::try_fit(&[0.5, 0.5]),
+            Err(FitError::NonConvergent(_))
+        ));
+        // A constant ExponPow sample away from one does have a finite MLE.
+        let fitted = ExponPow::try_fit(&[2.0, 2.0]).unwrap();
+        assert!((fitted.b - 0.464_629_057_768_808_2).abs() < 1.0e-14);
     }
 }

@@ -11676,6 +11676,26 @@ pub struct VonMises {
     pub loc: f64,
 }
 
+fn von_mises_half_angle_sine(loc: f64, x: f64) -> f64 {
+    let difference = x - loc;
+    if difference.abs() <= PI {
+        (0.5 * difference).sin()
+    } else {
+        // Reduce the original arguments separately when subtraction could
+        // overflow or discard the phase of a much smaller location.
+        let (sx, cx) = (0.5 * x).sin_cos();
+        let (sl, cl) = (0.5 * loc).sin_cos();
+        sx * cl - cx * sl
+    }
+}
+
+fn von_mises_log_density(kappa: f64, loc: f64, x: f64, log_normalizer: f64) -> f64 {
+    let half_sine = von_mises_half_angle_sine(loc, x);
+    // kappa*(cos(x-loc)-1) = -2*kappa*sin((x-loc)/2)^2. This order
+    // avoids both cancellation near the mode and premature square underflow.
+    -(kappa * half_sine) * (2.0 * half_sine) - log_normalizer
+}
+
 /// Ratios `I_k(κ)/I_0(κ)` for `k = 0..=k_max` (r[0] = 1) via one Miller DOWNWARD
 /// recurrence `r_{k−1} = r_{k+1} + (2k/κ) r_k` (seed r_m=0, normalize by r_0, with
 /// overflow rescaling). O(k_max) total, vs O(k_max) FRESH `I_k` Bessel evals (each
@@ -11722,25 +11742,23 @@ impl VonMises {
         Self { kappa, loc }
     }
 
-    /// Log-density at many angles, hoisting `ln(2π)` and `ln I₀(κ)` out of the
-    /// per-point loop. Byte-identical to mapping `logpdf` (same `− ln2π − ln_i0`
-    /// subtraction order).
+    /// Log-density at many angles, hoisting the scaled Bessel normalization.
+    /// Byte-identical to mapping `logpdf`, including concentrated distributions.
     #[must_use]
     pub fn logpdf_many(&self, xs: &[f64]) -> Vec<f64> {
-        let ln_2pi = (2.0 * PI).ln();
-        let ln_i0 = fsci_special::log_ive_scalar(0.0, self.kappa) + self.kappa;
+        let log_normalizer = (2.0 * PI).ln() + fsci_special::i0e_scalar(self.kappa).ln();
         par_continuous_map_min(xs, 65536, |x| {
-            self.kappa * (x - self.loc).cos() - ln_2pi - ln_i0
+            von_mises_log_density(self.kappa, self.loc, x, log_normalizer)
         })
     }
 
-    /// Density at many angles; hoists the `2π·I₀(κ)` denominator (Bessel I₀) like
+    /// Density at many angles with the same overflow-safe normalization as
     /// [`logpdf_many`](Self::logpdf_many). Byte-identical to mapping `pdf`.
     #[must_use]
     pub fn pdf_many(&self, xs: &[f64]) -> Vec<f64> {
-        let denom = 2.0 * PI * modified_bessel_i(0.0, self.kappa);
+        let log_normalizer = (2.0 * PI).ln() + fsci_special::i0e_scalar(self.kappa).ln();
         par_continuous_map_min(xs, 65536, |x| {
-            (self.kappa * (x - self.loc).cos()).exp() / denom
+            von_mises_log_density(self.kappa, self.loc, x, log_normalizer).exp()
         })
     }
 
@@ -11794,15 +11812,12 @@ impl VonMises {
 
 impl ContinuousDistribution for VonMises {
     fn pdf(&self, x: f64) -> f64 {
-        let i0 = modified_bessel_i(0.0, self.kappa);
-        (self.kappa * (x - self.loc).cos()).exp() / (2.0 * PI * i0)
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        // κ·cos(x−loc) − ln(2π) − ln I₀(κ); ln I₀(κ) = log_ive(0,κ) + κ stays
-        // finite for large κ where the pdf's I₀(κ) overflows. frankenscipy-7m3xk
-        let ln_i0 = fsci_special::log_ive_scalar(0.0, self.kappa) + self.kappa;
-        self.kappa * (x - self.loc).cos() - (2.0 * PI).ln() - ln_i0
+        let log_normalizer = (2.0 * PI).ln() + fsci_special::i0e_scalar(self.kappa).ln();
+        von_mises_log_density(self.kappa, self.loc, x, log_normalizer)
     }
 
     fn cdf(&self, x: f64) -> f64 {
@@ -11847,9 +11862,9 @@ impl ContinuousDistribution for VonMises {
         // PDF = exp(κ cos(x − loc)) / (2π · I_0(κ)).
         // E[cos(X − loc)] = I_1(κ)/I_0(κ), so
         //   h = ln(2π · I_0(κ)) − κ · I_1(κ)/I_0(κ).
-        let i0 = modified_bessel_i(0.0, self.kappa);
-        let i1 = modified_bessel_i(1.0, self.kappa);
-        (2.0 * PI * i0).ln() - self.kappa * i1 / i0
+        (2.0 * PI).ln()
+            + fsci_special::i0e_scalar(self.kappa).ln()
+            + self.kappa * mle::von_mises_ratio_complement(self.kappa)
     }
 
     fn skewness(&self) -> f64 {
@@ -11890,28 +11905,7 @@ impl ContinuousDistribution for VonMises {
     }
 
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        validate_finite_fit_data(data, 2, "VonMises")?;
-        let n = data.len() as f64;
-        let sin_mean = data.iter().map(|x| x.sin()).sum::<f64>() / n;
-        let cos_mean = data.iter().map(|x| x.cos()).sum::<f64>() / n;
-        let r = sin_mean.hypot(cos_mean).clamp(0.0, 1.0 - f64::EPSILON);
-        let loc = sin_mean.atan2(cos_mean);
-        let kappa = if r < 1.0e-12 {
-            0.0
-        } else if r < 0.53 {
-            2.0 * r + r.powi(3) + 5.0 * r.powi(5) / 6.0
-        } else if r < 0.85 {
-            -0.4 + 1.39 * r + 0.43 / (1.0 - r)
-        } else {
-            1.0 / (r.powi(3) - 4.0 * r.powi(2) + 3.0 * r)
-        };
-        if kappa.is_finite() && kappa >= 0.0 {
-            Ok(Self { kappa, loc })
-        } else {
-            Err(FitError::NonConvergent(format!(
-                "VonMises circular fit produced invalid kappa: {kappa}"
-            )))
-        }
+        mle::von_mises_mle(data, false)
     }
 }
 
@@ -11921,7 +11915,8 @@ impl ContinuousDistribution for VonMises {
 /// SciPy builds it as `vonmises_gen(a=-π, b=π)`, so inside that window its density, cdf and
 /// moments are [`VonMises`]'s. Outside it the density is 0 and the cdf stays at 0 below and 1
 /// above, where the circular `vonmises` repeats its density and adds one to the cdf per period.
-/// `ppf(0)`/`ppf(1)` are the window's ends, not ±∞. The fit is [`VonMises`]'s.
+/// `ppf(0)`/`ppf(1)` are the window's ends, not ±∞. Fitting keeps scale fixed at
+/// one and constrains location so that this finite window contains every sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VonmisesLine {
     pub kappa: f64,
@@ -12030,7 +12025,7 @@ impl ContinuousDistribution for VonmisesLine {
     }
 
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        VonMises::try_fit(data).map(|fitted| Self {
+        mle::von_mises_mle(data, true).map(|fitted| Self {
             kappa: fitted.kappa,
             loc: fitted.loc,
         })
@@ -61667,29 +61662,7 @@ impl ContinuousDistribution for ExponPow {
     }
 
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        validate_finite_fit_data(data, 2, "ExponPow")?;
-        for &x in data {
-            if x <= 0.0 {
-                return Err(FitError::UnsupportedData(format!(
-                    "ExponPow support is (0, infinity) for fitting; got {x}"
-                )));
-            }
-        }
-        let median = quantile(data, &[0.5])[0];
-        let median_base = (1.0_f64 - 0.5_f64.ln()).ln();
-        if !(0.0..1.0).contains(&median) {
-            return Err(FitError::NonConvergent(
-                "ExponPow median must lie in (0, 1) for standardized shape fit".to_owned(),
-            ));
-        }
-        let b = median_base.ln() / median.ln();
-        if b.is_finite() && b > 0.0 {
-            Ok(Self { b })
-        } else {
-            Err(FitError::NonConvergent(format!(
-                "ExponPow median fit produced invalid shape: {b}"
-            )))
-        }
+        mle::exponpow_shape_mle(data).map(|b| Self { b })
     }
 }
 
@@ -76002,10 +75975,12 @@ mod tests {
             "nct tail slope {slope} vs −11"
         );
 
-        // VonMises large κ: pdf's I₀(κ) overflows → pdf NaN/inf; logpdf finite.
+        // VonMises large κ: scaled normalization keeps both the density
+        // and its logarithm finite, even though unscaled I0 overflows.
         let vm = VonMises::new(800.0, 0.0);
-        assert!(!(vm.pdf(0.5) > 0.0 && vm.pdf(0.5).is_finite()));
+        assert!(vm.pdf(0.5) > 0.0 && vm.pdf(0.5).is_finite());
         assert!(vm.logpdf(0.5).is_finite(), "vonmises large-κ logpdf");
+        assert!((vm.pdf(0.5).ln() - vm.logpdf(0.5)).abs() < 1.0e-13);
         // NormInvGauss far tail: K₁(a·q) underflows → pdf NaN/0; the kve-based
         // logpdf (kve properly scaled) stays finite & large-negative.
         let nig = NormInvGauss::new(1.5, 0.5);
@@ -105261,7 +105236,9 @@ mod tests {
         let exponpow = ExponPow::new(2.5);
         let data = [exponpow.ppf(0.25), exponpow.ppf(0.5), exponpow.ppf(0.75)];
         let fitted = ExponPow::try_fit(&data).expect("ExponPow fit");
-        assert_close(fitted.b, 2.5, 1e-12, "ExponPow median fit");
+        // Three population quantiles need not maximize likelihood at the
+        // generating shape. This is the independent likelihood-score root.
+        assert_close(fitted.b, 3.952_352_519_743_548_5, 1e-12, "ExponPow MLE");
 
         let exponweib = ExponWeibull::new(2.0, 1.5);
         let data = [0.1, 0.25, 0.5, 0.75, 0.9].map(|q| exponweib.ppf(q));
