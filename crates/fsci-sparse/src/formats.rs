@@ -614,22 +614,20 @@ impl CsrMatrix {
         indptr: Vec<usize>,
         canonicalize: bool,
     ) -> SparseResult<Self> {
-        let canonical = validate_compressed(
-            "CSR",
-            shape.rows,
-            shape.cols,
-            &data,
-            &indices,
-            &indptr,
-            canonicalize,
-        )?;
-        Ok(Self {
+        let canonical =
+            validate_compressed("CSR", shape.rows, shape.cols, &data, &indices, &indptr)?;
+        let matrix = Self {
             shape,
             data,
             indices,
             indptr,
             canonical,
-        })
+        };
+        if canonicalize && !(canonical.sorted_indices && canonical.deduplicated) {
+            use crate::ops::FormatConvertible;
+            return matrix.to_coo()?.to_csr();
+        }
+        Ok(matrix)
     }
 
     /// Construct a CSR matrix without running `validate_compressed`, bypassing checks.
@@ -723,6 +721,19 @@ impl CsrMatrix {
         &self.indptr
     }
 
+    /// Read one scalar, summing repeated column indices in storage order.
+    pub fn get(&self, row: usize, col: usize) -> SparseResult<f64> {
+        validate_coordinate(self.shape, row, col)?;
+        Ok(compressed_value(
+            &self.indptr,
+            &self.indices,
+            &self.data,
+            self.canonical,
+            row,
+            col,
+        ))
+    }
+
     /// Borrow this CSR matrix as the CSC representation of its transpose.
     ///
     /// CSR storage for `A` is exactly CSC storage for `Aᵀ`: each CSR row
@@ -776,22 +787,20 @@ impl CscMatrix {
         indptr: Vec<usize>,
         canonicalize: bool,
     ) -> SparseResult<Self> {
-        let canonical = validate_compressed(
-            "CSC",
-            shape.cols,
-            shape.rows,
-            &data,
-            &indices,
-            &indptr,
-            canonicalize,
-        )?;
-        Ok(Self {
+        let canonical =
+            validate_compressed("CSC", shape.cols, shape.rows, &data, &indices, &indptr)?;
+        let matrix = Self {
             shape,
             data,
             indices,
             indptr,
             canonical,
-        })
+        };
+        if canonicalize && !(canonical.sorted_indices && canonical.deduplicated) {
+            use crate::ops::FormatConvertible;
+            return matrix.to_coo()?.to_csc();
+        }
+        Ok(matrix)
     }
 
     /// Construct a CSC matrix without running `validate_compressed`, bypassing checks.
@@ -860,13 +869,14 @@ impl CscMatrix {
 
     pub fn get(&self, row: usize, col: usize) -> SparseResult<f64> {
         validate_coordinate(self.shape, row, col)?;
-        let start = self.indptr[col];
-        let end = self.indptr[col + 1];
-        let rows = &self.indices[start..end];
-        Ok(match rows.binary_search(&row) {
-            Ok(offset) => self.data[start + offset],
-            Err(_) => 0.0,
-        })
+        Ok(compressed_value(
+            &self.indptr,
+            &self.indices,
+            &self.data,
+            self.canonical,
+            col,
+            row,
+        ))
     }
 
     pub fn boolean_row_index(&self, row_mask: &[bool]) -> SparseResult<Self> {
@@ -1034,13 +1044,14 @@ impl<'a> CsrMatrixView<'a> {
 
     pub fn get(self, row: usize, col: usize) -> SparseResult<f64> {
         validate_coordinate(self.shape, row, col)?;
-        let start = self.indptr[row];
-        let end = self.indptr[row + 1];
-        let columns = &self.indices[start..end];
-        Ok(match columns.binary_search(&col) {
-            Ok(offset) => self.data[start + offset],
-            Err(_) => 0.0,
-        })
+        Ok(compressed_value(
+            self.indptr,
+            self.indices,
+            self.data,
+            self.canonical,
+            row,
+            col,
+        ))
     }
 
     /// Reinterpret this borrowed CSR storage as CSC storage for its transpose.
@@ -1103,13 +1114,14 @@ impl<'a> CscMatrixView<'a> {
 
     pub fn get(self, row: usize, col: usize) -> SparseResult<f64> {
         validate_coordinate(self.shape, row, col)?;
-        let start = self.indptr[col];
-        let end = self.indptr[col + 1];
-        let rows = &self.indices[start..end];
-        Ok(match rows.binary_search(&row) {
-            Ok(offset) => self.data[start + offset],
-            Err(_) => 0.0,
-        })
+        Ok(compressed_value(
+            self.indptr,
+            self.indices,
+            self.data,
+            self.canonical,
+            col,
+            row,
+        ))
     }
 
     /// Reinterpret this borrowed CSC storage as CSR storage for its transpose.
@@ -2891,6 +2903,28 @@ impl NalgebraBridge for CscMatrix {
     }
 }
 
+fn compressed_value(
+    indptr: &[usize],
+    indices: &[usize],
+    data: &[f64],
+    meta: CanonicalMeta,
+    major: usize,
+    minor: usize,
+) -> f64 {
+    let start = indptr[major];
+    let end = indptr[major + 1];
+    let segment = &indices[start..end];
+    if meta.sorted_indices && meta.deduplicated {
+        return segment.binary_search(&minor).map_or(0.0, |i| data[start + i]);
+    }
+    segment
+        .iter()
+        .zip(&data[start..end])
+        .filter_map(|(&i, &v)| (i == minor).then_some(v))
+        .reduce(|a, b| a + b)
+        .unwrap_or(0.0)
+}
+
 fn validate_compressed(
     label: &str,
     major_len: usize,
@@ -2898,14 +2932,13 @@ fn validate_compressed(
     data: &[f64],
     indices: &[usize],
     indptr: &[usize],
-    canonicalize: bool,
 ) -> SparseResult<CanonicalMeta> {
     if data.len() != indices.len() {
         return Err(SparseError::IncompatibleShape {
             message: format!("{label} data and indices lengths differ"),
         });
     }
-    if indptr.len() != major_len + 1 {
+    if indptr.len().checked_sub(1) != Some(major_len) {
         return Err(SparseError::InvalidShape {
             message: format!("{label} indptr length must be major_len + 1"),
         });
@@ -2934,8 +2967,8 @@ fn validate_compressed(
 
     let (sorted, deduplicated) = detect_canonical(indptr, indices);
     Ok(CanonicalMeta {
-        sorted_indices: canonicalize || sorted,
-        deduplicated: canonicalize || deduplicated,
+        sorted_indices: sorted,
+        deduplicated,
     })
 }
 
@@ -3215,6 +3248,19 @@ fn detect_canonical(indptr: &[usize], indices: &[usize]) -> (bool, bool) {
         }
     }
 
+    if !sorted && deduplicated {
+        let mut seen = std::collections::HashSet::new();
+        for window in indptr.windows(2) {
+            let segment = &indices[window[0]..window[1]];
+            if !segment.is_sorted() {
+                seen.clear();
+                if !segment.iter().all(|&index| seen.insert(index)) {
+                    deduplicated = false;
+                    break;
+                }
+            }
+        }
+    }
     (sorted, deduplicated)
 }
 
@@ -3248,6 +3294,81 @@ fn mode_label(mode: RuntimeMode) -> &'static str {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn compressed_lookup_sums_duplicates_and_preserves_storage_order() {
+        // The first segment contains nonadjacent repeats, cancellation to a
+        // stored zero and an order-sensitive sum. The second segment is empty.
+        let indices = vec![2, 0, 2, 1, 2, 1, 2];
+        let data = vec![1e16, 5.0, -1e16, -2.0, 1.0, 2.0, 8.0];
+        let indptr = vec![0, 6, 6, 7];
+        let expected = [[5.0, 0.0, 1.0, 0.0], [0.0; 4], [0.0, 0.0, 8.0, 0.0]];
+
+        for canonicalize in [false, true] {
+            let csr = CsrMatrix::from_components(
+                Shape2D::new(3, 4),
+                data.clone(),
+                indices.clone(),
+                indptr.clone(),
+                canonicalize,
+            )
+            .unwrap();
+            let csc = CscMatrix::from_components(
+                Shape2D::new(4, 3),
+                data.clone(),
+                indices.clone(),
+                indptr.clone(),
+                canonicalize,
+            )
+            .unwrap();
+            let meta = CanonicalMeta {
+                sorted_indices: canonicalize,
+                deduplicated: canonicalize,
+            };
+            assert_eq!(csr.canonical_meta(), meta);
+            assert_eq!(csc.canonical_meta(), meta);
+            if canonicalize {
+                assert_eq!(csr.indptr(), &[0, 3, 3, 4]);
+                assert_eq!(csr.indices(), &[0, 1, 2, 2]);
+                assert_eq!(csr.data(), &[5.0, 0.0, 1.0, 8.0]);
+            } else {
+                assert_eq!(csr.indptr(), indptr.as_slice());
+                assert_eq!(csr.indices(), indices.as_slice());
+                assert_eq!(csr.data(), data.as_slice());
+            }
+            assert_eq!(csc.indptr(), csr.indptr());
+            assert_eq!(csc.indices(), csr.indices());
+            assert_eq!(csc.data(), csr.data());
+            for (major, segment) in expected.iter().enumerate() {
+                for (minor, &value) in segment.iter().enumerate() {
+                    assert_eq!(csr.get(major, minor).unwrap(), value);
+                    assert_eq!(csc.get(minor, major).unwrap(), value);
+                    assert_eq!(csr.transpose_view().get(minor, major).unwrap(), value);
+                    assert_eq!(csc.transpose_view().get(major, minor).unwrap(), value);
+                }
+            }
+            assert!(csr.get(3, 0).is_err());
+            assert!(csc.transpose_view().get(0, 4).is_err());
+        }
+    }
+
+    #[test]
+    fn compressed_lookup_sums_sorted_repeats_in_boolean_masks() {
+        let csc = CscMatrix::from_components(
+            Shape2D::new(3, 2),
+            vec![1.0, 3.0, 4.0, 8.0],
+            vec![0, 0, 2, 1],
+            vec![0, 3, 4],
+            false,
+        )
+        .unwrap();
+        assert!(csc.canonical_meta().sorted_indices);
+        assert!(!csc.canonical_meta().deduplicated);
+        let selected = csc
+            .boolean_mask_values(&[vec![true, true], vec![false, true], vec![true, false]])
+            .unwrap();
+        assert_eq!(selected, vec![4.0, 0.0, 8.0, 4.0]);
+    }
 
     #[test]
     fn coo_sum_duplicates_radix_matches_legacy_bits() {
