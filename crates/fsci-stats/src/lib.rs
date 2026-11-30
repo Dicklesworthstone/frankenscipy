@@ -15950,24 +15950,76 @@ impl NegBinomial {
         Self { n, p }
     }
 
+    fn log_mass(&self, k: f64, lg_n: f64, n_log_p: f64, log_q: f64) -> f64 {
+        if k == 0.0 {
+            return n_log_p;
+        }
+        if self.p == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        let r = self.n;
+        if k.max(r) < 1e6 {
+            let log_comb = ln_gamma(k + r) - ln_gamma(k + 1.0) - lg_n;
+            return log_comb + n_log_p + k * log_q;
+        }
+
+        // Stirling remainders plus the binomial deviance, valid also for
+        // noninteger r. This avoids both cancellation of log-gammas at huge
+        // counts and cancellation of the log-combination against the powers
+        // of p and q near the mode.
+        let half_log_tau = 0.5 * std::f64::consts::TAU.ln();
+        let stirling_remainder = |x: f64| {
+            if x < 32.0 {
+                ln_gamma(x) + x - (x - 0.5) * x.ln() - half_log_tau
+            } else {
+                let inv = x.recip();
+                let z = inv * inv;
+                inv * (1.0 / 12.0 + z * (-1.0 / 360.0 + z * (1.0 / 1260.0 - z / 1680.0)))
+            }
+        };
+        let total = r + k;
+        let log_total = total.ln();
+        let deviance = |x: f64, expected_minus_x: f64, log_probability: f64| {
+            let relative = expected_minus_x / x;
+            if relative.abs() < 0.5 {
+                -x * fsci_special::log1pmx_scalar(relative)
+            } else {
+                x * (x.ln() - log_total - log_probability) + expected_minus_x
+            }
+        };
+        let difference = r.mul_add(1.0 - self.p, -k * self.p);
+        let normalizer = 0.5 * (r.ln() - log_total - k.ln()) - half_log_tau;
+        normalizer + stirling_remainder(total)
+            - stirling_remainder(r)
+            - stirling_remainder(k)
+            - deviance(r, -difference, self.p.ln())
+            - deviance(k, difference, log_q)
+    }
+
+    fn from_shape_mean(n: f64, mean: f64) -> Result<Self, StatsError> {
+        let p = if n > mean {
+            1.0 - mean / (n + mean)
+        } else {
+            n / (n + mean)
+        };
+        if p == 0.0 || (p == 1.0 && mean > 0.0) {
+            return Err(StatsError::Arithmetic {
+                detail: "negative-binomial fitted probability is outside the representable range"
+                    .into(),
+            });
+        }
+        Ok(Self::new(n, p))
+    }
+
     /// Probability mass at many outcomes (overdispersed count-data workload). Hoists
     /// the parameter-only terms `lnΓ(n)`, `n·ln(p)`, and `ln(1−p)` out of the
-    /// per-`k` loop (the `lnΓ(k+n)`/`lnΓ(k+1)` terms vary with `k` and stay). Byte-
-    /// identical to mapping `pmf`: same `ln_comb`/`ln_pmf` order, same p==1 case.
+    /// loop and uses the same log-mass evaluation as scalar `pmf`.
     #[must_use]
     pub fn pmf_many(&self, ks: &[u64]) -> Vec<f64> {
         let lg_n = ln_gamma(self.n);
         let n_ln_p = self.n * self.p.ln();
-        let ln_1mp = (1.0 - self.p).ln();
-        par_discrete_map(ks, |k| {
-            if self.p == 1.0 {
-                return if k == 0 { 1.0 } else { 0.0 };
-            }
-            let kf = k as f64;
-            let ln_comb = ln_gamma(kf + self.n) - ln_gamma(kf + 1.0) - lg_n;
-            let ln_pmf = ln_comb + n_ln_p + kf * ln_1mp;
-            ln_pmf.exp()
-        })
+        let log_q = (-self.p).ln_1p();
+        par_discrete_map(ks, |k| self.log_mass(k as f64, lg_n, n_ln_p, log_q).exp())
     }
 
     /// Cumulative distribution at many points via a mode-anchored pmf recurrence + prefix sum
@@ -15986,7 +16038,7 @@ impl NegBinomial {
         }
         let max_k = *ks.iter().max().unwrap() as usize;
         let ln_p = p.ln();
-        let ln_1mp = (1.0 - p).ln();
+        let ln_1mp = (-p).ln_1p();
         let mode = (if n > 1.0 {
             ((n - 1.0) * (1.0 - p) / p) as usize
         } else {
@@ -15994,9 +16046,8 @@ impl NegBinomial {
         })
         .min(max_k);
         let mut pmf = vec![0.0f64; max_k + 1];
-        pmf[mode] = (ln_gamma(mode as f64 + n) - ln_gamma(n) - ln_gamma(mode as f64 + 1.0)
-            + n * ln_p
-            + mode as f64 * ln_1mp)
+        pmf[mode] = self
+            .log_mass(mode as f64, ln_gamma(n), n * ln_p, ln_1mp)
             .exp();
         for k in (mode + 1)..=max_k {
             pmf[k] = pmf[k - 1] * ((k as f64 + n - 1.0) / k as f64) * (1.0 - p);
@@ -16028,7 +16079,7 @@ impl NegBinomial {
         }
         let max_k = *ks.iter().max().unwrap() as usize;
         let ln_p = p.ln();
-        let ln_1mp = (1.0 - p).ln();
+        let ln_1mp = (-p).ln_1p();
         let mean = n * (1.0 - p) / p;
         let std = (n * (1.0 - p)).sqrt() / p;
         let k_hi = max_k.max((mean + 12.0 * std + 12.0) as usize);
@@ -16039,9 +16090,8 @@ impl NegBinomial {
         })
         .min(k_hi);
         let mut pmf = vec![0.0f64; k_hi + 1];
-        pmf[mode] = (ln_gamma(mode as f64 + n) - ln_gamma(n) - ln_gamma(mode as f64 + 1.0)
-            + n * ln_p
-            + mode as f64 * ln_1mp)
+        pmf[mode] = self
+            .log_mass(mode as f64, ln_gamma(n), n * ln_p, ln_1mp)
             .exp();
         for k in (mode + 1)..=k_hi {
             pmf[k] = pmf[k - 1] * ((k as f64 + n - 1.0) / k as f64) * (1.0 - p);
@@ -16075,7 +16125,7 @@ impl NegBinomial {
                 .collect();
         }
         let ln_p = p.ln();
-        let ln_1mp = (1.0 - p).ln();
+        let ln_1mp = (-p).ln_1p();
         let mean = n * (1.0 - p) / p;
         let std = (n * (1.0 - p)).sqrt() / p;
         let k_hi = (mean + 15.0 * std + 15.0) as usize;
@@ -16086,9 +16136,8 @@ impl NegBinomial {
         })
         .min(k_hi);
         let mut pmf = vec![0.0f64; k_hi + 1];
-        pmf[mode] = (ln_gamma(mode as f64 + n) - ln_gamma(n) - ln_gamma(mode as f64 + 1.0)
-            + n * ln_p
-            + mode as f64 * ln_1mp)
+        pmf[mode] = self
+            .log_mass(mode as f64, ln_gamma(n), n * ln_p, ln_1mp)
             .exp();
         for k in (mode + 1)..=k_hi {
             pmf[k] = pmf[k - 1] * ((k as f64 + n - 1.0) / k as f64) * (1.0 - p);
@@ -16160,13 +16209,19 @@ impl NegBinomial {
                 "n must be positive and finite".to_string(),
             ));
         }
-        let mean = data.iter().sum::<u64>() as f64 / data.len() as f64;
-        let p = (n / (n + mean)).clamp(f64::MIN_POSITIVE, 1.0);
-        Ok(Self::new(n, p))
+        let total: u128 = data.iter().map(|&x| u128::from(x)).sum();
+        Self::from_shape_mean(n, total as f64 / data.len() as f64)
     }
 
-    /// Fit a Negative Binomial distribution to sample observations via method of moments.
+    /// Fit a positive real shape and success probability by maximum likelihood.
+    /// A nonzero sample without excess variance has only a Poisson limiting fit.
     pub fn fit(data: &[u64]) -> Result<Self, StatsError> {
+        mle::negative_binomial_mle(data)
+    }
+
+    /// Match the sample mean and variance, using a geometric estimate for
+    /// underdispersed data. This is the historical moment-based estimator.
+    pub fn fit_moments(data: &[u64]) -> Result<Self, StatsError> {
         if data.is_empty() {
             return Err(StatsError::DataTooSmall {
                 required: 1,
@@ -16174,7 +16229,8 @@ impl NegBinomial {
             });
         }
         let m = data.len() as f64;
-        let mean = data.iter().sum::<u64>() as f64 / m;
+        let total: u128 = data.iter().map(|&x| u128::from(x)).sum();
+        let mean = total as f64 / m;
         if mean <= 0.0 {
             return Ok(Self::new(1.0, 1.0));
         }
@@ -16201,18 +16257,7 @@ impl DiscreteDistribution for NegBinomial {
         (0.0, f64::INFINITY)
     }
     fn pmf(&self, k: i64) -> f64 {
-        let Ok(k) = u64::try_from(k) else { return 0.0 };
-        // Limit case: with p=1 every trial succeeds, so the count of
-        // failures is 0 with probability 1. Without this short-circuit
-        // the formula evaluates 0 · ln(0) = NaN at k=0.
-        if self.p == 1.0 {
-            return if k == 0 { 1.0 } else { 0.0 };
-        }
-        let kf = k as f64;
-        // C(k+n-1, k) = Γ(k+n) / (Γ(k+1) * Γ(n))
-        let ln_comb = ln_gamma(kf + self.n) - ln_gamma(kf + 1.0) - ln_gamma(self.n);
-        let ln_pmf = ln_comb + self.n * self.p.ln() + kf * (1.0 - self.p).ln();
-        ln_pmf.exp()
+        self.logpmf(k).exp()
     }
 
     fn cdf(&self, k: i64) -> f64 {
@@ -16222,18 +16267,17 @@ impl DiscreteDistribution for NegBinomial {
         regularized_incomplete_beta(self.n, k as f64 + 1.0, self.p)
     }
     fn logpmf(&self, k: i64) -> f64 {
-        let Ok(k) = u64::try_from(k) else {
+        if k < 0 {
             return f64::NEG_INFINITY;
-        };
-        // ln C(k+n−1,k) + n·ln(p) + k·ln(1−p); finite where pmf underflows
-        // (negative-binomial-GLM log-likelihood term). frankenscipy-7m3xk
-        if self.p == 1.0 {
-            return if k == 0 { 0.0 } else { f64::NEG_INFINITY };
         }
-        let kf = k as f64;
-        let ln_comb = ln_gamma(kf + self.n) - ln_gamma(kf + 1.0) - ln_gamma(self.n);
-        ln_comb + self.n * self.p.ln() + kf * (1.0 - self.p).ln()
+        self.log_mass(
+            k as f64,
+            ln_gamma(self.n),
+            self.n * self.p.ln(),
+            (-self.p).ln_1p(),
+        )
     }
+
     fn sf(&self, k: i64) -> f64 {
         let Ok(k) = u64::try_from(k) else { return 1.0 };
         // P(X>k) = I_{1-p}(k+1, n); direct so the right tail does not collapse
@@ -16308,11 +16352,14 @@ impl DiscreteDistribution for NegBinomial {
     }
 
     fn try_fit(data: &[i64]) -> Result<Self, FitError> {
+        validate_discrete_fit_data(data)?;
         Self::fit(&nonnegative_observations(data)?).map_err(|e| match e {
             StatsError::DataTooSmall { required, got } => FitError::InsufficientData {
                 required,
                 actual: got,
             },
+            StatsError::Arithmetic { detail } => FitError::NonConvergent(detail),
+            StatsError::ResourceExhausted { detail } => FitError::ResourceExhausted { detail },
             _ => FitError::UnsupportedData(e.to_string()),
         })
     }

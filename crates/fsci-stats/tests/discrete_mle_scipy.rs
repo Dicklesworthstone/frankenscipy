@@ -46,6 +46,62 @@ fn yulesimon_mle_covers_infinite_mean_and_extreme_counts() {
 }
 
 #[test]
+fn real_negative_binomial_mle_profiles_shape_and_handles_poisson_limits() {
+    // Reference shapes solve the likelihood score at high precision. The
+    // first sample's maximizer lies between 0 and 1; the final pair has
+    // variance just one count above its multi-billion-count mean.
+    let near_poisson = [vec![0; 1001], vec![2; 1000]].concat();
+    let cases: &[(&[i64], f64, f64, f64)] = &[
+        (
+            &[0, 0, 0, 1, 1, 2, 3, 6, 15],
+            0.5362960252517794,
+            0.14703486756528125,
+            20.01784233641483,
+        ),
+        (
+            &near_poisson,
+            666.833075465724,
+            0.9985033670320678,
+            2694.146556204891,
+        ),
+        (
+            &[0, i64::MAX, i64::MAX],
+            0.03910280910793377,
+            6.359302587766165e-21,
+            95.93455214281545,
+        ),
+        (
+            &[4294901759, 4295032831],
+            1.8446744062256306e19,
+            0.9999999997671694,
+            25.01858684428879,
+        ),
+    ];
+    for &(data, n, p, nll) in cases {
+        let fit = NegBinomial::try_fit(data).unwrap();
+        assert!((fit.n / n - 1.0).abs() < 1e-9, "shape {}, want {n}", fit.n);
+        assert!((fit.p / p - 1.0).abs() < 1e-11);
+        let actual = -data.iter().map(|&k| fit.logpmf(k)).sum::<f64>();
+        assert!((actual - nll).abs() < 2e-8, "NLL {actual}, want {nll}");
+    }
+    for sample in [&[1, 2, 3][..], &[0, 2], &[8], &[5, 5]] {
+        assert!(matches!(
+            NegBinomial::try_fit(sample),
+            Err(FitError::NonConvergent(_))
+        ));
+    }
+    assert_eq!(NegBinomial::fit(&[0, 0]).unwrap().p, 1.0);
+    assert!(NegBinomial::try_fit(&[-1, 2]).is_err());
+    assert!(NegBinomial::try_fit(&[]).is_err());
+    assert_eq!(NegBinomial::fit_moments(&[1, 2, 3]).unwrap().n, 1.0);
+    let counts = [0, u64::MAX, u64::MAX];
+    let wide = NegBinomial::fit(&counts).unwrap();
+    assert!((wide.n - 0.03854945933644237).abs() < 1e-13);
+    let fixed = NegBinomial::fit_with_n(&counts, 3.0).unwrap();
+    assert!((fixed.p * (3.0 + 2.0 * u64::MAX as f64 / 3.0) - 3.0).abs() < 1e-14);
+}
+
+#[test]
 fn discrete_mle_fits_integer_shapes_and_fixed_parameters() {
     // These are the exact probabilities of Binomial(6, 0.5), as 64 observations.
     // Its likelihood maximum can be checked independently by profiling every n
@@ -205,11 +261,27 @@ cases = [
     ('dlaplace', stats.dlaplace, [(.3,), (1,), (2,)], [(.05, 4)]),
     ('randint', stats.randint, [(-8, 5), (-3, 12), (4, 16)], [(-12, 6), (1, 22)]),
     ('yulesimon', stats.yulesimon, [(.7,), (1.5,), (4,)], [(.01, 30)]),
+    ('nbinom_real', stats.nbinom, [(.35, .35), (2.7, .45), (7.2, .7)], None),
 ]
 for fi, (name, dist, parameters, bounds) in enumerate(cases):
     for ci, shapes in enumerate(parameters):
         data = dist.rvs(*shapes, size=2000,
                         random_state=np.random.default_rng(61000 + 17*fi + ci))
+        if name == 'nbinom_real':
+            # stats.fit enforces integer n. Evaluate SciPy's own logpmf
+            # on the continuous profile, independently of fsci's score.
+            mean = data.mean()
+            def nll(log_r):
+                r = np.exp(log_r)
+                return -dist.logpmf(data, r, r / (r + mean)).sum()
+            result = optimize.minimize_scalar(nll, bounds=(-12, 12), method='bounded',
+                                              options={'xatol': 1e-11})
+            assert result.success and abs(result.x) < 11.9
+            r = np.exp(result.x)
+            print(name, ci, 2, format(r, '.17g'), format(r / (r + mean), '.17g'),
+                  format(result.fun, '.17g'))
+            print(' '.join(str(int(x)) for x in data))
+            continue
         def solver(fun, bounds, **kwargs):
             return optimize.differential_evolution(
                 fun, bounds, **kwargs, seed=9100 + 17*fi + ci,
@@ -301,6 +373,11 @@ fn bounded_discrete_fits_match_live_scipy_likelihoods() {
                 |p| (p[0] < p[1]).then(|| RandInt::new(p[0] as i64, p[1] as i64)),
                 options(vec![true, true]),
             )),
+            "nbinom_real" => {
+                let fit = NegBinomial::try_fit(&data).unwrap();
+                let nll = -data.iter().map(|&k| fit.logpmf(k)).sum::<f64>();
+                (vec![fit.n, fit.p], nll)
+            }
             "yulesimon" => {
                 let fit = YuleSimon::try_fit(&data).unwrap();
                 let nll = -data.iter().map(|&k| fit.logpmf(k)).sum::<f64>();
@@ -326,6 +403,6 @@ fn bounded_discrete_fits_match_live_scipy_likelihoods() {
         );
         compared += 1;
     }
-    assert_eq!(compared, 18, "every family and parameter set must compare");
+    assert_eq!(compared, 21, "every family and parameter set must compare");
     println!("compared_discrete_fits={compared}");
 }

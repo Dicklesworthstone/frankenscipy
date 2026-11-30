@@ -3614,6 +3614,142 @@ pub(crate) fn rdist_shape_mle(data: &[f64]) -> Result<f64, FitError> {
     }
 }
 
+/// Profile maximum likelihood for real-valued negative-binomial shape.
+/// At fixed shape r, p = r/(r+mean). The finite profile maximum exists
+/// exactly when the population-denominator sample variance exceeds the mean,
+/// apart from the all-zero sample (p = 1 is then an attained maximum).
+pub(crate) fn negative_binomial_mle(data: &[u64]) -> Result<crate::NegBinomial, StatsError> {
+    if active_stats_mode() == RuntimeMode::Hardened && data.len() > hardened_max_sample_len() {
+        return Err(StatsError::ResourceExhausted {
+            detail: "Hardened mode fit sample length exceeds HARDENED_MAX_SAMPLE_LEN",
+        });
+    }
+    if data.is_empty() {
+        return Err(StatsError::DataTooSmall {
+            required: 1,
+            got: 0,
+        });
+    }
+    let total: u128 = data.iter().map(|&x| u128::from(x)).sum();
+    if total == 0 {
+        return Ok(crate::NegBinomial::new(1.0, 1.0));
+    }
+    let count = data.len() as u128;
+    let center = (total / count) as u64;
+    let remainder = total % count;
+    let fraction = remainder as f64 / count as f64;
+    let mean = total as f64 / count as f64;
+    let centered = |k: u64| (i128::from(k) - i128::from(center)) as f64 - fraction;
+    // A positive excess variance can be smaller than one ULP of the
+    // mean. Compare integer sums and subtract before rounding to f64.
+    let squares = data.iter().try_fold(0u128, |sum, &k| {
+        let d = u128::from(k.abs_diff(center));
+        sum.checked_add(d * d)
+    });
+    let excess = if let Some(squares) = squares {
+        let threshold = total + remainder * remainder / count;
+        if squares <= threshold {
+            return Err(StatsError::Arithmetic {
+                detail: "negative-binomial likelihood is maximized only in the Poisson limit".into(),
+            });
+        }
+        let residual = remainder * remainder % count;
+        ((squares - threshold - 1) as f64 + (count - residual) as f64 / count as f64)
+            / count as f64
+    } else {
+        // The centered sum already exceeds u128::MAX, far above the
+        // threshold attainable by a Rust slice of u64 observations.
+        compensated_mean(data.iter().map(|&k| centered(k).powi(2)), data.len()) - mean
+    };
+    let largest = data.iter().copied().max().unwrap_or(0) as f64;
+    let score = |r: f64| {
+        if r < 32.0 {
+            let psi_r = fsci_special::digamma_scalar(r);
+            return compensated_mean(
+                data.iter().map(|&k| {
+                    if k == 0 {
+                        0.0
+                    } else {
+                        fsci_special::digamma_scalar(r + k as f64) - psi_r
+                    }
+                }),
+                data.len(),
+            ) - (mean / r).ln_1p();
+        }
+        if r > 1e6 * largest {
+            // At an almost-Poisson optimum even the centered score loses
+            // the tiny difference of variance and mean. Scale by (r+mean)²
+            // and remove that known constant before summing. Here |δ|<1e-6,
+            // so the omitted log-series terms are <1e-18 of the cubic term.
+            let remainder = compensated_mean(
+                data.iter().map(|&k| {
+                    let d = centered(k);
+                    let delta = d / (r + mean);
+                    let k = k as f64;
+                    let scaled_log = d * d * delta
+                        * (1.0 / 3.0 + delta * (-0.25 + delta / 5.0));
+                    let half = 0.5 * (k / (r + k)) * (mean * (1.0 + mean / r) - d);
+                    let inv_r = r.recip();
+                    let inv_end = (r + k).recip();
+                    let scaled_diff = k * (1.0 + mean / r) * ((r + mean) / (r + k));
+                    let correction = scaled_diff * (inv_r + inv_end)
+                        * (1.0 / 12.0 - (inv_r * inv_r + inv_end * inv_end) / 120.0);
+                    scaled_log + half + correction
+                }),
+                data.len(),
+            );
+            return remainder - 0.5 * excess;
+        }
+        // Subtract the zero-mean linear term (k-mean)/(r+mean) before
+        // summation, since the raw score cancels to first order in 1/r.
+        let inv_r = r.recip();
+        compensated_mean(
+            data.iter().map(|&k| {
+                let delta = centered(k) / (r + mean);
+                let k = k as f64;
+                let residual = if delta < -0.5 {
+                    ((r + k) / (r + mean)).ln() - delta
+                } else {
+                    fsci_special::log1pmx_scalar(delta)
+                };
+                // Bernoulli expansion of ψ(r+k)-ψ(r)-log1p(k/r).
+                let inv_end = (r + k).recip();
+                let inv_diff = k / (r + k) * inv_r;
+                let correction = inv_diff * (0.5 + (inv_r + inv_end) / 12.0)
+                    - (inv_r.powi(4) - inv_end.powi(4)) / 120.0
+                    + (inv_r.powi(6) - inv_end.powi(6)) / 252.0
+                    - (inv_r.powi(8) - inv_end.powi(8)) / 240.0
+                    + (inv_r.powi(10) - inv_end.powi(10)) / 132.0;
+                residual + correction
+            }),
+            data.len(),
+        )
+    };
+    let mut lower = 0.0;
+    let mut upper = 1.0;
+    while score(upper) > 0.0 {
+        lower = upper;
+        upper *= 2.0;
+        if lower > mean && 1.0 - mean / (lower + mean) == 1.0 {
+            return Err(StatsError::Arithmetic {
+                detail: "negative-binomial fitted probability rounds to one".into(),
+            });
+        }
+    }
+    for _ in 0..128 {
+        let middle = lower + 0.5 * (upper - lower);
+        if middle == lower || middle == upper {
+            break;
+        }
+        if score(middle) > 0.0 {
+            lower = middle;
+        } else {
+            upper = middle;
+        }
+    }
+    crate::NegBinomial::from_shape_mean(lower + 0.5 * (upper - lower), mean)
+}
+
 /// One parameter of a likelihood model, in the order expected by its factory.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MleParameter {
