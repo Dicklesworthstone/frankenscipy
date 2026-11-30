@@ -6093,6 +6093,11 @@ fn ord_digital_prewarp(
     }
     let gp = 10.0_f64.powf(0.1 * gpass) - 1.0;
     let gs = 10.0_f64.powf(0.1 * gstop) - 1.0;
+    if !(gp > 0.0 && gs.is_finite() && (gs / gp).is_finite()) {
+        return Err(SignalError::InvalidArgument(format!(
+            "{name}: losses cannot be represented in linear scale"
+        )));
+    }
     Ok((nat, passb, stopb, gp, gs))
 }
 
@@ -6171,6 +6176,298 @@ pub fn buttord(wp: f64, ws: f64, gpass: f64, gstop: f64) -> Result<(u32, f64), S
         ));
     }
     Ok((order, wn))
+}
+
+/// Butterworth order and two natural frequencies for a digital band-pass or
+/// band-stop specification. Edges are increasing and Nyquist-normalized in
+/// `(0, 1)`. The passband must lie strictly inside the stopband, or vice versa.
+/// The returned order is the low-pass prototype order; the realized band filter
+/// has twice as many poles. Matches SciPy's vector-valued `buttord`.
+pub fn buttord_band(
+    wp: [f64; 2],
+    ws: [f64; 2],
+    gpass: f64,
+    gstop: f64,
+) -> Result<(u32, [f64; 2]), SignalError> {
+    let (order, wn, _) = ord_band_design(wp, ws, gpass, gstop, IirFamily::Butterworth)?;
+    Ok((order, wn))
+}
+
+/// Chebyshev-I order and natural frequencies for a digital band-pass or
+/// band-stop specification. See [`buttord_band`] for edge and order conventions.
+/// Matches SciPy's vector-valued `cheb1ord`, including band-stop edge optimization.
+pub fn cheb1ord_band(
+    wp: [f64; 2],
+    ws: [f64; 2],
+    gpass: f64,
+    gstop: f64,
+) -> Result<(u32, [f64; 2]), SignalError> {
+    let (order, wn, _) = ord_band_design(wp, ws, gpass, gstop, IirFamily::Chebyshev1)?;
+    Ok((order, wn))
+}
+
+/// Chebyshev-II order and natural frequencies for a digital band-pass or
+/// band-stop specification. See [`buttord_band`] for edge and order conventions.
+/// The returned frequencies delimit the stopband of the rounded-order design.
+pub fn cheb2ord_band(
+    wp: [f64; 2],
+    ws: [f64; 2],
+    gpass: f64,
+    gstop: f64,
+) -> Result<(u32, [f64; 2]), SignalError> {
+    let (order, wn, _) = ord_band_design(wp, ws, gpass, gstop, IirFamily::Chebyshev2)?;
+    Ok((order, wn))
+}
+
+/// Elliptic order and natural frequencies for a digital band-pass or band-stop
+/// specification. See [`buttord_band`] for edge and order conventions. Matches
+/// SciPy's vector-valued `ellipord`, including band-stop edge optimization.
+pub fn ellipord_band(
+    wp: [f64; 2],
+    ws: [f64; 2],
+    gpass: f64,
+    gstop: f64,
+) -> Result<(u32, [f64; 2]), SignalError> {
+    let (order, wn, _) = ord_band_design(wp, ws, gpass, gstop, IirFamily::Elliptic)?;
+    Ok((order, wn))
+}
+
+fn ord_band_design(
+    wp: [f64; 2],
+    ws: [f64; 2],
+    gpass: f64,
+    gstop: f64,
+    family: IirFamily,
+) -> Result<(u32, [f64; 2], FilterType), SignalError> {
+    if wp
+        .iter()
+        .chain(&ws)
+        .any(|w| !w.is_finite() || *w <= 0.0 || *w >= 1.0)
+        || wp[0] >= wp[1]
+        || ws[0] >= ws[1]
+    {
+        return Err(SignalError::InvalidArgument(
+            "band edges must be increasing finite frequencies in (0, 1)".to_string(),
+        ));
+    }
+    if !(gpass.is_finite() && gstop.is_finite() && 0.0 < gpass && gpass < gstop) {
+        return Err(SignalError::InvalidArgument(
+            "band design requires finite 0 < gpass < gstop".to_string(),
+        ));
+    }
+    let btype = if ws[0] < wp[0] && wp[1] < ws[1] {
+        FilterType::Bandpass
+    } else if wp[0] < ws[0] && ws[1] < wp[1] {
+        FilterType::Bandstop
+    } else {
+        return Err(SignalError::InvalidArgument(
+            "passband must lie strictly inside stopband, or stopband inside passband".to_string(),
+        ));
+    };
+    let kind = match family {
+        IirFamily::Butterworth => "butter",
+        IirFamily::Chebyshev1 | IirFamily::Chebyshev2 => "cheby",
+        IirFamily::Elliptic => "ellip",
+        IirFamily::Bessel => {
+            return Err(SignalError::InvalidArgument(
+                "iirdesign has no Bessel order estimator; use iirfilter with an explicit order"
+                    .to_string(),
+            ));
+        }
+    };
+    let mut passb = wp.map(|w| (std::f64::consts::FRAC_PI_2 * w).tan());
+    let stopb = ws.map(|w| (std::f64::consts::FRAC_PI_2 * w).tan());
+    let gp = 10.0_f64.powf(0.1 * gpass) - 1.0;
+    let gs = 10.0_f64.powf(0.1 * gstop) - 1.0;
+    if !(gp > 0.0 && gs.is_finite() && (gs / gp).is_finite()) {
+        return Err(SignalError::InvalidArgument(
+            "band design losses cannot be represented in linear scale".to_string(),
+        ));
+    }
+    if btype == FilterType::Bandstop {
+        // SciPy optimizes both edges against the ORIGINAL passband, independently.
+        // Feeding the first optimized edge into the second search gives a different
+        // natural frequency and can select a different minimum order.
+        let original = (passb[0], passb[1]);
+        let stop = (stopb[0], stopb[1]);
+        let lower = band_edge_minimum(passb[0], stopb[0] - 1e-12, |x| {
+            band_stop_obj(x, 0, original, stop, gpass, gstop, kind)
+        })?;
+        let upper = band_edge_minimum(stopb[1] + 1e-12, passb[1], |x| {
+            band_stop_obj(x, 1, original, stop, gpass, gstop, kind)
+        })?;
+        passb = [lower, upper];
+    }
+    let nat = stopb
+        .iter()
+        .map(|s| {
+            let ratio = (s * s - passb[0] * passb[1]) / (s * (passb[0] - passb[1]));
+            if btype == FilterType::Bandpass {
+                ratio.abs()
+            } else {
+                1.0 / ratio.abs()
+            }
+        })
+        .fold(f64::INFINITY, f64::min);
+    if !nat.is_finite() || nat <= 1.0 {
+        return Err(SignalError::InvalidArgument(
+            "band specification has no finite separated low-pass equivalent".to_string(),
+        ));
+    }
+    let order = match family {
+        IirFamily::Butterworth => (gs / gp).log10() / (2.0 * nat.log10()),
+        IirFamily::Chebyshev1 | IirFamily::Chebyshev2 => (gs / gp).sqrt().acosh() / nat.acosh(),
+        IirFamily::Elliptic => {
+            let m = (1.0 / nat).powi(2);
+            let m1 = gp / gs;
+            ellipk_internal(m) * ellipk_internal(1.0 - m1)
+                / (ellipk_internal(1.0 - m) * ellipk_internal(m1))
+        }
+        IirFamily::Bessel => unreachable!("Bessel rejected above"),
+    };
+    if !order.is_finite() || order <= 0.0 || order.ceil() > u32::MAX as f64 {
+        return Err(SignalError::InvalidArgument(
+            "band specification requires an unrepresentable filter order".to_string(),
+        ));
+    }
+    let order = order.ceil() as u32;
+    let width = passb[1] - passb[0];
+    let product = passb[0] * passb[1];
+    let wn_analog = match family {
+        IirFamily::Butterworth => {
+            let w0 = gp.powf(-1.0 / (2.0 * order as f64));
+            let half_width = if btype == FilterType::Bandpass {
+                w0 * width / 2.0
+            } else {
+                width / (2.0 * w0)
+            };
+            let center = (half_width * half_width + product).sqrt();
+            let upper = center + half_width;
+            // The roots' product is p0*p1. This equivalent form avoids
+            // cancellation when a wide band spans frequencies near 0 and 1.
+            [product / upper, upper]
+        }
+        IirFamily::Chebyshev2 => {
+            let nf = 1.0 / ((gs / gp).sqrt().acosh() / order as f64).cosh();
+            let half_width = if btype == FilterType::Bandpass {
+                width / (2.0 * nf)
+            } else {
+                nf * width / 2.0
+            };
+            let upper = (half_width * half_width + product).sqrt() + half_width;
+            [product / upper, upper]
+        }
+        IirFamily::Chebyshev1 | IirFamily::Elliptic => passb,
+        IirFamily::Bessel => unreachable!("Bessel rejected above"),
+    };
+    let wn = wn_analog.map(|w| 2.0 / std::f64::consts::PI * w.atan());
+    if wn.iter().any(|w| !w.is_finite() || *w <= 0.0 || *w >= 1.0) || wn[0] >= wn[1] {
+        return Err(SignalError::InvalidArgument(
+            "band design natural frequencies are not representable in (0, 1)".to_string(),
+        ));
+    }
+    Ok((order, wn, btype))
+}
+
+/// SciPy's bounded Brent search with fminbound's defaults (xtol=1e-5,
+/// maxfun=500). Matching its stopping rule matters: band-stop order selectors
+/// return these optimized edges as part of the public result.
+fn band_edge_minimum(
+    mut a: f64,
+    mut b: f64,
+    objective: impl Fn(f64) -> Result<f64, SignalError>,
+) -> Result<f64, SignalError> {
+    if !(a.is_finite() && b.is_finite() && a <= b) {
+        return Err(SignalError::InvalidArgument(
+            "band-stop transition interval is too small to optimize".to_string(),
+        ));
+    }
+    let golden = 0.5 * (3.0 - 5.0_f64.sqrt());
+    let sqrt_eps = 2.2e-16_f64.sqrt();
+    let mut x = a + golden * (b - a);
+    let mut near = x;
+    let mut far = x;
+    let mut fx = objective(x)?;
+    let mut fnear = fx;
+    let mut ffar = fx;
+    let mut step = 0.0_f64;
+    let mut previous = 0.0_f64;
+    for _ in 1..500 {
+        let midpoint = 0.5 * (a + b);
+        let tol = sqrt_eps * x.abs() + 1e-5 / 3.0;
+        let tol2 = 2.0 * tol;
+        if (x - midpoint).abs() <= tol2 - 0.5 * (b - a) {
+            if fx.is_finite() {
+                return Ok(x);
+            }
+            break;
+        }
+        let mut use_golden = true;
+        if previous.abs() > tol {
+            let r = (x - near) * (fx - ffar);
+            let q = (x - far) * (fx - fnear);
+            let mut p = (x - far) * q - (x - near) * r;
+            let mut denominator = 2.0 * (q - r);
+            if denominator > 0.0 {
+                p = -p;
+            }
+            denominator = denominator.abs();
+            let old_previous = previous;
+            previous = step;
+            if p.abs() < (0.5 * denominator * old_previous).abs()
+                && p > denominator * (a - x)
+                && p < denominator * (b - x)
+            {
+                step = p / denominator;
+                let trial = x + step;
+                if trial - a < tol2 || b - trial < tol2 {
+                    step = if midpoint >= x { tol } else { -tol };
+                }
+                use_golden = false;
+            }
+        }
+        if use_golden {
+            previous = if x >= midpoint { a - x } else { b - x };
+            step = golden * previous;
+        }
+        let trial = x + if step >= 0.0 {
+            step.abs().max(tol)
+        } else {
+            -step.abs().max(tol)
+        };
+        let ftrial = objective(trial)?;
+        if ftrial <= fx {
+            if trial >= x {
+                a = x;
+            } else {
+                b = x;
+            }
+            far = near;
+            ffar = fnear;
+            near = x;
+            fnear = fx;
+            x = trial;
+            fx = ftrial;
+        } else {
+            if trial < x {
+                a = trial;
+            } else {
+                b = trial;
+            }
+            if ftrial <= fnear || near == x {
+                far = near;
+                ffar = fnear;
+                near = trial;
+                fnear = ftrial;
+            } else if ftrial <= ffar || far == x || far == near {
+                far = trial;
+                ffar = ftrial;
+            }
+        }
+    }
+    Err(SignalError::InvalidArgument(
+        "band-stop edge optimization did not converge to a finite order".to_string(),
+    ))
 }
 
 /// Band-stop objective for analog filter-order minimization, matching
@@ -7927,6 +8224,29 @@ pub enum IirFamily {
     Elliptic,
 }
 
+/// Passband or stopband edges for [`iirdesign`]. A scalar selects a low-pass or
+/// high-pass design; two increasing edges select a band-pass or band-stop design.
+/// All edges are Nyquist-normalized digital frequencies in `(0, 1)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IirBandEdges {
+    /// One edge, supplied directly as an `f64`.
+    Single(f64),
+    /// Two edges, supplied directly as `[lower, upper]`.
+    Pair([f64; 2]),
+}
+
+impl From<f64> for IirBandEdges {
+    fn from(edge: f64) -> Self {
+        Self::Single(edge)
+    }
+}
+
+impl From<[f64; 2]> for IirBandEdges {
+    fn from(edges: [f64; 2]) -> Self {
+        Self::Pair(edges)
+    }
+}
+
 /// IIR filter coefficients in transfer function form (b, a).
 ///
 /// `H(z) = B(z)/A(z)` where `B(z) = b[0] + b[1]*z^-1 + ...` and `A(z) = 1 + a[1]*z^-1 + ...`
@@ -8476,23 +8796,48 @@ pub fn iircomb(
 
 /// Complete IIR digital filter design from passband/stopband specifications.
 ///
-/// Matches `scipy.signal.iirdesign(wp, ws, gpass, gstop, ftype=family)` for the
-/// scalar (low-pass / high-pass) case: selects the minimum order and the natural
-/// frequency via the family's order estimator (`buttord`/`cheb1ord`/`cheb2ord`/
-/// `ellipord`), then realizes the filter with [`iirfilter`]. The band type is
-/// low-pass when `wp < ws` and high-pass when `wp > ws`. `gpass`/`gstop` are the
-/// maximum passband loss and minimum stopband attenuation in dB.
+/// Matches the digital `scipy.signal.iirdesign(wp, ws, gpass, gstop, ftype=family)`:
+/// selects the minimum prototype order and natural frequencies, then realizes
+/// the filter with [`iirfilter`]. `gpass` and `gstop` are the maximum passband
+/// loss and minimum stopband attenuation in dB.
 ///
-/// Band-pass / band-stop designs (vector `wp`/`ws`) are not supported because the
-/// order estimators are scalar; `IirFamily::Bessel` is rejected (SciPy has no
-/// Bessel order estimator — use [`iirfilter`] with an explicit order instead).
+/// Supply scalar `f64` edges for low-pass (`wp < ws`) or high-pass (`wp > ws`),
+/// or `[f64; 2]` edges for a band-pass or band-stop design. Band-pass passband
+/// edges lie strictly inside the stopband edges; band-stop has the reverse
+/// nesting. A band-stop design optimizes its passband edges to minimize order.
+/// Both inputs must have the same number of edges. Frequencies are normalized
+/// to Nyquist, so every edge lies in `(0, 1)`.
+///
+/// `IirFamily::Bessel` is rejected because SciPy has no Bessel order estimator;
+/// use [`iirfilter`] with an explicit order for that family.
+///
+/// ```
+/// use fsci_signal::{iirdesign, IirFamily};
+/// let bandpass = iirdesign([0.2, 0.5], [0.1, 0.6], 1.0, 40.0,
+///                         IirFamily::Elliptic)?;
+/// let bandstop = iirdesign([0.1, 0.6], [0.2, 0.5], 1.0, 40.0,
+///                         IirFamily::Butterworth)?;
+/// # Ok::<(), fsci_signal::SignalError>(())
+/// ```
 pub fn iirdesign(
-    wp: f64,
-    ws: f64,
+    wp: impl Into<IirBandEdges>,
+    ws: impl Into<IirBandEdges>,
     gpass: f64,
     gstop: f64,
     family: IirFamily,
 ) -> Result<BaCoeffs, SignalError> {
+    let (wp, ws) = match (wp.into(), ws.into()) {
+        (IirBandEdges::Single(wp), IirBandEdges::Single(ws)) => (wp, ws),
+        (IirBandEdges::Pair(wp), IirBandEdges::Pair(ws)) => {
+            let (order, wn, btype) = ord_band_design(wp, ws, gpass, gstop, family)?;
+            return iirfilter(order as usize, &wn, btype, family, Some(gpass), Some(gstop));
+        }
+        _ => {
+            return Err(SignalError::InvalidArgument(
+                "iirdesign passband and stopband must have the same number of edges".to_string(),
+            ));
+        }
+    };
     let (order, wn) = match family {
         IirFamily::Butterworth => buttord(wp, ws, gpass, gstop)?,
         IirFamily::Chebyshev1 => cheb1ord(wp, ws, gpass, gstop)?,
@@ -25734,6 +26079,231 @@ mod tests {
     }
 
     #[test]
+    fn band_order_selectors_match_scipy_and_optimize_stopband_edges() {
+        type BandOrd = fn([f64; 2], [f64; 2], f64, f64) -> Result<(u32, [f64; 2]), SignalError>;
+        // SciPy 1.17.1, gpass=1 and gstop=40. The asymmetric band-stop case
+        // moves the lower passband edge; returning the input wp cannot pass.
+        for (family, select, bp_order, bp_wn, bs_order, bs_wn) in [
+            (
+                IirFamily::Butterworth,
+                buttord_band as BandOrd,
+                11,
+                [0.19408840718550224, 0.5101870368546043],
+                11,
+                [0.15378706346220905, 0.5869714708500121],
+            ),
+            (
+                IirFamily::Chebyshev1,
+                cheb1ord_band as BandOrd,
+                6,
+                [0.2, 0.5],
+                6,
+                [0.14758232569947782, 0.5999987080915622],
+            ),
+            (
+                IirFamily::Chebyshev2,
+                cheb2ord_band as BandOrd,
+                6,
+                [0.15706857725752194, 0.5802198283224538],
+                6,
+                [0.1909319599511327, 0.5157296181340452],
+            ),
+            (
+                IirFamily::Elliptic,
+                ellipord_band as BandOrd,
+                4,
+                [0.2, 0.5],
+                4,
+                [0.14758235223075672, 0.5999987080915622],
+            ),
+        ] {
+            for (wp, ws, expected_order, expected_wn) in [
+                ([0.2, 0.5], [0.1, 0.6], bp_order, bp_wn),
+                ([0.1, 0.6], [0.2, 0.5], bs_order, bs_wn),
+            ] {
+                let (order, wn) = select(wp, ws, 1.0, 40.0).unwrap();
+                assert_eq!(order, expected_order);
+                if ws[0] < wp[0] {
+                    for (actual, expected) in wn.into_iter().zip(expected_wn) {
+                        assert!((actual - expected).abs() < 1e-10, "{actual} vs {expected}");
+                    }
+                    continue;
+                }
+
+                // A band-stop edge is the result of fminbound with xtol=1e-5,
+                // not an exactly specified frequency. Even pinned SciPy 1.17.1 /
+                // NumPy 2.4.3 changes the Chebyshev lower golden by 3.49e-8 when
+                // NPY_DISABLE_CPU_FEATURES=X86_V4 selects scalar rather than SIMD
+                // acosh. AGM versus SciPy's elliptic integral changes its search
+                // trajectory similarly. Keep the original goldens, but check both
+                // results against the independent optimum in the analog search
+                // coordinates, where the optimizer's error bound applies.
+                let original = wp.map(|w| (std::f64::consts::FRAC_PI_2 * w).tan());
+                let stop = ws.map(|w| (std::f64::consts::FRAC_PI_2 * w).tan());
+                let lower_bounds = [original[0], stop[1] + 1e-12];
+                let upper_bounds = [stop[0] - 1e-12, original[1]];
+                // The two transformed stopband magnitudes balance at p0*p1=s0*s1.
+                // Each search fixes the OTHER ORIGINAL passband edge, then clips
+                // this analytic optimum to its feasible interval.
+                let optimum = [
+                    (stop[0] * stop[1] / original[1]).clamp(lower_bounds[0], upper_bounds[0]),
+                    (stop[0] * stop[1] / original[0]).clamp(lower_bounds[1], upper_bounds[1]),
+                ];
+                let recover_passband = |cutoffs: [f64; 2]| {
+                    let analog = cutoffs.map(|w| (std::f64::consts::FRAC_PI_2 * w).tan());
+                    let gp = 10.0_f64.powf(0.1) - 1.0;
+                    let width = match family {
+                        IirFamily::Butterworth => {
+                            (analog[1] - analog[0]) * gp.powf(-1.0 / (2.0 * order as f64))
+                        }
+                        IirFamily::Chebyshev2 => {
+                            let gs = 10.0_f64.powf(4.0) - 1.0;
+                            let nf = 1.0 / ((gs / gp).sqrt().acosh() / order as f64).cosh();
+                            (analog[1] - analog[0]) / nf
+                        }
+                        IirFamily::Chebyshev1 | IirFamily::Elliptic => return analog,
+                        IirFamily::Bessel => unreachable!(),
+                    };
+                    let product = analog[0] * analog[1];
+                    let upper = (width * width / 4.0 + product).sqrt() + width / 2.0;
+                    [product / upper, upper]
+                };
+                // Brent stops when |x-midpoint| <= 2*tol - (b-a)/2. Therefore
+                // every point in its final bracket, including the optimum, is
+                // within 2*tol of x. The last term allows inverse-transform rounding.
+                let edge_error_bound = |x: f64| {
+                    2.0 * (2.2e-16_f64.sqrt() * x.abs() + 1e-5 / 3.0)
+                        + 16.0 * f64::EPSILON * x.abs().max(1.0)
+                };
+                let is_optimized = |edges: [f64; 2]| {
+                    edges.into_iter().enumerate().all(|(i, x)| {
+                        let rounding = 16.0 * f64::EPSILON * x.abs().max(1.0);
+                        x.is_finite()
+                            && x >= lower_bounds[i] - rounding
+                            && x <= upper_bounds[i] + rounding
+                            && (x - optimum[i]).abs() <= edge_error_bound(x)
+                    })
+                };
+                let actual = recover_passband(wn);
+                assert!(
+                    is_optimized(actual),
+                    "{family:?}: {actual:?} vs {optimum:?}"
+                );
+                assert!(
+                    is_optimized(recover_passband(expected_wn)),
+                    "{family:?} golden"
+                );
+                // Negative controls: neither skipping optimization nor moving an
+                // edge several search-error bounds can satisfy this comparison.
+                assert!(!is_optimized(original), "{family:?} unoptimized edges");
+                let mut perturbed = actual;
+                perturbed[0] += 4.0 * edge_error_bound(actual[0]);
+                assert!(!is_optimized(perturbed), "{family:?} perturbed edge");
+            }
+        }
+        assert_eq!(
+            buttord_band([0.3, 0.55], [0.28, 0.58], 1.0, 40.0)
+                .unwrap()
+                .0,
+            29
+        );
+    }
+
+    #[test]
+    fn iirdesign_band_filters_meet_passband_and_stopband_specs() {
+        for family in [
+            IirFamily::Butterworth,
+            IirFamily::Chebyshev1,
+            IirFamily::Chebyshev2,
+            IirFamily::Elliptic,
+        ] {
+            for (wp, ws, bandpass) in [
+                ([0.25, 0.45], [0.1, 0.7], true),
+                ([0.1, 0.7], [0.25, 0.45], false),
+            ] {
+                let ba = iirdesign(wp, ws, 1.0, 30.0, family).unwrap();
+                for i in 0..=1000 {
+                    let w = i as f64 / 1000.0;
+                    let in_pass = if bandpass {
+                        wp[0] <= w && w <= wp[1]
+                    } else {
+                        w <= wp[0] || w >= wp[1]
+                    };
+                    let in_stop = if bandpass {
+                        w <= ws[0] || w >= ws[1]
+                    } else {
+                        ws[0] <= w && w <= ws[1]
+                    };
+                    if !in_pass && !in_stop {
+                        continue;
+                    }
+                    let omega = std::f64::consts::PI * w;
+                    let (nr, ni) = eval_poly_on_unit_circle(&ba.b, omega);
+                    let (dr, di) = eval_poly_on_unit_circle(&ba.a, omega);
+                    let gain = nr.hypot(ni) / dr.hypot(di);
+                    assert!(gain.is_finite(), "{family:?} w={w}");
+                    if in_pass {
+                        assert!(
+                            gain >= 10.0_f64.powf(-1.0 / 20.0) - 1e-9 && gain <= 1.0 + 1e-9,
+                            "{family:?} bandpass={bandpass} w={w} passband gain={gain}"
+                        );
+                    } else {
+                        assert!(
+                            gain <= 10.0_f64.powf(-30.0 / 20.0) + 1e-9,
+                            "{family:?} bandpass={bandpass} w={w} stopband gain={gain}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iirdesign_band_rejects_invalid_edges_and_losses() {
+        for (wp, ws) in [
+            ([0.5, 0.2], [0.1, 0.6]),
+            ([0.2, 0.5], [0.6, 0.1]),
+            ([0.2, 0.5], [0.1, 0.4]),
+            ([0.2, 0.5], [0.2, 0.6]),
+            ([0.2, 0.2], [0.1, 0.6]),
+            ([0.2, 0.5], [0.0, 1.0]),
+            ([f64::NAN, 0.5], [0.1, 0.6]),
+            ([0.2, f64::INFINITY], [0.1, 0.6]),
+        ] {
+            assert!(iirdesign(wp, ws, 1.0, 40.0, IirFamily::Butterworth).is_err());
+        }
+        for (gpass, gstop) in [
+            (0.0, 40.0),
+            (40.0, 1.0),
+            (1.0, 1.0),
+            (f64::NAN, 40.0),
+            (1.0, f64::INFINITY),
+        ] {
+            assert!(iirdesign([0.2, 0.5], [0.1, 0.6], gpass, gstop, IirFamily::Elliptic).is_err());
+        }
+        assert!(iirdesign(0.2, [0.1, 0.6], 1.0, 40.0, IirFamily::Butterworth).is_err());
+        assert!(iirdesign([0.2, 0.5], 0.1, 1.0, 40.0, IirFamily::Butterworth).is_err());
+        assert!(iirdesign([0.2, 0.5], [0.1, 0.6], 1.0, 40.0, IirFamily::Bessel).is_err());
+        // The fixed SciPy fminbound endpoint margin cannot represent this transition.
+        assert!(buttord_band([0.2, 0.7], [0.2 + 1e-14, 0.6], 1.0, 40.0).is_err());
+    }
+
+    #[test]
+    fn band_order_selectors_preserve_small_positive_cutoffs() {
+        // Directly subtracting half the transformed bandwidth from the
+        // quadratic root rounds the lower cutoff to zero for this valid,
+        // very wide band. Computing it via the roots' product preserves it.
+        for result in [
+            buttord_band([1e-12, 1.0 - 1e-12], [1e-14, 1.0 - 1e-14], 1.0, 40.0),
+            cheb2ord_band([1e-12, 1.0 - 1e-12], [1e-14, 1.0 - 1e-14], 1.0, 40.0),
+        ] {
+            let (_, wn) = result.unwrap();
+            assert!(0.0 < wn[0] && wn[0] < 1e-12);
+            assert!(1.0 - 1e-12 < wn[1] && wn[1] < 1.0);
+        }
+    }
+
+    #[test]
     fn iirfilter_dispatch_matches_cheby1() {
         let direct = cheby1(4, 0.8, &[0.2, 0.5], FilterType::Bandpass).expect("cheby1");
         let dispatch = iirfilter(
@@ -35043,6 +35613,15 @@ for whole in [False, True]:
         for (name, f) in selectors {
             assert!(f(0.2, 0.3, f64::NAN, 40.0).is_err(), "{name} gpass nan");
             assert!(f(0.2, 0.3, 1.0, f64::NAN).is_err(), "{name} gstop nan");
+            assert!(f(0.2, 0.3, 1.0, f64::INFINITY).is_err(), "{name} gstop inf");
+            assert!(
+                f(0.2, 0.3, f64::MIN_POSITIVE, 40.0).is_err(),
+                "{name} zero linear loss"
+            );
+            assert!(
+                f(0.2, 0.3, 1e-14, 3000.0).is_err(),
+                "{name} overflowed loss ratio"
+            );
             assert!(f(0.2, 0.3, 1.0, 40.0).is_ok(), "{name} finite");
         }
         assert_eq!(cheb1ord(0.2, 0.3, 1.0, 40.0).expect("finite").0, 6);

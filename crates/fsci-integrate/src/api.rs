@@ -2896,6 +2896,9 @@ mod tests {
     fn captured_jacobians_refresh_dense_and_sparse_nonlinear_models() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        // The solver controls local step error, while the analytical check
+        // below measures accumulated error. SciPy 1.17.1 BDF also exceeds that
+        // check at rtol=1e-8; tighter requests preserve the global accuracy gate.
         let rates = [37.0, 113.0];
         let times = [0.0, 0.1, 0.4, 1.0];
         for method in [SolverKind::Bdf, SolverKind::Radau] {
@@ -2943,30 +2946,41 @@ mod tests {
                             jac: (!sparse).then_some(dense),
                             jac_sparse: sparse.then_some(csc),
                             first_step: Some(0.2),
-                            rtol: 1e-8,
-                            atol: ToleranceValue::Scalar(1e-11),
+                            rtol: 1e-10,
+                            atol: ToleranceValue::Scalar(1e-13),
                             ..SolveIvpOptions::default()
                         },
                     )
                     .unwrap();
                     assert!(
                         result.success,
-                        "{method:?}, sparse={sparse}: {}",
+                        "{method:?} {mode:?}, sparse={sparse}: {}",
                         result.message
                     );
                     assert!(
                         result.njev > 1,
-                        "must exercise a captured callback on refresh"
+                        "{method:?} {mode:?}, sparse={sparse}: must refresh the captured callback"
                     );
-                    assert_eq!(result.njev, jac_calls.load(Ordering::Relaxed));
+                    assert_eq!(
+                        result.njev,
+                        jac_calls.load(Ordering::Relaxed),
+                        "{method:?} {mode:?}, sparse={sparse}: Jacobian evaluation count"
+                    );
                     assert_eq!(
                         result.nfev, rhs_calls,
-                        "analytic callbacks must avoid hidden differences"
+                        "{method:?} {mode:?}, sparse={sparse}: analytic callbacks must avoid hidden differences"
                     );
                     for (&t, values) in result.t.iter().zip(&result.y) {
                         for (&rate, &value) in rates.iter().zip(values) {
                             let expected = 1.0 / (1.0 + rate * t);
-                            assert!((value - expected).abs() < 5e-8 * expected + 1e-10);
+                            let error = (value - expected).abs();
+                            let bound = 5e-8 * expected + 1e-10;
+                            assert!(
+                                error < bound,
+                                "{method:?} {mode:?}, sparse={sparse}, rate={rate}, t={t}: \
+                                 value={value:.17e}, expected={expected:.17e}, \
+                                 error={error:.17e}, bound={bound:.17e}"
+                            );
                         }
                     }
                 }

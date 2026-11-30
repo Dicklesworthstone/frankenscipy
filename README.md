@@ -1084,6 +1084,33 @@ Jacobians, including through `curve_fit` and batched fits. Use
 the solve. LM rejects custom losses. The callback is shared across batched
 fits, so captured state must support concurrent calls.
 
+#### Digital IIR design from passband and stopband specifications
+
+`fsci_signal::iirdesign` accepts scalar edges for low-pass/high-pass filters or
+two-element arrays for band-pass/band-stop filters. Frequencies are normalized
+to Nyquist and must lie strictly between zero and one. Butterworth, Chebyshev I,
+Chebyshev II, and elliptic designs select their order from the requested losses:
+
+```rust
+use fsci_signal::{IirFamily, iirdesign};
+
+let bandpass = iirdesign(
+    [0.2, 0.5], // Passband edges.
+    [0.1, 0.6], // Stopband edges surrounding the passband.
+    1.0,        // Maximum passband loss, dB.
+    40.0,       // Minimum stopband attenuation, dB.
+    IirFamily::Elliptic,
+)?;
+// bandpass.b and bandpass.a are the transfer-function coefficients.
+```
+
+Place the stopband inside the passband to request a band-stop filter. The
+`buttord_band`, `cheb1ord_band`, `cheb2ord_band`, and `ellipord_band` helpers return
+the prototype order and both critical frequencies separately; a band filter has
+twice the prototype's number of poles. Band-stop design optimizes both passband
+edges before selecting the order. Crossed/equal edges, nonfinite values, and
+unrepresentable loss specifications return `SignalError`.
+
 #### `fsci-integrate` public surface (selected)
 
 ```text
