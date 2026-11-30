@@ -2523,6 +2523,7 @@ fn nct_raw_moment(df: f64, nc: f64, k: u32) -> f64 {
 }
 
 /// Matches `scipy.stats.nct(df, nc)`.
+/// Infinite degrees of freedom give the exact `Normal(nc, 1)` limit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoncentralT {
     pub df: f64,
@@ -2534,6 +2535,16 @@ impl NoncentralT {
     pub fn new(df: f64, nc: f64) -> Self {
         assert!(df > 0.0, "df must be positive, got {df}");
         Self { df, nc }
+    }
+
+    /// Infinite degrees of freedom give a unit-variance normal distribution.
+    /// Keep this accepted parameter boundary out of finite-df series and
+    /// gamma ratios, which otherwise encounter indeterminate infinities.
+    fn normal_limit(&self) -> Option<Normal> {
+        (self.df == f64::INFINITY && self.nc.is_finite()).then_some(Normal {
+            loc: self.nc,
+            scale: 1.0,
+        })
     }
 
     /// CDF via numerical integration over the chi-scaled distribution.
@@ -2662,6 +2673,9 @@ impl ContinuousDistribution for NoncentralT {
     }
 
     fn cdf(&self, x: f64) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.cdf(x);
+        }
         if x.is_nan() || self.nc.is_nan() || self.df.is_nan() {
             return f64::NAN;
         }
@@ -2677,7 +2691,17 @@ impl ContinuousDistribution for NoncentralT {
         fsci_special::nctdtr(self.df, self.nc, x).clamp(0.0, 1.0)
     }
 
+    fn logcdf(&self, x: f64) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.logcdf(x);
+        }
+        log_probability(self.cdf(x))
+    }
+
     fn sf(&self, x: f64) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.sf(x);
+        }
         if x.is_nan() || self.nc.is_nan() || self.df.is_nan() {
             return f64::NAN;
         }
@@ -2694,7 +2718,17 @@ impl ContinuousDistribution for NoncentralT {
         fsci_special::nctdtrc(self.df, self.nc, x).clamp(0.0, 1.0)
     }
 
+    fn logsf(&self, x: f64) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.logsf(x);
+        }
+        log_probability(self.sf(x))
+    }
+
     fn ppf(&self, q: f64) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.ppf(q);
+        }
         if q.is_nan() || !(0.0..=1.0).contains(&q) {
             return f64::NAN;
         }
@@ -2771,7 +2805,32 @@ impl ContinuousDistribution for NoncentralT {
         0.5 * (lo + hi)
     }
 
+    fn isf(&self, q: f64) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.isf(q);
+        }
+        // Preserve the trait's existing finite-df inversion, including its
+        // direct survival-function solve below machine epsilon.
+        if !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        let p = 1.0 - q;
+        if p < 1.0 {
+            return self.ppf(p);
+        }
+        isf_bisection(|x| self.sf(x), q, self.mean(), self.std())
+    }
+
     fn mean(&self) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.mean();
+        }
         if self.df > 1.0 {
             self.nc * (self.df / 2.0).sqrt() * ln_gamma((self.df - 1.0) / 2.0).exp()
                 / ln_gamma(self.df / 2.0).exp()
@@ -2781,6 +2840,9 @@ impl ContinuousDistribution for NoncentralT {
     }
 
     fn var(&self) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.var();
+        }
         if self.df > 2.0 {
             let mu = self.mean();
             self.df * (1.0 + self.nc * self.nc) / (self.df - 2.0) - mu * mu
@@ -2797,6 +2859,9 @@ impl ContinuousDistribution for NoncentralT {
     }
 
     fn skewness(&self) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.skewness();
+        }
         // Closed-form raw-moment derivation (frankenscipy-4tew7):
         //   E[T^k] = (df/2)^{k/2} · Γ((df−k)/2)/Γ(df/2) · E[(Z+nc)^k]
         // with E[(Z+nc)^k] = Σ_{j=0..⌊k/2⌋} C(k, 2j)·nc^{k−2j}·(2j)!/(2^j·j!).
@@ -2816,6 +2881,9 @@ impl ContinuousDistribution for NoncentralT {
     }
 
     fn kurtosis(&self) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.kurtosis();
+        }
         // Excess kurtosis. Requires df > 4 (fourth raw moment).
         if self.df <= 4.0 {
             return f64::NAN;
@@ -2836,6 +2904,9 @@ impl ContinuousDistribution for NoncentralT {
     }
 
     fn entropy(&self) -> f64 {
+        if let Some(normal) = self.normal_limit() {
+            return normal.entropy();
+        }
         // Non-central T has Student-t-like tails (1/x^{df+1}); arctan
         // compactify to keep the integrand bounded on both sides.
         simpson_integrate_adaptive(
@@ -2859,6 +2930,10 @@ impl ContinuousDistribution for NoncentralT {
             1e-9,
             10,
         )
+    }
+
+    fn mode(&self) -> f64 {
+        self.normal_limit().map_or(f64::NAN, |normal| normal.mode())
     }
 }
 
@@ -11582,11 +11657,7 @@ fn von_mises_scaled_integral(kappa: f64, lower_angle: f64, power: i32) -> f64 {
 
 /// Preserve both the probability and its logarithm before the tail amplitude
 /// underflows. The probability path retains the moment/CDF evaluation order.
-fn von_mises_scaled_integral_values(
-    kappa: f64,
-    lower_angle: f64,
-    power: i32,
-) -> (f64, f64) {
+fn von_mises_scaled_integral_values(kappa: f64, lower_angle: f64, power: i32) -> (f64, f64) {
     if !kappa.is_finite() || !lower_angle.is_finite() {
         return (f64::NAN, f64::NAN);
     }
@@ -11711,18 +11782,9 @@ fn von_mises_small_tail(kappa: f64, angle: f64) -> (f64, f64) {
 }
 
 /// Form log(integer +/- tail) without first rounding away a small tail.
-fn von_mises_log_period_probability(
-    integer: f64,
-    tail: f64,
-    log_tail: f64,
-    add: bool,
-) -> f64 {
+fn von_mises_log_period_probability(integer: f64, tail: f64, log_tail: f64, add: bool) -> f64 {
     if integer == 0.0 {
-        return if add {
-            log_tail
-        } else {
-            f64::NAN
-        };
+        return if add { log_tail } else { f64::NAN };
     }
     if integer < 0.0 || integer.is_nan() {
         return f64::NAN;
@@ -11831,12 +11893,10 @@ impl VonMises {
                 return 0.5;
             }
             // Integrate the smaller tail directly, retaining tiny probabilities.
-            let tail = self
-                .concentrated_endpoint_tail(x, start, end)
-                .map_or_else(
-                    || von_mises_scaled_integral(kappa, z.abs(), 0).clamp(0.0, 0.5),
-                    |(tail, _)| tail,
-                );
+            let tail = self.concentrated_endpoint_tail(x, start, end).map_or_else(
+                || von_mises_scaled_integral(kappa, z.abs(), 0).clamp(0.0, 0.5),
+                |(tail, _)| tail,
+            );
             return if z < 0.0 { tail } else { 1.0 - tail };
         }
         // F(z) = (z+π)/2π + (1/π) Σ_k (I_k(κ)/I_0(κ))/k sin(kz). Stream all ratios
@@ -11862,12 +11922,7 @@ impl VonMises {
     /// A translated support endpoint can retain a distance that x-loc loses.
     /// Within a few angular ulps of +/-PI the density varies only by
     /// O(kappa*EPSILON^2), so the endpoint density gives the interval mass.
-    fn concentrated_endpoint_tail(
-        &self,
-        x: f64,
-        start: f64,
-        end: f64,
-    ) -> Option<(f64, f64)> {
+    fn concentrated_endpoint_tail(&self, x: f64, start: f64, end: f64) -> Option<(f64, f64)> {
         let z = x - self.loc;
         if (z.abs() - PI).abs() > 8.0 * f64::EPSILON * PI {
             return None;
@@ -11886,13 +11941,7 @@ impl VonMises {
 
     /// Invert the principal-period distribution in units of 1/sqrt(kappa),
     /// keeping every stopping decision independent of the physical spread.
-    fn concentrated_quantile(
-        &self,
-        q: f64,
-        survival: bool,
-        start: f64,
-        end: f64,
-    ) -> f64 {
+    fn concentrated_quantile(&self, q: f64, survival: bool, start: f64, end: f64) -> f64 {
         if !self.kappa.is_finite() {
             return f64::NAN;
         }
@@ -11911,7 +11960,11 @@ impl VonMises {
             // The physical answer may resolve this gap even when its angle
             // rounds to PI, e.g. a lower support endpoint of exactly zero.
             let distance = log_width.exp();
-            return if right { endpoint - distance } else { endpoint + distance };
+            return if right {
+                endpoint - distance
+            } else {
+                endpoint + distance
+            };
         }
         let central_target = (q - 0.5).abs();
         let central = central_target <= 0.25;
@@ -11919,7 +11972,11 @@ impl VonMises {
         let support_limit = PI * scale;
         let mut upper = support_limit.min(64.0);
         let angle_at = |u: f64| {
-            if u == support_limit { PI } else { (u / scale).min(PI) }
+            if u == support_limit {
+                PI
+            } else {
+                (u / scale).min(PI)
+            }
         };
         let mut value = if central {
             central_target * normalizer
@@ -11968,10 +12025,17 @@ impl VonMises {
             };
         }
         let angle = angle_at(value);
-        let result = if right { self.loc + angle } else { self.loc - angle };
-        if start <= end { result.clamp(start, end) } else { result }
+        let result = if right {
+            self.loc + angle
+        } else {
+            self.loc - angle
+        };
+        if start <= end {
+            result.clamp(start, end)
+        } else {
+            result
+        }
     }
-
 }
 
 impl ContinuousDistribution for VonMises {
@@ -12311,9 +12375,7 @@ impl ContinuousDistribution for VonmisesLine {
             return 0.0;
         }
         let z = x - self.loc;
-        let tail = if let Some((tail, _)) =
-            self.circular().concentrated_endpoint_tail(x, a, b)
-        {
+        let tail = if let Some((tail, _)) = self.circular().concentrated_endpoint_tail(x, a, b) {
             tail
         } else if z == 0.0 {
             0.5

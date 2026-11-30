@@ -42,21 +42,9 @@ fn circular_variance_uses_the_resultant_length() {
 #[test]
 fn concentrated_moments_match_high_precision_integrals() {
     for (kappa, variance, kurtosis) in [
-        (
-            64.0,
-            0.015_749_190_562_332_413,
-            0.016_134_526_329_823_803,
-        ),
-        (
-            100.0,
-            0.010_050_550_607_134_907,
-            0.010_205_465_515_28,
-        ),
-        (
-            300.0,
-            0.003_338_909_059_411_936_5,
-            0.003_355_753_636_512,
-        ),
+        (64.0, 0.015_749_190_562_332_413, 0.016_134_526_329_823_803),
+        (100.0, 0.010_050_550_607_134_907, 0.010_205_465_515_28),
+        (300.0, 0.003_338_909_059_411_936_5, 0.003_355_753_636_512),
     ] {
         let circular = VonMises::new(kappa, 0.7);
         let line = VonmisesLine::new(kappa, 0.7);
@@ -93,7 +81,7 @@ fn concentrated_cdf_preserves_normal_and_subnormal_tails() {
 
     let min_subnormal = f64::from_bits(1);
     for (kappa, scaled_angle, expected) in [
-        (1.0e8, 38.0, 2.887_943_279_087_164e-316),
+        (1.0e8, 38.0, 2.887_943_3e-316),
         (1.0e8, 38.4, 13.0 * min_subnormal),
         (1.0e308, 38.4, 13.0 * min_subnormal),
     ] {
@@ -148,21 +136,9 @@ fn circular_cdf_preserves_negative_periodic_tails() {
 #[test]
 fn quadrature_threshold_and_center_remain_continuous() {
     for (kappa, expected_cdf, expected_var) in [
-        (
-            63.999,
-            0.212_410_362_694_729_2,
-            0.015_749_438_621_821_135,
-        ),
-        (
-            64.0,
-            0.212_408_546_484_388_2,
-            0.015_749_190_562_332_413,
-        ),
-        (
-            64.001,
-            0.212_406_730_297_367_66,
-            0.015_748_942_510_658_22,
-        ),
+        (63.999, 0.212_410_362_694_729_2, 0.015_749_438_621_821_135),
+        (64.0, 0.212_408_546_484_388_2, 0.015_749_190_562_332_413),
+        (64.001, 0.212_406_730_297_367_66, 0.015_748_942_510_658_22),
     ] {
         let dist = VonMises::new(kappa, 0.0);
         assert!((dist.cdf(-0.1) - expected_cdf).abs() < 2.0e-13);
@@ -260,10 +236,11 @@ fn concentrated_log_tails_match_independent_integrals() {
         // Gaussian-limit Mills expansion, including terms through u^-12.
         let inverse_square = 1.0e-4_f64;
         let mills = 1.0 - inverse_square + 3.0 * inverse_square.powi(2)
-            - 15.0 * inverse_square.powi(3) + 105.0 * inverse_square.powi(4)
-            - 945.0 * inverse_square.powi(5) + 10395.0 * inverse_square.powi(6);
-        let expected = -5000.0 - 100.0_f64.ln()
-            - 0.5 * (2.0 * PI).ln() + mills.ln();
+            - 15.0 * inverse_square.powi(3)
+            + 105.0 * inverse_square.powi(4)
+            - 945.0 * inverse_square.powi(5)
+            + 10395.0 * inverse_square.powi(6);
+        let expected = -5000.0 - 100.0_f64.ln() - 0.5 * (2.0 * PI).ln() + mills.ln();
         assert_eq!(dist.sf(x), 0.0);
         assert!((dist.logsf(x) - expected).abs() < 2.0e-11);
         assert!((dist.logcdf(-x) - expected).abs() < 2.0e-11);
@@ -321,7 +298,16 @@ fn concentrated_quantiles_round_trip_and_honor_boundaries() {
     for kappa in [64.0_f64, 128.0, 1.0e4, 1.0e8, 1.0e16, 1.0e30] {
         let circular = VonMises::new(kappa, 0.0);
         let line = VonmisesLine::new(kappa, 0.0);
-        for q in [1.0e-12_f64, 1.0e-6, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0 - 1.0e-6] {
+        for q in [
+            1.0e-12_f64,
+            1.0e-6,
+            0.01,
+            0.25,
+            0.5,
+            0.75,
+            0.99,
+            1.0 - 1.0e-6,
+        ] {
             let x = circular.ppf(q);
             assert!((-PI..=PI).contains(&x));
             assert_eq!(line.ppf(q), x);
@@ -443,7 +429,10 @@ fn unconcentrated_tail_fallbacks_remain_unchanged() {
             assert_eq!(dist.logsf(x), dist.sf(x).ln());
         }
     }
-    let invalid = VonMises { kappa: f64::NAN, loc: 0.0 };
+    let invalid = VonMises {
+        kappa: f64::NAN,
+        loc: 0.0,
+    };
     assert!(invalid.sf(0.0).is_nan());
     assert!(invalid.logcdf(0.0).is_nan());
     assert!(invalid.logsf(0.0).is_nan());
@@ -481,7 +470,10 @@ impl VonMisesBudgetRng {
     }
 
     fn charge(&mut self) {
-        assert!(self.remaining > 0, "von Mises sampler exhausted its draw budget");
+        assert!(
+            self.remaining > 0,
+            "von Mises sampler exhausted its draw budget"
+        );
         self.remaining -= 1;
     }
 }
@@ -527,8 +519,8 @@ fn direct_sampling_is_seeded_and_uses_the_centered_period() {
     let count = 128;
     for (case, kappa) in concentrations.into_iter().enumerate() {
         let seed = 0x564d_5256_5300_u64 + case as u64;
-        let offsets = VonMises::new(kappa, 0.0)
-            .rvs(count, &mut VonMisesBudgetRng::seeded(seed, count));
+        let offsets =
+            VonMises::new(kappa, 0.0).rvs(count, &mut VonMisesBudgetRng::seeded(seed, count));
         for loc in [-5.14, 0.0, 5.14, 1000.0, f64::MAX] {
             let circular = VonMises::new(kappa, loc);
             let line = VonmisesLine::new(kappa, loc);
@@ -621,7 +613,10 @@ fn direct_sampling_retains_extreme_concentration_spread() {
         // The bounds allow sampling variation while rejecting collapsed draws
         // or an incorrect width/tail distribution.
         assert!(mean.abs() < 0.05, "kappa={kappa}, mean={mean}");
-        assert!((second - 1.0).abs() < 0.08, "kappa={kappa}, second={second}");
+        assert!(
+            (second - 1.0).abs() < 0.08,
+            "kappa={kappa}, second={second}"
+        );
         assert!((fourth - 3.0).abs() < 0.6, "kappa={kappa}, fourth={fourth}");
     }
 }

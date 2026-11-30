@@ -2801,7 +2801,7 @@ mod tests {
         // The interpolant remains usable after every captured parameter and the
         // callback itself have been dropped; results retain only numerical data.
         let result = {
-            let rates = vec![2.0];
+            let rates = Box::new([2.0]);
             solve_ivp(
                 &mut |_, y| vec![-rates[0] * y[0]],
                 &SolveIvpOptions {

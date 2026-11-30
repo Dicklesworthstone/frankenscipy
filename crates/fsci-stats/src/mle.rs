@@ -581,8 +581,17 @@ fn log_gamma_stirling_error(a: f64) -> f64 {
 /// resolves the origin even for df<1 or enormous observations. The old
 /// fixed Simpson grid imposed s>=1e-12 and truncated those likelihoods.
 pub(crate) fn noncentral_t_log_density(df: f64, nc: f64, x: f64) -> f64 {
-    if !df.is_finite() || df <= 0.0 || !nc.is_finite() || x.is_nan() {
+    if df.is_nan() || df <= 0.0 || !nc.is_finite() || x.is_nan() {
         return f64::NAN;
+    }
+    if df == f64::INFINITY {
+        // The public family includes this exact Gaussian limit. Numerical
+        // MLE still requires a finite df and rejects boundary suprema.
+        return crate::Normal {
+            loc: nc,
+            scale: 1.0,
+        }
+        .logpdf(x);
     }
     if x.is_infinite() {
         return f64::NEG_INFINITY;
