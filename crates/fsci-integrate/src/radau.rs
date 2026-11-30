@@ -521,7 +521,7 @@ pub(crate) fn diagonal_jacobian_entries(jac: &DMatrix<f64>) -> Option<Vec<f64>> 
 }
 
 /// Radau IIA solver state.
-pub struct RadauSolver {
+pub struct RadauSolver<'a> {
     n: usize,
     t: f64,
     y: Vec<f64>,
@@ -548,8 +548,8 @@ pub struct RadauSolver {
     t_old: Option<f64>,
     y_old: Option<Vec<f64>>,
 
-    jac_callback: Option<crate::JacFn>,
-    jac_sparse_callback: Option<crate::SparseJacFn>,
+    jac_callback: Option<crate::DenseJacobian<'a>>,
+    jac_sparse_callback: Option<crate::SparseJacobian<'a>>,
     jac_sparsity: Option<JacobianSparsity>,
     jac: RadauJacobian,
     /// SciPy's `jac_factor`, carried by `num_jac` from one Jacobian to the next.
@@ -562,7 +562,7 @@ pub struct RadauSolver {
     sol: Option<RadauDense>,
 }
 
-impl RadauSolver {
+impl<'a> RadauSolver<'a> {
     pub fn new<F>(
         fun: &mut F,
         config: RadauSolverConfig<'_>,
@@ -581,7 +581,7 @@ impl RadauSolver {
     pub fn new_with_jacobian<F>(
         fun: &mut F,
         config: RadauSolverConfig<'_>,
-        jac_callback: Option<crate::JacFn>,
+        jac_callback: Option<crate::DenseJacobian<'a>>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
@@ -597,7 +597,7 @@ impl RadauSolver {
     pub fn new_with_jacobian_sparsity<F>(
         fun: &mut F,
         config: RadauSolverConfig<'_>,
-        jac_callback: Option<crate::JacFn>,
+        jac_callback: Option<crate::DenseJacobian<'a>>,
         jac_sparsity: Option<&JacobianSparsity>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
@@ -615,7 +615,7 @@ impl RadauSolver {
     pub fn new_with_sparse_jacobian<F>(
         fun: &mut F,
         config: RadauSolverConfig<'_>,
-        jac_callback: crate::SparseJacFn,
+        jac_callback: crate::SparseJacobian<'a>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
@@ -626,8 +626,8 @@ impl RadauSolver {
     fn new_with_jacobians<F>(
         fun: &mut F,
         config: RadauSolverConfig<'_>,
-        jac_callback: Option<crate::JacFn>,
-        jac_sparse_callback: Option<crate::SparseJacFn>,
+        jac_callback: Option<crate::DenseJacobian<'a>>,
+        jac_sparse_callback: Option<crate::SparseJacobian<'a>>,
         jac_sparsity: Option<&JacobianSparsity>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
@@ -704,14 +704,14 @@ impl RadauSolver {
         // SciPy's Radau.__init__ takes the first Jacobian here (njev = 1, its evaluations
         // not counted in nfev) and marks it current.
         let mut jac_factor = None;
-        let jac = if let Some(callback) = jac_sparse_callback {
+        let jac = if let Some(callback) = jac_sparse_callback.as_ref() {
             RadauJacobian::Sparse(evaluate_sparse_jacobian(
                 callback,
                 config.t0,
                 &y0,
                 config.mode,
             )?)
-        } else if let Some(callback) = jac_callback {
+        } else if let Some(callback) = jac_callback.as_ref() {
             RadauJacobian::Dense(evaluate_jacobian(callback, config.t0, &y0)?)
         } else if let Some(pattern) = jac_sparsity {
             RadauJacobian::Sparse(num_jac_sparse(
@@ -848,12 +848,12 @@ impl RadauSolver {
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
         self.njev += 1;
-        self.jac = if let Some(callback) = self.jac_sparse_callback {
+        self.jac = if let Some(callback) = self.jac_sparse_callback.as_ref() {
             RadauJacobian::Sparse(
                 evaluate_sparse_jacobian(callback, t, y, self.mode)
                     .map_err(StepFailure::InvalidJacobian)?,
             )
-        } else if let Some(callback) = self.jac_callback {
+        } else if let Some(callback) = self.jac_callback.as_ref() {
             RadauJacobian::Dense(
                 evaluate_jacobian(callback, t, y).map_err(StepFailure::InvalidJacobian)?,
             )
@@ -1301,7 +1301,11 @@ mod tests {
             let mut config = sparse_test_config(&y0, 1e-4);
             config.first_step = Some(1e-4);
             let mut solver = if analytic {
-                RadauSolver::new_with_sparse_jacobian(&mut rhs, config, sparse_ring_jacobian)
+                RadauSolver::new_with_sparse_jacobian(
+                    &mut rhs,
+                    config,
+                    crate::SparseJacobian::new(sparse_ring_jacobian),
+                )
             } else {
                 RadauSolver::new_with_jacobian_sparsity(&mut rhs, config, None, Some(&pattern))
             }
@@ -1395,7 +1399,12 @@ mod tests {
         let mut rhs = |_t: f64, y: &[f64]| vec![y[0]];
         let mut config = sparse_test_config(&[1.0], h);
         config.first_step = Some(h);
-        let mut solver = RadauSolver::new_with_sparse_jacobian(&mut rhs, config, jac).unwrap();
+        let mut solver = RadauSolver::new_with_sparse_jacobian(
+            &mut rhs,
+            config,
+            crate::SparseJacobian::new(jac),
+        )
+        .unwrap();
         while solver.state() == OdeSolverState::Running {
             solver.step_with(&mut rhs).unwrap();
         }
@@ -1420,7 +1429,12 @@ mod tests {
             let mut rhs = |_t: f64, y: &[f64]| vec![-y[0], -2.0 * y[1]];
             let mut config = sparse_test_config(&[1.0; 2], 1.0);
             config.mode = RuntimeMode::Hardened;
-            let mut solver = RadauSolver::new_with_sparse_jacobian(&mut rhs, config, jac).unwrap();
+            let mut solver = RadauSolver::new_with_sparse_jacobian(
+                &mut rhs,
+                config,
+                crate::SparseJacobian::new(jac),
+            )
+            .unwrap();
             // The real 2x2 system fits; the complex 4x4 representation exceeds the cap.
             let error = fsci_sparse::with_hardened_sparse_caps(dimension_cap, nnz_cap, || {
                 solver.step_with(&mut rhs).unwrap_err()

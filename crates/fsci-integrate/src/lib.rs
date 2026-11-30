@@ -17,11 +17,11 @@ pub mod step_size;
 pub mod validation;
 
 pub use api::{
-    EventFn, EventSpec, LsodaSolver, LsodaSolverConfig, OdePortfolioResult, OdeSolution,
-    OdeStiffnessProbe, SolveIvpOptions, SolveIvpResult, SolverKind,
-    force_next_casp_first_attempt_failure, probe_ode_stiffness, solve_ivp, solve_ivp_many,
-    solve_ivp_with_audit, solve_ivp_with_casp, solve_ivp_with_casp_portfolio,
-    solve_ivp_with_casp_portfolio_and_audit,
+    DenseJacobian, EventFn, EventSpec, JacobianCallback, LsodaSolver, LsodaSolverConfig,
+    OdePortfolioResult, OdeSolution, OdeStiffnessProbe, SolveIvpOptions, SolveIvpResult,
+    SolverKind, SparseJacobian, force_next_casp_first_attempt_failure, probe_ode_stiffness,
+    solve_ivp, solve_ivp_many, solve_ivp_with_audit, solve_ivp_with_casp,
+    solve_ivp_with_casp_portfolio, solve_ivp_with_casp_portfolio_and_audit,
 };
 pub use bdf::{BdfSolver, BdfSolverConfig, SparseJacFn};
 pub use bvp::{BvpBcJac, BvpError, BvpFunJac, BvpOptions, BvpResult, solve_bvp, solve_bvp_many};
@@ -69,17 +69,17 @@ pub type RK23 = RkSolver;
 pub type DOP853 = RkSolver;
 
 /// SciPy-compatible alias for Radau IIA implicit Runge-Kutta solver, matching `scipy.integrate.Radau`.
-pub type Radau = RadauSolver;
+pub type Radau<'a> = RadauSolver<'a>;
 
 /// SciPy-compatible alias for BDF multi-step solver, matching `scipy.integrate.BDF`.
-pub type BDF = BdfSolver;
+pub type BDF<'a> = BdfSolver<'a>;
 
 /// SciPy-compatible alias for continuous solution output, matching `scipy.integrate.DenseOutput`.
 pub type DenseOutput = OdeSolution;
 
 /// SciPy-compatible alias for the LSODA stepper, matching `scipy.integrate.LSODA`: ODEPACK's
 /// LSODA as SciPy 1.17.1 runs it (see [`LsodaSolver`] and [`lsoda`]).
-pub type LSODA = LsodaSolver;
+pub type LSODA<'a> = LsodaSolver<'a>;
 
 /// Object-oriented ODE integrator interface, matching `scipy.integrate.ode`.
 #[derive(Debug)]
@@ -161,7 +161,7 @@ const ODEINT_MXSTEP: usize = 500;
 
 /// Error control, step limits, and Jacobian structure for [`odeint_with_options`].
 #[derive(Debug, Clone)]
-pub struct OdeintOptions {
+pub struct OdeintOptions<'a> {
     /// Scalar or per-component relative tolerance (SciPy's `rtol`).
     pub rtol: ToleranceValue,
     /// Scalar or per-component absolute tolerance (SciPy's `atol`).
@@ -175,14 +175,14 @@ pub struct OdeintOptions {
     pub mxstep: usize,
     /// Analytic Jacobian in the time-first [`JacFn`] convention. Without one
     /// LSODA estimates derivatives by finite differences.
-    pub jac: Option<JacFn>,
+    pub jac: Option<DenseJacobian<'a>>,
     /// Optional (lower, upper) bandwidths (SciPy's `ml`, `mu`). The stiff
     /// solver uses banded storage and factorization. A supplied Jacobian then
     /// has `lower + upper + 1` rows, with J[i,j] at `jac[upper + i - j][j]`.
     pub bandwidth: Option<(usize, usize)>,
 }
 
-impl Default for OdeintOptions {
+impl Default for OdeintOptions<'_> {
     fn default() -> Self {
         Self {
             rtol: ToleranceValue::Scalar(ODEINT_TOL),
@@ -238,7 +238,7 @@ pub fn odeint_with_options<F>(
     func: &mut F,
     y0: &[f64],
     t: &[f64],
-    options: &OdeintOptions,
+    options: &OdeintOptions<'_>,
 ) -> Result<Vec<Vec<f64>>, IntegrateValidationError>
 where
     F: FnMut(&[f64], f64) -> Vec<f64>,
@@ -318,7 +318,7 @@ where
             } else {
                 options.mxstep
             },
-            jac: options.jac,
+            jac: options.jac.clone(),
             bandwidth: options.bandwidth,
         },
     );

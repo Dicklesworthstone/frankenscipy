@@ -326,9 +326,11 @@ fn diff_integrate_solve_ivp_stiff() {
             },
             rtol: case.rtol,
             atol: ToleranceValue::Scalar(case.atol),
-            jac: (case.jacobian_kind == "analytic").then(|| jacobian(&case.problem)),
-            jac_sparse: (case.jacobian_kind == "sparse_analytic")
-                .then(|| sparse_jacobian(&case.problem)),
+            jac: (case.jacobian_kind == "analytic")
+                .then(|| fsci_integrate::DenseJacobian::new(|t, y| jacobian(&case.problem)(t, y))),
+            jac_sparse: (case.jacobian_kind == "sparse_analytic").then(|| {
+                fsci_integrate::SparseJacobian::new(|t, y| sparse_jacobian(&case.problem)(t, y))
+            }),
             jac_sparsity: (case.jacobian_kind == "sparse_fd").then_some(&pattern),
             ..SolveIvpOptions::default()
         };

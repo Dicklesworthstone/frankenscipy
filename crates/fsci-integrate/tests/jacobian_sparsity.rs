@@ -194,7 +194,7 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
             dense_output: true,
             rtol: 1e-8,
             atol: ToleranceValue::Scalar(1e-10),
-            jac_sparse: analytic.then_some(callback),
+            jac_sparse: analytic.then(|| fsci_integrate::SparseJacobian::new(callback)),
             jac_sparsity: (!analytic).then_some(&pattern),
             ..SolveIvpOptions::default()
         };
@@ -575,7 +575,7 @@ fn implicit_jacobian_sparsity_validation_precedence_and_audit() {
         let analytic = solve_ivp(
             &mut |_t, y| vec![-y[0]],
             &SolveIvpOptions {
-                jac: Some(jac),
+                jac: Some(fsci_integrate::DenseJacobian::new(jac)),
                 ..options.clone()
             },
         )
@@ -932,7 +932,7 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
             atol: ToleranceValue::Scalar(1e-10),
             lband: Some(lower),
             uband: Some(upper),
-            jac: analytic.then_some(jac),
+            jac: analytic.then(|| fsci_integrate::DenseJacobian::new(jac)),
             ..SolveIvpOptions::default()
         };
         let result = solve_ivp(&mut |_, y| banded_rhs(problem, y), &options).unwrap();
@@ -1043,7 +1043,7 @@ fn lsoda_banded_pivots_preserve_forward_backward_dense_output_and_events() {
                 atol: ToleranceValue::Vector(vec![1e-12, 1e-9]),
                 lband: Some(1),
                 uband: Some(0),
-                jac: analytic.then_some(jacobian),
+                jac: analytic.then(|| fsci_integrate::DenseJacobian::new(jacobian)),
                 ..SolveIvpOptions::default()
             };
             let mut rhs = |_t: f64, y: &[f64]| {

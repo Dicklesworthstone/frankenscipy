@@ -26,7 +26,8 @@ use fsci_sparse::{
 use nalgebra::{DMatrix, DVector, Dyn, LU};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// An analytic BDF or Radau Jacobian in compressed sparse column format.
+/// Signature of a bare BDF or Radau Jacobian in compressed sparse column format.
+/// Wrap functions or parameter-capturing closures with [`crate::SparseJacobian::new`].
 ///
 /// The callback returns an `n × n` matrix with `J[i, j] = d f_i / d y_j`. Unsorted
 /// row indices and duplicate entries are accepted; duplicates are summed before
@@ -62,7 +63,7 @@ impl BdfJacobian {
 }
 
 pub(crate) fn evaluate_sparse_jacobian(
-    jac: SparseJacFn,
+    jac: &crate::SparseJacobian<'_>,
     t: f64,
     y: &[f64],
     mode: RuntimeMode,
@@ -639,7 +640,7 @@ impl BdfDense {
 }
 
 /// BDF solver for stiff ODE systems.
-pub struct BdfSolver {
+pub struct BdfSolver<'a> {
     n: usize,
     t: f64,
     y: Vec<f64>,
@@ -664,8 +665,8 @@ pub struct BdfSolver {
 
     // Newton solver state. The Jacobian is first taken at (t0, y0) and refreshed at most
     // once per step, when Newton fails on it. `None` uses SciPy's finite-difference num_jac.
-    jac_callback: Option<crate::JacFn>,
-    jac_sparse_callback: Option<SparseJacFn>,
+    jac_callback: Option<crate::DenseJacobian<'a>>,
+    jac_sparse_callback: Option<crate::SparseJacobian<'a>>,
     jac_sparsity: Option<JacobianSparsity>,
     current_jac: Option<BdfJacobian>,
     /// SciPy's `jac_factor`: the per-column relative difference step `num_jac` carries
@@ -705,7 +706,7 @@ pub struct BdfSolver {
     y_old: Option<Vec<f64>>,
 }
 
-impl BdfSolver {
+impl<'a> BdfSolver<'a> {
     /// Create a new BDF solver.
     pub fn new<F>(
         fun: &mut F,
@@ -725,7 +726,7 @@ impl BdfSolver {
     pub fn new_with_jacobian<F>(
         fun: &mut F,
         config: BdfSolverConfig<'_>,
-        jac_callback: Option<crate::JacFn>,
+        jac_callback: Option<crate::DenseJacobian<'a>>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
@@ -743,7 +744,7 @@ impl BdfSolver {
     pub fn new_with_jacobian_sparsity<F>(
         fun: &mut F,
         config: BdfSolverConfig<'_>,
-        jac_callback: Option<crate::JacFn>,
+        jac_callback: Option<crate::DenseJacobian<'a>>,
         jac_sparsity: Option<&JacobianSparsity>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
@@ -760,7 +761,7 @@ impl BdfSolver {
     pub fn new_with_sparse_jacobian<F>(
         fun: &mut F,
         config: BdfSolverConfig<'_>,
-        jac_callback: SparseJacFn,
+        jac_callback: crate::SparseJacobian<'a>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
@@ -771,8 +772,8 @@ impl BdfSolver {
     fn new_with_jacobians<F>(
         fun: &mut F,
         config: BdfSolverConfig<'_>,
-        jac_callback: Option<crate::JacFn>,
-        jac_sparse_callback: Option<SparseJacFn>,
+        jac_callback: Option<crate::DenseJacobian<'a>>,
+        jac_sparse_callback: Option<crate::SparseJacobian<'a>>,
         jac_sparsity: Option<&JacobianSparsity>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
@@ -865,14 +866,14 @@ impl BdfSolver {
         // SciPy's BDF.__init__ takes the first Jacobian here, at (t0, y0): njev = 1 before
         // the first step, and its evaluations are not counted in nfev.
         let mut jac_factor = None;
-        let jac = if let Some(callback) = jac_sparse_callback {
+        let jac = if let Some(callback) = jac_sparse_callback.as_ref() {
             BdfJacobian::Sparse(evaluate_sparse_jacobian(
                 callback,
                 config.t0,
                 &y0,
                 config.mode,
             )?)
-        } else if let Some(callback) = jac_callback {
+        } else if let Some(callback) = jac_callback.as_ref() {
             BdfJacobian::Dense(evaluate_jacobian(callback, config.t0, &y0)?)
         } else if let Some(pattern) = jac_sparsity {
             BdfJacobian::Sparse(num_jac_sparse(
@@ -1249,12 +1250,12 @@ impl BdfSolver {
                         // num_jac. Dense structural scans run once per Jacobian, not
                         // once per factorization — see `newton_denominators`.
                         self.njev += 1;
-                        let jac = if let Some(callback) = self.jac_sparse_callback {
+                        let jac = if let Some(callback) = self.jac_sparse_callback.as_ref() {
                             BdfJacobian::Sparse(
                                 evaluate_sparse_jacobian(callback, t_new, &y_predict, self.mode)
                                     .map_err(StepFailure::InvalidJacobian)?,
                             )
-                        } else if let Some(callback) = self.jac_callback {
+                        } else if let Some(callback) = self.jac_callback.as_ref() {
                             BdfJacobian::Dense(
                                 evaluate_jacobian(callback, t_new, &y_predict)
                                     .map_err(StepFailure::InvalidJacobian)?,
@@ -1574,7 +1575,12 @@ mod tests {
                 config.first_step = Some(0.125);
                 let mut rhs = |_t: f64, _y: &[f64]| vec![2.0];
                 let mut solver = if sparse {
-                    BdfSolver::new_with_sparse_jacobian(&mut rhs, config, zero_jac).unwrap()
+                    BdfSolver::new_with_sparse_jacobian(
+                        &mut rhs,
+                        config,
+                        crate::SparseJacobian::new(zero_jac),
+                    )
+                    .unwrap()
                 } else {
                     BdfSolver::new(&mut rhs, config).unwrap()
                 };
@@ -1738,7 +1744,13 @@ mod tests {
             )
             .unwrap()
         }
-        let jac = evaluate_sparse_jacobian(jac, 0.0, &[1.0; 3], RuntimeMode::Strict).unwrap();
+        let jac = evaluate_sparse_jacobian(
+            &crate::SparseJacobian::new(jac),
+            0.0,
+            &[1.0; 3],
+            RuntimeMode::Strict,
+        )
+        .unwrap();
         assert_eq!(jac.indptr(), &[0, 2, 4, 4]);
         assert_eq!(jac.indices(), &[0, 2, 0, 2]);
         assert_eq!(jac.data(), &[-4.0, 3.0, 2.0, 0.0]);
@@ -1782,7 +1794,9 @@ mod tests {
         config.rtol = 1e-8;
         config.atol = ToleranceValue::Scalar(1e-11);
         config.first_step = Some(ALPHA_C[1]);
-        let mut solver = BdfSolver::new_with_sparse_jacobian(&mut rhs, config, jac).unwrap();
+        let mut solver =
+            BdfSolver::new_with_sparse_jacobian(&mut rhs, config, crate::SparseJacobian::new(jac))
+                .unwrap();
         let shifted = sparse_newton_matrix(&jac(0.0, &[1.0]), 1.0, RuntimeMode::Strict).unwrap();
         assert_eq!(shifted.data(), &[0.0]);
         while solver.state() == OdeSolverState::Running {
@@ -1813,7 +1827,9 @@ mod tests {
         let mut rhs = |_t: f64, y: &[f64]| vec![-y[0], -2.0 * y[1]];
         let mut config = sparse_test_config(&[1.0; 2], 1.0);
         config.mode = RuntimeMode::Hardened;
-        let mut solver = BdfSolver::new_with_sparse_jacobian(&mut rhs, config, jac).unwrap();
+        let mut solver =
+            BdfSolver::new_with_sparse_jacobian(&mut rhs, config, crate::SparseJacobian::new(jac))
+                .unwrap();
         let error = fsci_sparse::with_hardened_sparse_caps(1, 1, || {
             solver.step_with(&mut rhs).unwrap_err()
         });
@@ -1851,7 +1867,9 @@ mod tests {
             |_t: f64, y: &[f64]| vec![-1e308 * y[0] - 1e308 * y[1], 1e308 * y[0] - 1e308 * y[1]];
         let mut config = sparse_test_config(&[0.0; 2], ALPHA_C[1]);
         config.first_step = Some(ALPHA_C[1]);
-        let mut solver = BdfSolver::new_with_sparse_jacobian(&mut rhs, config, jac).unwrap();
+        let mut solver =
+            BdfSolver::new_with_sparse_jacobian(&mut rhs, config, crate::SparseJacobian::new(jac))
+                .unwrap();
         while solver.state() == OdeSolverState::Running {
             solver.step_with(&mut rhs).unwrap();
         }

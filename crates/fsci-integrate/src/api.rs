@@ -11,7 +11,7 @@ use fsci_runtime::{
 
 use crate::IntegrateValidationError;
 use crate::bdf::{BdfSolver, BdfSolverConfig};
-use crate::lsoda::{JacFn, Lsoda, LsodaMethod, LsodaSetup, Task};
+use crate::lsoda::{Lsoda, LsodaMethod, LsodaSetup, Task};
 use crate::rk::{RK23_TABLEAU, RK45_TABLEAU, RkSolver, RkSolverConfig};
 use crate::solver::{OdeSolver, OdeSolverState, StepFailure, StepOutcome};
 use crate::validation::{
@@ -23,6 +23,84 @@ use crate::validation::{
 /// Signature of a bare event function. [`EventSpec`] also accepts closures that
 /// own or borrow model parameters through its constructors.
 pub type EventFn = fn(f64, &[f64]) -> f64;
+
+/// An analytic Jacobian callback that can own or borrow model parameters.
+///
+/// Clones share the callback, including synchronized captured state. Callbacks
+/// must be deterministic functions of time, state, and their model parameters:
+/// solvers may reuse a Jacobian, refresh it after a failed Newton iteration, or
+/// evaluate it during a CASP stiffness probe. `Send + Sync` allows the same
+/// callback to be used by [`solve_ivp_many`]. Returned solutions retain no callback.
+/// Equality compares shared callback identity; separately constructed callbacks
+/// are distinct even if they evaluate the same function.
+pub struct JacobianCallback<'a, Matrix> {
+    func: Arc<dyn Fn(f64, &[f64]) -> Matrix + Send + Sync + 'a>,
+}
+
+impl<Matrix> Clone for JacobianCallback<'_, Matrix> {
+    fn clone(&self) -> Self {
+        Self {
+            func: Arc::clone(&self.func),
+        }
+    }
+}
+
+impl<Matrix> std::fmt::Debug for JacobianCallback<'_, Matrix> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JacobianCallback")
+            .field("func", &"<callback>")
+            .finish()
+    }
+}
+
+impl<Matrix> PartialEq for JacobianCallback<'_, Matrix> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.func, &other.func)
+    }
+}
+
+impl<'a, Matrix> JacobianCallback<'a, Matrix> {
+    pub fn new<F>(func: F) -> Self
+    where
+        F: Fn(f64, &[f64]) -> Matrix + Send + Sync + 'a,
+    {
+        Self {
+            func: Arc::new(func),
+        }
+    }
+}
+
+impl<'a, Matrix> std::ops::Deref for JacobianCallback<'a, Matrix> {
+    type Target = dyn Fn(f64, &[f64]) -> Matrix + Send + Sync + 'a;
+
+    fn deref(&self) -> &Self::Target {
+        self.func.as_ref()
+    }
+}
+
+/// A dense analytic Jacobian, with `J[i][j] = d f_i / d y_j`. Banded LSODA
+/// instead uses the packed convention described by [`SolveIvpOptions::lband`].
+///
+/// ```
+/// use fsci_integrate::{DenseJacobian, SolveIvpOptions, SolverKind, solve_ivp};
+/// let rate = 1000.0;
+/// let jacobian = DenseJacobian::new(|_, _| vec![vec![-rate]]);
+/// let result = solve_ivp(&mut |_, y| vec![-rate * y[0]], &SolveIvpOptions {
+///     t_span: (0.0, 1.0),
+///     y0: &[1.0],
+///     method: SolverKind::Bdf,
+///     jac: Some(jacobian),
+///     ..SolveIvpOptions::default()
+/// })?;
+/// assert!(result.success && result.njev > 0);
+/// # Ok::<(), fsci_integrate::IntegrateValidationError>(())
+/// ```
+pub type DenseJacobian<'a> = JacobianCallback<'a, Vec<Vec<f64>>>;
+
+/// An analytic CSC Jacobian for BDF or Radau. Shape, duplicate entries, and
+/// finite values follow the contract documented by [`crate::SparseJacFn`].
+pub type SparseJacobian<'a> = JacobianCallback<'a, fsci_sparse::CscMatrix>;
 
 /// A zero-crossing event with optional direction and termination controls.
 ///
@@ -275,12 +353,12 @@ pub struct SolveIvpOptions<'a> {
     /// in place of finite differences, including every Jacobian refresh. BDF and Radau
     /// validate the square shape and finite entries on each evaluation. The explicit
     /// Runge-Kutta methods ignore it, as SciPy's do (with a warning there).
-    pub jac: Option<JacFn>,
+    pub jac: Option<DenseJacobian<'a>>,
     /// Analytic CSC Jacobian for BDF and Radau. Storage and Newton factorizations remain
     /// sparse, including after Jacobian refreshes. `jac` and `jac_sparse` are
     /// mutually exclusive; other solver methods reject this option explicitly.
     /// See [`crate::SparseJacFn`] for shape and duplicate-entry handling.
-    pub jac_sparse: Option<crate::SparseJacFn>,
+    pub jac_sparse: Option<SparseJacobian<'a>>,
     /// Structural Jacobian nonzeros for grouped finite differences in BDF and Radau.
     /// Ignored when an analytic Jacobian is supplied and by other methods. Missing
     /// entries declare derivatives that are always zero. Both solvers retain CSC
@@ -299,20 +377,9 @@ pub struct SolveIvpOptions<'a> {
     pub uband: Option<usize>,
 }
 
-/// Field by field, with Jacobian callbacks compared by address (`fn_addr_eq`)
-/// and event callbacks compared by the shared identity documented by [`EventSpec`].
+/// Field by field, with callbacks compared by their shared identity.
 impl PartialEq for SolveIvpOptions<'_> {
     fn eq(&self, other: &Self) -> bool {
-        let jac_eq = match (self.jac, other.jac) {
-            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        let jac_sparse_eq = match (self.jac_sparse, other.jac_sparse) {
-            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
         self.t_span == other.t_span
             && self.y0 == other.y0
             && self.method == other.method
@@ -324,8 +391,8 @@ impl PartialEq for SolveIvpOptions<'_> {
             && self.first_step == other.first_step
             && self.max_step == other.max_step
             && self.mode == other.mode
-            && jac_eq
-            && jac_sparse_eq
+            && self.jac == other.jac
+            && self.jac_sparse == other.jac_sparse
             && self.jac_sparsity == other.jac_sparsity
             && self.lband == other.lband
             && self.uband == other.uband
@@ -793,7 +860,7 @@ where
     }
 }
 
-impl<F> IvpSolver<F> for BdfSolver
+impl<F> IvpSolver<F> for BdfSolver<'_>
 where
     F: FnMut(f64, &[f64]) -> Vec<f64>,
 {
@@ -838,7 +905,7 @@ where
     }
 }
 
-impl<F> IvpSolver<F> for crate::radau::RadauSolver
+impl<F> IvpSolver<F> for crate::radau::RadauSolver<'_>
 where
     F: FnMut(f64, &[f64]) -> Vec<f64>,
 {
@@ -886,9 +953,9 @@ where
 /// Configuration for constructing an [`LsodaSolver`]: the arguments of
 /// `scipy.integrate.LSODA(fun, t0, y0, t_bound, first_step, max_step, rtol, atol,
 /// jac, lband, uband)`.
-pub struct LsodaSolverConfig<'a> {
+pub struct LsodaSolverConfig<'state, 'jac> {
     pub t0: f64,
-    pub y0: &'a [f64],
+    pub y0: &'state [f64],
     pub t_bound: f64,
     pub rtol: f64,
     pub atol: ToleranceValue,
@@ -902,7 +969,7 @@ pub struct LsodaSolverConfig<'a> {
     /// `jac(t, y)[uband + i - j][j] = d f_i / d y_j` with `lband + uband + 1` rows.
     /// `None` forms forward differences, one evaluation per column for dense
     /// matrices (`jt = 2`), or per column group for banded matrices (`jt = 5`).
-    pub jac: Option<JacFn>,
+    pub jac: Option<DenseJacobian<'jac>>,
     /// Lower bandwidth; the other bandwidth defaults to zero when omitted.
     pub lband: Option<usize>,
     /// Upper bandwidth; each bandwidth must be smaller than `y0.len()`.
@@ -927,8 +994,8 @@ pub struct LsodaSolverConfig<'a> {
 ///
 /// SciPy's `min_step` has no counterpart: SciPy 1.17.1's `lsoda.c` never passes it to the
 /// stepper, so it changes nothing there either (see [`crate::lsoda`]).
-pub struct LsodaSolver {
-    core: Lsoda,
+pub struct LsodaSolver<'a> {
+    core: Lsoda<'a>,
     t: f64,
     y: Vec<f64>,
     t_old: Option<f64>,
@@ -939,14 +1006,14 @@ pub struct LsodaSolver {
     mode: RuntimeMode,
 }
 
-impl LsodaSolver {
+impl<'a> LsodaSolver<'a> {
     /// The solver at `(t0, y0)`, before its first step. Nothing is evaluated here.
     ///
     /// # Errors
     /// An empty or non-finite `y0`, a non-finite `t0` or `t_bound`, and what
     /// [`crate::validate_tol`], [`crate::validate_first_step`] and [`crate::validate_max_step`]
     /// reject (SciPy's `LSODA.__init__` checks).
-    pub fn new(config: LsodaSolverConfig<'_>) -> Result<Self, IntegrateValidationError> {
+    pub fn new(config: LsodaSolverConfig<'_, 'a>) -> Result<Self, IntegrateValidationError> {
         let n = config.y0.len();
         if n == 0 {
             return Err(IntegrateValidationError::EmptyY0);
@@ -1020,7 +1087,7 @@ impl LsodaSolver {
         })
     }
 
-    fn from_options(options: &SolveIvpOptions<'_>) -> Result<Self, IntegrateValidationError> {
+    fn from_options(options: &SolveIvpOptions<'a>) -> Result<Self, IntegrateValidationError> {
         Self::new(LsodaSolverConfig {
             t0: options.t_span.0,
             y0: options.y0,
@@ -1029,7 +1096,7 @@ impl LsodaSolver {
             atol: options.atol.clone(),
             max_step: options.max_step,
             first_step: options.first_step,
-            jac: options.jac,
+            jac: options.jac.clone(),
             lband: options.lband,
             uband: options.uband,
             mode: options.mode,
@@ -1087,7 +1154,7 @@ impl LsodaSolver {
     }
 }
 
-impl LsodaSolver {
+impl LsodaSolver<'_> {
     /// Advance one step: one ODEPACK call with `itask = 5`, `tcrit = t_bound` (SciPy's
     /// `LSODA._step_impl` inside `OdeSolver.step`).
     ///
@@ -1224,7 +1291,7 @@ impl LsodaSolver {
     }
 }
 
-impl LsodaSolver {
+impl LsodaSolver<'_> {
     fn dense_output_snapshot(&self) -> Option<LsodaDense> {
         let t_old = self.t_old?;
         if self.t == t_old {
@@ -1254,7 +1321,7 @@ impl LsodaSolver {
     }
 }
 
-impl<F> IvpSolver<F> for LsodaSolver
+impl<F> IvpSolver<F> for LsodaSolver<'_>
 where
     F: FnMut(f64, &[f64]) -> Vec<f64>,
 {
@@ -1865,13 +1932,13 @@ where
         return Ok(OdeStiffnessProbe::default());
     }
 
-    let analytic_dense = if let Some(jac) = options.jac {
+    let analytic_dense = if let Some(jac) = options.jac.as_ref() {
         evaluations.njev += 1;
         Some(crate::validation::evaluate_jacobian(jac, t0, options.y0)?)
     } else {
         None
     };
-    let analytic_sparse = if let Some(jac) = options.jac_sparse {
+    let analytic_sparse = if let Some(jac) = options.jac_sparse.as_ref() {
         evaluations.njev += 1;
         Some(crate::bdf::evaluate_sparse_jacobian(
             jac,
@@ -2660,13 +2727,13 @@ where
                 first_step,
                 mode: resolved_options.mode,
             };
-            let solver = if let Some(jac) = resolved_options.jac_sparse {
+            let solver = if let Some(jac) = resolved_options.jac_sparse.clone() {
                 crate::radau::RadauSolver::new_with_sparse_jacobian(fun, config, jac)?
             } else {
                 crate::radau::RadauSolver::new_with_jacobian_sparsity(
                     fun,
                     config,
-                    resolved_options.jac,
+                    resolved_options.jac.clone(),
                     resolved_options.jac_sparsity,
                 )?
             };
@@ -2684,13 +2751,13 @@ where
                 mode: resolved_options.mode,
                 max_order: 5,
             };
-            let solver = if let Some(jac) = resolved_options.jac_sparse {
+            let solver = if let Some(jac) = resolved_options.jac_sparse.clone() {
                 BdfSolver::new_with_sparse_jacobian(fun, config, jac)?
             } else {
                 BdfSolver::new_with_jacobian_sparsity(
                     fun,
                     config,
-                    resolved_options.jac,
+                    resolved_options.jac.clone(),
                     resolved_options.jac_sparsity,
                 )?
             };
@@ -2706,7 +2773,324 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JacFn;
     use fsci_runtime::AuditAction;
+
+    #[test]
+    fn captured_jacobian_identity_and_lifetime() {
+        let rate = 3.0;
+        let jacobian = DenseJacobian::new(|_, _| vec![vec![-rate]]);
+        assert_eq!(jacobian, jacobian.clone());
+        assert_ne!(jacobian, DenseJacobian::new(|_, _| vec![vec![-rate]]));
+        let options = SolveIvpOptions {
+            jac: Some(jacobian),
+            ..SolveIvpOptions::default()
+        };
+        assert_eq!(options, options.clone());
+        assert_ne!(
+            options,
+            SolveIvpOptions {
+                jac: Some(DenseJacobian::new(|_, _| vec![vec![-rate]])),
+                ..options.clone()
+            }
+        );
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DenseJacobian<'_>>();
+        assert_send_sync::<SparseJacobian<'_>>();
+
+        // The interpolant remains usable after every captured parameter and the
+        // callback itself have been dropped; results retain only numerical data.
+        let result = {
+            let rates = vec![2.0];
+            solve_ivp(
+                &mut |_, y| vec![-rates[0] * y[0]],
+                &SolveIvpOptions {
+                    t_span: (0.0, 1.0),
+                    y0: &[1.0],
+                    method: SolverKind::Bdf,
+                    jac: Some(DenseJacobian::new(|_, _| vec![vec![-rates[0]]])),
+                    dense_output: true,
+                    rtol: 1e-9,
+                    atol: ToleranceValue::Scalar(1e-12),
+                    ..SolveIvpOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        assert!(result.success);
+        assert!((result.sol.unwrap().evaluate(0.5).unwrap()[0] - (-1.0_f64).exp()).abs() < 1e-8);
+
+        // Stateful LSODA owns its initial state; only captured Jacobian data
+        // constrains the solver's lifetime, not the temporary input buffer.
+        let mut solver = {
+            let initial = vec![1.0];
+            LsodaSolver::new(LsodaSolverConfig {
+                t0: 0.0,
+                y0: &initial,
+                t_bound: 1.0,
+                rtol: 1e-8,
+                atol: ToleranceValue::Scalar(1e-11),
+                max_step: f64::INFINITY,
+                first_step: None,
+                jac: Some(DenseJacobian::new(|_, _| vec![vec![-rate]])),
+                lband: None,
+                uband: None,
+                mode: RuntimeMode::Strict,
+            })
+            .unwrap()
+        };
+        while solver.state() == OdeSolverState::Running {
+            solver.step_with(&mut |_, y| vec![-rate * y[0]]).unwrap();
+        }
+        assert!((solver.y()[0] - (-rate).exp()).abs() < 1e-8);
+    }
+
+    #[test]
+    fn captured_jacobians_validate_every_refresh() {
+        let rate = 100.0;
+        let valid_until = 0.0;
+        for method in [SolverKind::Bdf, SolverKind::Radau] {
+            for sparse in [false, true] {
+                let dense = DenseJacobian::new(|t, y| {
+                    if t > valid_until {
+                        vec![vec![f64::NAN]]
+                    } else {
+                        vec![vec![-2.0 * rate * y[0]]]
+                    }
+                });
+                let csc = SparseJacobian::new(|t, y| {
+                    fsci_sparse::CscMatrix::from_components(
+                        fsci_sparse::Shape2D::new(1, 1),
+                        vec![if t > valid_until {
+                            f64::NAN
+                        } else {
+                            -2.0 * rate * y[0]
+                        }],
+                        vec![0],
+                        vec![0, 1],
+                        true,
+                    )
+                    .unwrap()
+                });
+                let error = solve_ivp(
+                    &mut |_, y| vec![-rate * y[0] * y[0]],
+                    &SolveIvpOptions {
+                        t_span: (0.0, 1.0),
+                        y0: &[1.0],
+                        method,
+                        jac: (!sparse).then_some(dense),
+                        jac_sparse: sparse.then_some(csc),
+                        first_step: Some(0.2),
+                        rtol: 1e-8,
+                        atol: ToleranceValue::Scalar(1e-11),
+                        ..SolveIvpOptions::default()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(error, IntegrateValidationError::NonFiniteJacobian);
+            }
+        }
+    }
+
+    #[test]
+    fn captured_jacobians_refresh_dense_and_sparse_nonlinear_models() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rates = [37.0, 113.0];
+        let times = [0.0, 0.1, 0.4, 1.0];
+        for method in [SolverKind::Bdf, SolverKind::Radau] {
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                for sparse in [false, true] {
+                    let jac_calls = AtomicUsize::new(0);
+                    let dense = DenseJacobian::new(|_, y| {
+                        jac_calls.fetch_add(1, Ordering::Relaxed);
+                        vec![
+                            vec![-2.0 * rates[0] * y[0], 0.0],
+                            vec![0.0, -2.0 * rates[1] * y[1]],
+                        ]
+                    });
+                    let csc = SparseJacobian::new(|_, y| {
+                        jac_calls.fetch_add(1, Ordering::Relaxed);
+                        fsci_sparse::CscMatrix::from_components(
+                            fsci_sparse::Shape2D::new(2, 2),
+                            rates
+                                .iter()
+                                .zip(y)
+                                .map(|(r, value)| -2.0 * r * value)
+                                .collect(),
+                            vec![0, 1],
+                            vec![0, 1, 2],
+                            true,
+                        )
+                        .unwrap()
+                    });
+                    let mut rhs_calls = 0;
+                    let result = solve_ivp(
+                        &mut |_, y| {
+                            rhs_calls += 1;
+                            rates
+                                .iter()
+                                .zip(y)
+                                .map(|(r, value)| -r * value * value)
+                                .collect()
+                        },
+                        &SolveIvpOptions {
+                            t_span: (0.0, 1.0),
+                            y0: &[1.0, 1.0],
+                            t_eval: Some(&times),
+                            method,
+                            mode,
+                            jac: (!sparse).then_some(dense),
+                            jac_sparse: sparse.then_some(csc),
+                            first_step: Some(0.2),
+                            rtol: 1e-8,
+                            atol: ToleranceValue::Scalar(1e-11),
+                            ..SolveIvpOptions::default()
+                        },
+                    )
+                    .unwrap();
+                    assert!(
+                        result.success,
+                        "{method:?}, sparse={sparse}: {}",
+                        result.message
+                    );
+                    assert!(
+                        result.njev > 1,
+                        "must exercise a captured callback on refresh"
+                    );
+                    assert_eq!(result.njev, jac_calls.load(Ordering::Relaxed));
+                    assert_eq!(
+                        result.nfev, rhs_calls,
+                        "analytic callbacks must avoid hidden differences"
+                    );
+                    for (&t, values) in result.t.iter().zip(&result.y) {
+                        for (&rate, &value) in rates.iter().zip(values) {
+                            let expected = 1.0 / (1.0 + rate * t);
+                            assert!((value - expected).abs() < 5e-8 * expected + 1e-10);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn captured_jacobian_lsoda_dense_banded_and_odeint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rates = [1.0, 1000.0];
+        let times = [0.0, 0.1, 0.5, 1.0];
+        for banded in [false, true] {
+            let calls = AtomicUsize::new(0);
+            let jacobian = DenseJacobian::new(|_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if banded {
+                    vec![rates.iter().map(|r| -r).collect()]
+                } else {
+                    vec![vec![-rates[0], 0.0], vec![0.0, -rates[1]]]
+                }
+            });
+            let result = solve_ivp(
+                &mut |_, y| rates.iter().zip(y).map(|(r, value)| -r * value).collect(),
+                &SolveIvpOptions {
+                    t_span: (0.0, 1.0),
+                    y0: &[1.0, 1.0],
+                    t_eval: Some(&times),
+                    method: SolverKind::Lsoda,
+                    jac: Some(jacobian.clone()),
+                    lband: banded.then_some(0),
+                    uband: banded.then_some(0),
+                    rtol: 1e-8,
+                    atol: ToleranceValue::Scalar(1e-11),
+                    ..SolveIvpOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(result.success);
+            assert!(result.njev > 0, "LSODA must enter its stiff method");
+            assert_eq!(result.njev, calls.load(Ordering::Relaxed));
+            let odeint = crate::odeint_with_options(
+                &mut |y, _| rates.iter().zip(y).map(|(r, value)| -r * value).collect(),
+                &[1.0, 1.0],
+                &times,
+                &crate::OdeintOptions {
+                    jac: Some(jacobian),
+                    bandwidth: banded.then_some((0, 0)),
+                    rtol: ToleranceValue::Scalar(1e-8),
+                    atol: ToleranceValue::Scalar(1e-11),
+                    ..crate::OdeintOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(calls.load(Ordering::Relaxed) > result.njev);
+            for (&t, (ivp, legacy)) in times.iter().zip(result.y.iter().zip(odeint)) {
+                for ((&rate, &value), other) in rates.iter().zip(ivp).zip(legacy) {
+                    let expected = (-rate * t).exp();
+                    assert!((value - expected).abs() < 1e-7);
+                    assert!((other - expected).abs() < 1e-7);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn captured_jacobians_are_shared_by_batches_and_casp_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rate = 100.0;
+        for sparse in [false, true] {
+            let calls = AtomicUsize::new(0);
+            let options = SolveIvpOptions {
+                t_span: (0.0, 0.1),
+                y0: &[1.0],
+                method: SolverKind::Bdf,
+                jac: (!sparse).then(|| {
+                    DenseJacobian::new(|_, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        vec![vec![-rate]]
+                    })
+                }),
+                jac_sparse: sparse.then(|| {
+                    SparseJacobian::new(|_, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        fsci_sparse::CscMatrix::from_components(
+                            fsci_sparse::Shape2D::new(1, 1),
+                            vec![-rate],
+                            vec![0],
+                            vec![0, 1],
+                            true,
+                        )
+                        .unwrap()
+                    })
+                }),
+                rtol: 1e-8,
+                atol: ToleranceValue::Scalar(1e-11),
+                ..SolveIvpOptions::default()
+            };
+            let rows: Vec<Vec<f64>> = (1..=12).map(|i| vec![i as f64]).collect();
+            let batch = solve_ivp_many(|_, y| vec![-rate * y[0]], &rows, &options);
+            let reported: usize = batch.iter().map(|r| r.as_ref().unwrap().njev).sum();
+            assert_eq!(reported, calls.load(Ordering::Relaxed));
+            for (start, result) in rows.iter().zip(batch) {
+                let result = result.unwrap();
+                assert!(result.success);
+                assert!(
+                    (result.y.last().unwrap()[0] - start[0] * (-rate * 0.1).exp()).abs() < 1e-8
+                );
+            }
+            calls.store(0, Ordering::Relaxed);
+            let mut portfolio = OdeSolverPortfolio::new(RuntimeMode::Strict, 8);
+            force_next_casp_first_attempt_failure();
+            let result =
+                solve_ivp_with_casp(&mut |_, y| vec![-rate * y[0]], &options, &mut portfolio)
+                    .unwrap();
+            assert!(result.result.success && result.fallback_active);
+            assert_eq!(result.attempts.len(), 2);
+            assert_eq!(result.stiffness_probe.probe_njev, 1);
+            assert_eq!(result.result.njev, calls.load(Ordering::Relaxed));
+            assert!((result.stiffness_probe.spectral_radius - rate).abs() < 1e-10);
+        }
+    }
 
     #[test]
     fn solve_ivp_event_refinement_preserves_short_step_roots_and_output_grid() {
@@ -4210,7 +4594,11 @@ mod tests {
         assert_eq!(sol.values, vec![vec![2.0]]);
     }
 
-    fn lsoda_config(t_span: (f64, f64), y0: &[f64], jac: Option<JacFn>) -> LsodaSolverConfig<'_> {
+    fn lsoda_config(
+        t_span: (f64, f64),
+        y0: &[f64],
+        jac: Option<JacFn>,
+    ) -> LsodaSolverConfig<'_, 'static> {
         LsodaSolverConfig {
             t0: t_span.0,
             y0,
@@ -4219,7 +4607,7 @@ mod tests {
             atol: ToleranceValue::Scalar(1e-6),
             max_step: f64::INFINITY,
             first_step: None,
-            jac,
+            jac: jac.map(DenseJacobian::new),
             lband: None,
             uband: None,
             mode: RuntimeMode::Strict,
@@ -4228,14 +4616,14 @@ mod tests {
 
     /// A stepped LSODA run: the steps at which the method of the accepted step (ODEPACK's
     /// MUSED) changed, with the new method, and the highest order (NQU) each method reached.
-    struct LsodaHistory {
+    struct LsodaHistory<'a> {
         switches: Vec<(usize, LsodaMethod)>,
         max_adams_order: usize,
         max_bdf_order: usize,
-        solver: LsodaSolver,
+        solver: LsodaSolver<'a>,
     }
 
-    fn lsoda_history<F>(fun: &mut F, config: LsodaSolverConfig<'_>) -> LsodaHistory
+    fn lsoda_history<'a, F>(fun: &mut F, config: LsodaSolverConfig<'_, 'a>) -> LsodaHistory<'a>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
@@ -4337,7 +4725,7 @@ mod tests {
         let r = solve_ivp(
             &mut |t: f64, y: &[f64]| vec![-1000.0 * (y[0] - t.cos())],
             &SolveIvpOptions {
-                jac: Some(stiff_cos_jac),
+                jac: Some(DenseJacobian::new(stiff_cos_jac)),
                 ..lsoda_options((0.0, 10.0), &[0.0], 1e-3, 1e-6)
             },
         )
@@ -4395,7 +4783,7 @@ mod tests {
                     &SolveIvpOptions {
                         lband,
                         uband,
-                        jac,
+                        jac: jac.map(DenseJacobian::new),
                         ..options.clone()
                     },
                 )
@@ -4474,7 +4862,7 @@ mod tests {
                     t_span: (0.0, 1.0),
                     y0: &[1.0; 4],
                     method: SolverKind::Lsoda,
-                    jac: Some(jac),
+                    jac: Some(DenseJacobian::new(jac)),
                     lband: Some(1),
                     uband: Some(1),
                     ..SolveIvpOptions::default()
@@ -4570,7 +4958,7 @@ mod tests {
                         y0: &[1.0, 1.0],
                         method,
                         mode,
-                        jac: Some(jac),
+                        jac: Some(DenseJacobian::new(jac)),
                         rtol: 1e-8,
                         atol: ToleranceValue::Scalar(1e-11),
                         ..SolveIvpOptions::default()
@@ -4619,7 +5007,7 @@ mod tests {
                         y0: &[1.0],
                         method,
                         mode,
-                        jac_sparse: Some(jac),
+                        jac_sparse: Some(SparseJacobian::new(jac)),
                         rtol: 1e-8,
                         atol: ToleranceValue::Scalar(1e-11),
                         first_step: Some(0.2),
@@ -4702,7 +5090,7 @@ mod tests {
                             y0: &[1.0],
                             method,
                             mode,
-                            jac_sparse: Some(jac),
+                            jac_sparse: Some(SparseJacobian::new(jac)),
                             first_step: Some(0.2),
                             rtol: 1e-8,
                             atol: ToleranceValue::Scalar(1e-11),
@@ -4724,7 +5112,7 @@ mod tests {
             t_span: (0.0, 1.0),
             y0: &[1.0],
             method: SolverKind::Bdf,
-            jac_sparse: Some(jac),
+            jac_sparse: Some(SparseJacobian::new(jac)),
             ..SolveIvpOptions::default()
         };
         assert_ne!(
@@ -4753,7 +5141,7 @@ mod tests {
         let error = solve_ivp(
             &mut |_t, _y| panic!("conflicting Jacobians must not evaluate RHS"),
             &SolveIvpOptions {
-                jac: Some(|_t, _y| vec![vec![-1.0]]),
+                jac: Some(DenseJacobian::new(|_t, _y| vec![vec![-1.0]])),
                 ..options
             },
         )
@@ -4779,7 +5167,7 @@ mod tests {
                     t_span: (0.0, 1.0),
                     y0: &[1.0],
                     method,
-                    jac: Some(jac),
+                    jac: Some(DenseJacobian::new(jac)),
                     rtol: 1e-8,
                     atol: ToleranceValue::Scalar(1e-11),
                     first_step: Some(0.2),
@@ -4845,7 +5233,7 @@ mod tests {
                             y0: &[1.0],
                             method,
                             mode,
-                            jac: Some(jac),
+                            jac: Some(DenseJacobian::new(jac)),
                             first_step: Some(0.2),
                             rtol: 1e-8,
                             atol: ToleranceValue::Scalar(1e-11),
@@ -4905,7 +5293,7 @@ mod tests {
                 mode: RuntimeMode::Strict,
                 max_order: 5,
             },
-            Some(jac),
+            Some(DenseJacobian::new(jac)),
         )
         .expect("valid initial BDF Jacobian");
         assert_terminal(bdf);
@@ -4921,7 +5309,7 @@ mod tests {
                 first_step: Some(0.2),
                 mode: RuntimeMode::Strict,
             },
-            Some(jac),
+            Some(DenseJacobian::new(jac)),
         )
         .expect("valid initial Radau Jacobian");
         assert_terminal(radau);
@@ -5891,7 +6279,7 @@ mod tests {
         let options = SolveIvpOptions {
             t_span: (0.0, 1.0),
             y0: &[1.0, 2.0],
-            jac: Some(jacobian),
+            jac: Some(DenseJacobian::new(jacobian)),
             jac_sparsity: Some(&ignored_pattern),
             ..SolveIvpOptions::default()
         };
@@ -5930,7 +6318,7 @@ mod tests {
             &SolveIvpOptions {
                 t_span: (0.0, 1.0),
                 y0: &y0,
-                jac_sparse: Some(jacobian),
+                jac_sparse: Some(SparseJacobian::new(jacobian)),
                 ..SolveIvpOptions::default()
             },
         );
@@ -5972,14 +6360,14 @@ mod tests {
             let dense_probe = probe_ode_stiffness(
                 &mut |_t, _y| panic!("dense analytic probe must not call RHS"),
                 &SolveIvpOptions {
-                    jac: Some(dense),
+                    jac: Some(DenseJacobian::new(dense)),
                     ..options.clone()
                 },
             );
             let sparse_probe = probe_ode_stiffness(
                 &mut |_t, _y| panic!("sparse analytic probe must not call RHS"),
                 &SolveIvpOptions {
-                    jac_sparse: Some(sparse),
+                    jac_sparse: Some(SparseJacobian::new(sparse)),
                     ..options
                 },
             );
@@ -6011,7 +6399,7 @@ mod tests {
                 let options = SolveIvpOptions {
                     t_span: (0.0, 0.2),
                     y0: &[1.0, 2.0],
-                    jac_sparse: Some(jacobian),
+                    jac_sparse: Some(SparseJacobian::new(jacobian)),
                     rtol: 1e-7,
                     atol: ToleranceValue::Scalar(1e-10),
                     mode,
@@ -6126,8 +6514,8 @@ mod tests {
                 let options = SolveIvpOptions {
                     t_span: (0.0, 1.0),
                     y0: &[1.0],
-                    jac,
-                    jac_sparse,
+                    jac: jac.map(DenseJacobian::new),
+                    jac_sparse: jac_sparse.map(SparseJacobian::new),
                     mode,
                     ..SolveIvpOptions::default()
                 };
@@ -6194,11 +6582,11 @@ mod tests {
                 };
                 for options in [
                     SolveIvpOptions {
-                        jac: Some(dense),
+                        jac: Some(DenseJacobian::new(dense)),
                         ..base.clone()
                     },
                     SolveIvpOptions {
-                        jac_sparse: Some(sparse),
+                        jac_sparse: Some(SparseJacobian::new(sparse)),
                         ..base
                     },
                 ] {
@@ -6258,14 +6646,14 @@ mod tests {
             let dense_probe = probe_ode_stiffness(
                 &mut |_t, _y| panic!("analytic probe must not call RHS"),
                 &SolveIvpOptions {
-                    jac: Some(dense),
+                    jac: Some(DenseJacobian::new(dense)),
                     ..options.clone()
                 },
             );
             let sparse_probe = probe_ode_stiffness(
                 &mut |_t, _y| panic!("analytic probe must not call RHS"),
                 &SolveIvpOptions {
-                    jac_sparse: Some(sparse),
+                    jac_sparse: Some(SparseJacobian::new(sparse)),
                     ..options
                 },
             );
@@ -6302,8 +6690,8 @@ mod tests {
                 let options = SolveIvpOptions {
                     t_span: (0.0, 1.0),
                     y0: &[1.0],
-                    jac: Some(dense),
-                    jac_sparse,
+                    jac: Some(DenseJacobian::new(dense)),
+                    jac_sparse: jac_sparse.map(SparseJacobian::new),
                     method,
                     lband,
                     mode,

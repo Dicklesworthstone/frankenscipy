@@ -1,7 +1,8 @@
 //! Regression coverage for SciPy odeint's per-component error controls and stiff solver options.
 
 use fsci_integrate::{
-    IntegrateValidationError, OdeintOptions, ToleranceValue, odeint, odeint_with_options,
+    DenseJacobian, IntegrateValidationError, OdeintOptions, ToleranceValue, odeint,
+    odeint_with_options,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -42,7 +43,7 @@ fn component_tolerances_resolve_small_fast_state_and_use_banded_jacobian() {
     let opts = OdeintOptions {
         rtol: ToleranceValue::Vector(vec![0.0, 1e-8, 1e-10]),
         atol: ToleranceValue::Vector(vec![1e-10, 1e-26, 0.0]),
-        jac: Some(diagonal),
+        jac: Some(DenseJacobian::new(diagonal)),
         bandwidth: Some((0, 0)),
         ..Default::default()
     };
@@ -135,7 +136,7 @@ fn invalid_options_fail_before_rhs_and_bad_packed_jacobian_is_reported() {
         );
     }
     let opt = OdeintOptions {
-        jac: Some(|_, _| vec![]),
+        jac: Some(DenseJacobian::new(|_, _| vec![])),
         bandwidth: Some((0, 0)),
         ..Default::default()
     };

@@ -1,6 +1,6 @@
 //! Compare the configured ODEPACK driver against SciPy on stiff, mixed-scale states.
 
-use fsci_integrate::{OdeintOptions, ToleranceValue, odeint_with_options};
+use fsci_integrate::{DenseJacobian, OdeintOptions, ToleranceValue, odeint_with_options};
 use std::process::Command;
 
 #[test]
@@ -40,7 +40,7 @@ print(json.dumps(rows.tolist()))
     let options = OdeintOptions {
         rtol: ToleranceValue::Vector(vec![0.0, 1e-8, 1e-10]),
         atol: ToleranceValue::Vector(vec![1e-10, 1e-26, 0.0]),
-        jac: Some(|_, _| vec![vec![-1.0, -2000.0, -0.5]]),
+        jac: Some(DenseJacobian::new(|_, _| vec![vec![-1.0, -2000.0, -0.5]])),
         bandwidth: Some((0, 0)),
         ..OdeintOptions::default()
     };

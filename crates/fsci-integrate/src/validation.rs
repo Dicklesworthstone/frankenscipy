@@ -386,7 +386,7 @@ pub(crate) fn validate_rhs_shape(
 /// Evaluate a dense user Jacobian and validate it before indexing or factoring it.
 /// This check runs on every callback, including refreshes after Newton failures.
 pub(crate) fn evaluate_jacobian(
-    jac: crate::JacFn,
+    jac: &crate::DenseJacobian<'_>,
     t: f64,
     y: &[f64],
 ) -> Result<nalgebra::DMatrix<f64>, IntegrateValidationError> {

@@ -591,7 +591,9 @@ fn run_fsci(case: &Case) -> Result<Observed, String> {
             switches: Vec::new(),
         });
     }
-    let jac = case.jac.then(|| jac_of(&case.problem));
+    let jac = case
+        .jac
+        .then(|| fsci_integrate::DenseJacobian::new(|t, y| jac_of(&case.problem)(t, y)));
     let options = SolveIvpOptions {
         t_span: (case.t0, case.t1),
         y0: &case.y0,
@@ -601,7 +603,7 @@ fn run_fsci(case: &Case) -> Result<Observed, String> {
         atol: atol_of(case),
         first_step: case.first_step,
         max_step: case.max_step.unwrap_or(f64::INFINITY),
-        jac,
+        jac: jac.clone(),
         ..SolveIvpOptions::default()
     };
     let r = solve_ivp(&mut fun, &options).map_err(|e| format!("{e:?}"))?;

@@ -55,7 +55,9 @@
 
 use crate::solver::StepFailure;
 
-/// A user Jacobian: BDF, Radau, and dense LSODA expect `n` rows of `n` with
+/// Signature of a bare Jacobian function. Wrap functions or parameter-capturing
+/// closures with [`crate::DenseJacobian::new`] for the solver options.
+/// BDF, Radau, and dense LSODA expect `n` rows of `n` with
 /// `jac(t, y)[i][j] = d f_i / d y_j`. Banded LSODA instead expects
 /// `lband + uband + 1` packed rows, with the same derivative at
 /// `jac(t, y)[uband + i - j][j]` (SciPy's compact band convention).
@@ -473,7 +475,7 @@ enum Corrector {
 }
 
 /// The inputs of one LSODA problem, fixed for its lifetime.
-pub(crate) struct LsodaSetup {
+pub(crate) struct LsodaSetup<'a> {
     /// `rtol`, one value (`itol` 1, 2) or one per component (3, 4).
     pub rtol: Vec<f64>,
     /// `atol`, one value (`itol` 1, 3) or one per component (2, 4).
@@ -485,7 +487,7 @@ pub(crate) struct LsodaSetup {
     /// `mxstep` (`iwork[5]`): steps allowed per call.
     pub mxstep: usize,
     /// `jac` for `jt = 1`; `None` is `jt = 2`, a finite-difference Jacobian.
-    pub jac: Option<JacFn>,
+    pub jac: Option<crate::DenseJacobian<'a>>,
     /// Validated `(lower, upper)` bandwidths. Selects `jt = 4` or `5` instead;
     /// the analytic callback then follows the compact packed-band convention.
     pub bandwidth: Option<(usize, usize)>,
@@ -493,11 +495,11 @@ pub(crate) struct LsodaSetup {
 
 /// The state of one LSODA integration: SciPy's `lsoda_common_struct_t` (the Fortran common
 /// blocks LS0001 and LSA001) plus the work arrays that live in `rwork`/`iwork`.
-pub(crate) struct Lsoda {
+pub(crate) struct Lsoda<'a> {
     n: usize,
     rtol: Vec<f64>,
     atol: Vec<f64>,
-    jac: Option<JacFn>,
+    jac: Option<crate::DenseJacobian<'a>>,
     bandwidth: Option<(usize, usize)>,
     h0: f64,
     hmxi: f64,
@@ -577,10 +579,10 @@ pub(crate) struct Lsoda {
     y: Vec<f64>,
 }
 
-impl Lsoda {
+impl<'a> Lsoda<'a> {
     /// An LSODA problem of `n` equations that has not taken its first call (istate = 1).
-    pub(crate) fn new(n: usize, setup: LsodaSetup) -> Self {
-        let jtyp = match (setup.bandwidth, setup.jac) {
+    pub(crate) fn new(n: usize, setup: LsodaSetup<'a>) -> Self {
+        let jtyp = match (setup.bandwidth, setup.jac.as_ref()) {
             (None, Some(_)) => 1,
             (None, None) => 2,
             (Some(_), Some(_)) => 4,
@@ -1620,7 +1622,7 @@ impl Lsoda {
         if let Some((lower, upper)) = self.bandwidth {
             return self.prja_banded(f, lower, upper, hl0);
         }
-        match (self.miter, self.jac) {
+        match (self.miter, self.jac.as_ref()) {
             (1, Some(jac)) => {
                 let rows = jac(self.tn, &self.y);
                 if rows.len() != n || rows.iter().any(|row| row.len() != n) {
@@ -1686,7 +1688,7 @@ impl Lsoda {
         let stride = width + lower;
         let diagonal = lower + upper;
         self.wm.fill(0.0);
-        if let Some(jac) = self.jac {
+        if let Some(jac) = self.jac.as_ref() {
             let rows = jac(self.tn, &self.y);
             if rows.len() != width || rows.iter().any(|row| row.len() != n) {
                 return Err(LsodaFailure::Callback(StepFailure::InvalidJacobian(
