@@ -173,8 +173,9 @@ pub struct OdeintOptions<'a> {
     /// Internal steps allowed between consecutive output times. Zero selects
     /// ODEPACK's default of 500 (`mxstep`).
     pub mxstep: usize,
-    /// Analytic Jacobian in the time-first [`JacFn`] convention. Without one
-    /// LSODA estimates derivatives by finite differences.
+    /// Callable Jacobian in the time-first [`JacFn`] convention. Without one
+    /// LSODA estimates derivatives by finite differences. Fixed matrices are
+    /// supported by BDF and Radau; LSODA requires a callback.
     pub jac: Option<DenseJacobian<'a>>,
     /// Optional (lower, upper) bandwidths (SciPy's `ml`, `mu`). The stiff
     /// solver uses banded storage and factorization. A supplied Jacobian then
@@ -243,6 +244,9 @@ pub fn odeint_with_options<F>(
 where
     F: FnMut(&[f64], f64) -> Vec<f64>,
 {
+    if options.jac.as_ref().is_some_and(DenseJacobian::is_constant) {
+        return Err(IntegrateValidationError::LsodaConstantJacobian);
+    }
     if t.is_empty() {
         return Ok(vec![]);
     }
@@ -400,6 +404,24 @@ mod tests {
             "y(2) = {}",
             ok[2][0]
         );
+    }
+
+    #[test]
+    fn odeint_rejects_fixed_jacobians_before_any_rhs_evaluation() {
+        let options = OdeintOptions {
+            jac: Some(DenseJacobian::constant(vec![vec![-1.0]])),
+            ..Default::default()
+        };
+        for times in [&[][..], &[0.0][..], &[0.0, 1.0][..]] {
+            let error = odeint_with_options(
+                &mut |_, _| panic!("fixed LSODA Jacobian must be rejected before stepping"),
+                &[1.0],
+                times,
+                &options,
+            )
+            .unwrap_err();
+            assert_eq!(error, IntegrateValidationError::LsodaConstantJacobian);
+        }
     }
 
     #[test]
