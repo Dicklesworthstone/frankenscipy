@@ -183,7 +183,9 @@ impl StateSpaceMimo {
         let (count, stop) = if let Some(times) = t {
             if times.len() != u.len() || times.len() < 2 {
                 return Err(SignalError::InvalidInputShape {
-                    detail: "discrete input times must match input rows and contain at least two points".into(),
+                    detail:
+                        "discrete input times must match input rows and contain at least two points"
+                            .into(),
                 });
             }
             finite_slice("input times", times)?;
@@ -192,7 +194,9 @@ impl StateSpaceMimo {
                 .any(|pair| pair[1] <= pair[0] || !(pair[1] - pair[0]).is_finite())
             {
                 return Err(SignalError::InvalidParameter {
-                    detail: "discrete input times must be strictly increasing with finite intervals".into(),
+                    detail:
+                        "discrete input times must be strictly increasing with finite intervals"
+                            .into(),
                 });
             }
             let stop = times[times.len() - 1];
@@ -447,10 +451,7 @@ impl StateSpaceMimo {
         }
         let e = exponential(augmented, mode)?;
         let transition = e[..n].iter().map(|row| row[..n].to_vec()).collect();
-        let mut left: Vec<Vec<f64>> = e[..n]
-            .iter()
-            .map(|row| row[n..n + m].to_vec())
-            .collect();
+        let mut left: Vec<Vec<f64>> = e[..n].iter().map(|row| row[n..n + m].to_vec()).collect();
         let mut right = vec![vec![0.0; m]; n];
         if linear {
             for i in 0..n {
@@ -607,11 +608,7 @@ fn matvec(matrix: &[Vec<f64>], vector: &[f64]) -> Result<Vec<f64>, SignalError> 
     Ok(result)
 }
 
-fn add_matvec(
-    target: &mut [f64],
-    matrix: &[Vec<f64>],
-    vector: &[f64],
-) -> Result<(), SignalError> {
+fn add_matvec(target: &mut [f64], matrix: &[Vec<f64>], vector: &[f64]) -> Result<(), SignalError> {
     for (value, row) in target.iter_mut().zip(matrix) {
         *value += row.iter().zip(vector).map(|(a, x)| a * x).sum::<f64>();
     }

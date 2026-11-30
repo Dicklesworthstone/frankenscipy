@@ -212,17 +212,18 @@ fn mimo_stateless_discretization_preserves_gain_and_validates_method_controls() 
     for mode in MODES {
         assert!(model.to_discrete(0.2, "impulse", None, mode).is_err());
         assert!(model.to_discrete(0.2, "unknown", None, mode).is_err());
-        for alpha in [None, Some(-0.1), Some(1.1), Some(f64::NAN), Some(f64::INFINITY)] {
+        for alpha in [
+            None,
+            Some(-0.1),
+            Some(1.1),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
             assert!(model.to_discrete(0.2, "gbt", alpha, mode).is_err());
         }
 
-        let zero = StateSpaceMimo::new(
-            vec![],
-            vec![],
-            vec![vec![], vec![]],
-            vec![vec![0.0; 2]; 2],
-        )
-        .unwrap();
+        let zero = StateSpaceMimo::new(vec![], vec![], vec![vec![], vec![]], vec![vec![0.0; 2]; 2])
+            .unwrap();
         let actual = zero.to_discrete(0.2, "impulse", None, mode).unwrap();
         assert!(actual.a.is_empty() && actual.b.is_empty());
         assert_eq!(actual.c, vec![Vec::<f64>::new(); 2]);
@@ -237,7 +238,13 @@ fn mimo_discretization_rejects_invalid_periods_mutations_and_singular_gbt() {
         for dt in [0.0, -0.2, f64::NAN, f64::INFINITY] {
             assert!(model.to_discrete(dt, "zoh", None, mode).is_err());
         }
-        for alpha in [None, Some(-0.1), Some(1.1), Some(f64::NAN), Some(f64::INFINITY)] {
+        for alpha in [
+            None,
+            Some(-0.1),
+            Some(1.1),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
             assert!(model.to_discrete(0.2, "gbt", alpha, mode).is_err());
         }
         assert!(model.to_discrete(0.2, "unsupported", None, mode).is_err());
@@ -281,7 +288,11 @@ fn mimo_discretization_hardened_limits_include_augmented_input_blocks() {
         vec![vec![0.0; inputs]],
     )
     .unwrap();
-    assert!(model.to_discrete(0.2, "foh", None, RuntimeMode::Hardened).is_err());
+    assert!(
+        model
+            .to_discrete(0.2, "foh", None, RuntimeMode::Hardened)
+            .is_err()
+    );
 }
 
 #[test]
@@ -308,7 +319,10 @@ fn transfer_function_cont2discrete_supports_every_method_with_analytic_coefficie
                 };
                 let gain = dt / (1.0 + weight * dt);
                 let transition = (1.0 - (1.0 - weight) * dt) / (1.0 + weight * dt);
-                (vec![weight * gain, (1.0 - weight) * gain], vec![1.0, -transition])
+                (
+                    vec![weight * gain, (1.0 - weight) * gain],
+                    vec![1.0, -transition],
+                )
             }
         };
         let actual = cont2discrete(&[1.0], &[1.0, 1.0], dt, method, alpha)
@@ -454,7 +468,11 @@ assert count == 22
             expected_d: parse_matrix(&mut lines, "expected_d"),
         });
     }
-    assert_eq!(cases.len(), 22, "every declared oracle case must be compared");
+    assert_eq!(
+        cases.len(),
+        22,
+        "every declared oracle case must be compared"
+    );
     Some(cases)
 }
 

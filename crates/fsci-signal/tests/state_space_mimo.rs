@@ -157,7 +157,12 @@ fn mimo_lsim_resolves_stiff_decay_with_large_sample_intervals() {
         .collect();
     let y: Vec<Vec<f64>> = x
         .iter()
-        .map(|state| vec![state[0] - 2.0 * state[1] + 0.21, 0.5 * state[0] + state[1] + 0.24])
+        .map(|state| {
+            vec![
+                state[0] - 2.0 * state[1] + 0.21,
+                0.5 * state[0] + state[1] + 0.24,
+            ]
+        })
         .collect();
     for mode in MODES {
         for interp in [false, true] {
@@ -177,7 +182,7 @@ fn mimo_lsim_advances_initial_state_to_the_first_requested_time() {
     )
     .unwrap();
     let x0 = [2.0, -1.0];
-    for t in [vec![0.4], vec![0.4, 0.6, 0.8]] {
+    for t in [vec![0.4_f64], vec![0.4_f64, 0.6, 0.8]] {
         let x: Vec<Vec<f64>> = t
             .iter()
             .map(|&time| vec![2.0 * (-time).exp(), -(-2.0 * time).exp()])
@@ -231,9 +236,19 @@ fn mimo_dlsim_preserves_state_coordinates_and_direct_feedthrough() {
         0.25,
     )
     .unwrap();
-    let u = [vec![1.0, 2.0], vec![-1.0, 0.5], vec![0.0, -1.0], vec![2.0, 0.0]];
+    let u = [
+        vec![1.0, 2.0],
+        vec![-1.0, 0.5],
+        vec![0.0, -1.0],
+        vec![2.0, 0.0],
+    ];
     let x0 = [0.5, -0.25];
-    let x = [vec![0.5, -0.25], vec![2.25, 3.75], vec![5.25, 4.75], vec![9.5, 2.75]];
+    let x = [
+        vec![0.5, -0.25],
+        vec![2.25, 3.75],
+        vec![5.25, 4.75],
+        vec![9.5, 2.75],
+    ];
     let y = [
         vec![0.6, -0.65, 2.75],
         vec![2.15, 3.65, -2.25],
@@ -325,7 +340,9 @@ fn mimo_static_gain_and_siso_outputs_keep_two_dimensional_shapes() {
         )
         .unwrap();
         let input = [vec![1.0], vec![-0.5], vec![2.0]];
-        let actual = siso.lsim(Some(&input), &t, Some(&[0.4]), true, mode).unwrap();
+        let actual = siso
+            .lsim(Some(&input), &t, Some(&[0.4]), true, mode)
+            .unwrap();
         let reference = Lti::new(vec![0.25, 3.5], vec![1.0, 2.0])
             .unwrap()
             .lsim(&[1.0, -0.5, 2.0], &t, Some(&[0.4]), true)
@@ -333,7 +350,11 @@ fn mimo_static_gain_and_siso_outputs_keep_two_dimensional_shapes() {
         assert_eq!(actual.x.len(), 3);
         assert!(actual.x.iter().all(|row| row.len() == 1));
         assert!(actual.y.iter().all(|row| row.len() == 1));
-        assert_vector(&actual.y.iter().map(|row| row[0]).collect::<Vec<_>>(), &reference, 2.0e-12);
+        assert_vector(
+            &actual.y.iter().map(|row| row[0]).collect::<Vec<_>>(),
+            &reference,
+            2.0e-12,
+        );
     }
 }
 
@@ -341,13 +362,43 @@ fn mimo_static_gain_and_siso_outputs_keep_two_dimensional_shapes() {
 fn mimo_state_space_rejects_bad_shapes_nonfinite_data_and_time_domains() {
     let base = integrator();
     for bad in [
-        (vec![vec![0.0]], base.b.clone(), base.c.clone(), base.d.clone()),
-        (base.a.clone(), vec![vec![1.0], vec![2.0, 3.0]], base.c.clone(), base.d.clone()),
-        (base.a.clone(), base.b.clone(), vec![vec![1.0]], base.d.clone()),
-        (base.a.clone(), base.b.clone(), base.c.clone(), vec![vec![0.0]]),
-        (base.a.clone(), vec![vec![], vec![]], base.c.clone(), vec![vec![], vec![], vec![]]),
+        (
+            vec![vec![0.0]],
+            base.b.clone(),
+            base.c.clone(),
+            base.d.clone(),
+        ),
+        (
+            base.a.clone(),
+            vec![vec![1.0], vec![2.0, 3.0]],
+            base.c.clone(),
+            base.d.clone(),
+        ),
+        (
+            base.a.clone(),
+            base.b.clone(),
+            vec![vec![1.0]],
+            base.d.clone(),
+        ),
+        (
+            base.a.clone(),
+            base.b.clone(),
+            base.c.clone(),
+            vec![vec![0.0]],
+        ),
+        (
+            base.a.clone(),
+            vec![vec![], vec![]],
+            base.c.clone(),
+            vec![vec![], vec![], vec![]],
+        ),
         (base.a.clone(), base.b.clone(), vec![], vec![]),
-        (vec![vec![f64::NAN, 0.0], vec![0.0, 0.0]], base.b.clone(), base.c.clone(), base.d.clone()),
+        (
+            vec![vec![f64::NAN, 0.0], vec![0.0, 0.0]],
+            base.b.clone(),
+            base.c.clone(),
+            base.d.clone(),
+        ),
     ] {
         assert!(StateSpaceMimo::new(bad.0, bad.1, bad.2, bad.3).is_err());
     }
@@ -376,16 +427,41 @@ fn mimo_state_space_rejects_bad_shapes_nonfinite_data_and_time_domains() {
         ] {
             assert!(base.lsim(Some(&u), &t, None, true, mode).is_err());
         }
-        assert!(base.lsim(Some(&u[..2]), &[0.0, 0.1, 0.2], None, true, mode).is_err());
-        assert!(base.lsim(Some(&wrong_channels), &[0.0, 0.1, 0.2], None, true, mode).is_err());
-        assert!(base.lsim(Some(&u), &[0.0, 0.1, 0.2], Some(&[1.0]), true, mode).is_err());
-        assert!(base.lsim(Some(&nonfinite_input), &[0.0, 0.1, 0.2], None, true, mode).is_err());
-        assert!(base.lsim(Some(&u), &[0.0, 0.1, 0.2], Some(&[f64::NAN, 0.0]), true, mode).is_err());
+        assert!(
+            base.lsim(Some(&u[..2]), &[0.0, 0.1, 0.2], None, true, mode)
+                .is_err()
+        );
+        assert!(
+            base.lsim(Some(&wrong_channels), &[0.0, 0.1, 0.2], None, true, mode)
+                .is_err()
+        );
+        assert!(
+            base.lsim(Some(&u), &[0.0, 0.1, 0.2], Some(&[1.0]), true, mode)
+                .is_err()
+        );
+        assert!(
+            base.lsim(Some(&nonfinite_input), &[0.0, 0.1, 0.2], None, true, mode)
+                .is_err()
+        );
+        assert!(
+            base.lsim(
+                Some(&u),
+                &[0.0, 0.1, 0.2],
+                Some(&[f64::NAN, 0.0]),
+                true,
+                mode
+            )
+            .is_err()
+        );
         assert!(base.dlsim(&u, None, None, mode).is_err());
 
         let mut changed = integrator();
         changed.b[0][0] = f64::INFINITY;
-        assert!(changed.lsim(Some(&u), &[0.0, 0.1, 0.2], None, true, mode).is_err());
+        assert!(
+            changed
+                .lsim(Some(&u), &[0.0, 0.1, 0.2], None, true, mode)
+                .is_err()
+        );
         changed.dt = Some(0.1);
         assert!(changed.dlsim(&u, None, None, mode).is_err());
 
@@ -397,49 +473,43 @@ fn mimo_state_space_rejects_bad_shapes_nonfinite_data_and_time_domains() {
             0.1,
         )
         .unwrap();
-        assert!(discrete.lsim(Some(&u), &[0.0, 0.1, 0.2], None, true, mode).is_err());
+        assert!(
+            discrete
+                .lsim(Some(&u), &[0.0, 0.1, 0.2], None, true, mode)
+                .is_err()
+        );
         assert!(discrete.dlsim(&u, Some(&[0.0, 0.2]), None, mode).is_err());
-        assert!(discrete.dlsim(&u, Some(&[0.0, 0.0, 0.2]), None, mode).is_err());
-        assert!(discrete.dlsim(&[vec![1.0, 0.0]], Some(&[0.0]), None, mode).is_err());
+        assert!(
+            discrete
+                .dlsim(&u, Some(&[0.0, 0.0, 0.2]), None, mode)
+                .is_err()
+        );
+        assert!(
+            discrete
+                .dlsim(&[vec![1.0, 0.0]], Some(&[0.0]), None, mode)
+                .is_err()
+        );
     }
 }
 
 #[test]
 fn mimo_dlsim_extrapolation_preserves_finite_extreme_inputs() {
-    let model = StateSpaceMimo::new_discrete(
-        vec![],
-        vec![],
-        vec![vec![]],
-        vec![vec![1.0]],
-        2.0,
-    )
-    .unwrap();
+    let model =
+        StateSpaceMimo::new_discrete(vec![], vec![], vec![vec![]], vec![vec![1.0]], 2.0).unwrap();
     // The direct difference of the endpoints overflows, while the
     // extrapolated value at zero is finite.
     let u = [vec![-1.0e308], vec![1.0e308]];
     let t = [0.0001, 1.0001];
     for mode in MODES {
         let actual = model.dlsim(&u, Some(&t), None, mode).unwrap();
-        assert_response(
-            &actual,
-            &[0.0],
-            &[vec![]],
-            &[vec![-1.0002e308]],
-            5.0e-15,
-        );
+        assert_response(&actual, &[0.0], &[vec![]], &[vec![-1.0002e308]], 5.0e-15);
     }
 }
 
 #[test]
 fn mimo_dlsim_rejects_unaddressable_row_storage_before_allocating() {
-    let model = StateSpaceMimo::new_discrete(
-        vec![],
-        vec![],
-        vec![vec![]],
-        vec![vec![1.0]],
-        1.0,
-    )
-    .unwrap();
+    let model =
+        StateSpaceMimo::new_discrete(vec![], vec![], vec![vec![]], vec![vec![1.0]], 1.0).unwrap();
     // The scalar data alone fit in isize, but the two row-vector headers
     // for each sample do not. Exercise the strict-mode capacity check.
     assert!(
@@ -458,7 +528,11 @@ fn mimo_dlsim_rejects_unaddressable_row_storage_before_allocating() {
 fn mimo_hardened_limits_precede_large_simulation_allocations() {
     let model = integrator();
     let t: Vec<f64> = (0..=HARDENED_MAX_DIM).map(|i| i as f64).collect();
-    assert!(model.lsim(None, &t, None, true, RuntimeMode::Hardened).is_err());
+    assert!(
+        model
+            .lsim(None, &t, None, true, RuntimeMode::Hardened)
+            .is_err()
+    );
 
     // Each model dimension is within the cap; the FOH augmented exponential is not.
     let inputs = HARDENED_MAX_DIM / 2;
@@ -470,7 +544,10 @@ fn mimo_hardened_limits_precede_large_simulation_allocations() {
     )
     .unwrap();
     let input = vec![vec![1.0; inputs]; 2];
-    assert!(wide.lsim(Some(&input), &[0.0, 1.0], None, true, RuntimeMode::Hardened).is_err());
+    assert!(
+        wide.lsim(Some(&input), &[0.0, 1.0], None, true, RuntimeMode::Hardened)
+            .is_err()
+    );
 }
 
 struct OracleCase {
@@ -507,7 +584,9 @@ fn parse_matrix(lines: &mut std::str::Lines<'_>, label: &str) -> Vec<Vec<f64>> {
     let cols: usize = words.next().unwrap().parse().unwrap();
     let values: Vec<f64> = words.map(|value| value.parse().unwrap()).collect();
     assert_eq!(values.len(), rows * cols, "oracle matrix {label}");
-    (0..rows).map(|i| values[i * cols..(i + 1) * cols].to_vec()).collect()
+    (0..rows)
+        .map(|i| values[i * cols..(i + 1) * cols].to_vec())
+        .collect()
 }
 
 fn scipy_cases() -> Option<Vec<OracleCase>> {
@@ -630,7 +709,11 @@ assert count == 15
             expected_x: parse_matrix(&mut lines, "expected_x"),
         });
     }
-    assert_eq!(cases.len(), 15, "every declared oracle case must be compared");
+    assert_eq!(
+        cases.len(),
+        15,
+        "every declared oracle case must be compared"
+    );
     Some(cases)
 }
 
@@ -650,8 +733,14 @@ fn mimo_state_space_matches_live_scipy_for_outputs_and_original_states() {
                 case.dt,
             )
         } else {
-            StateSpaceMimo::new(case.a.clone(), case.b.clone(), case.c.clone(), case.d.clone())
-        }.unwrap_or_else(|error| panic!("{}: {error}", case.name));
+            StateSpaceMimo::new(
+                case.a.clone(),
+                case.b.clone(),
+                case.c.clone(),
+                case.d.clone(),
+            )
+        }
+        .unwrap_or_else(|error| panic!("{}: {error}", case.name));
         for mode in MODES {
             let actual = if case.discrete {
                 model.dlsim(
@@ -668,9 +757,16 @@ fn mimo_state_space_matches_live_scipy_for_outputs_and_original_states() {
                     case.interp,
                     mode,
                 )
-            }.unwrap_or_else(|error| panic!("{} ({mode:?}): {error}", case.name));
+            }
+            .unwrap_or_else(|error| panic!("{} ({mode:?}): {error}", case.name));
             eprintln!("comparing {} ({mode:?})", case.name);
-            assert_response(&actual, &case.expected_t, &case.expected_x, &case.expected_y, 3.0e-10);
+            assert_response(
+                &actual,
+                &case.expected_t,
+                &case.expected_x,
+                &case.expected_y,
+                3.0e-10,
+            );
             compared += 1;
         }
     }

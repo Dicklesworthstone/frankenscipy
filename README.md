@@ -875,6 +875,34 @@ fn main() {
 }
 ```
 
+#### Weighted kernel density estimates
+
+`GaussianKde::try_new` and `GaussianKdeNd::try_new` accept optional sample
+weights and `KdeBandwidth::{Scott, Silverman, Factor}`. Automatic bandwidths
+use the effective sample size, and covariance uses the unbiased weighted
+estimate. `Factor` multiplies the sample standard deviation or Cholesky
+factor; `GaussianKde::with_bandwidth` takes an absolute bandwidth.
+
+Both types provide direct `logpdf`/`logpdf_many`, `effective_sample_size`,
+and Gaussian/KDE product integrals. The one-dimensional type also provides
+`integrate_box_1d`, including infinite bounds and small tail probabilities.
+Multidimensional observations and query points use one row per observation.
+
+```rust
+use fsci_stats::{GaussianKde, KdeBandwidth};
+
+fn main() -> Result<(), fsci_stats::StatsError> {
+    let data = [-2.0, -0.5, 0.3, 1.2, 2.1];
+    let weights = [1.0, 2.0, 0.5, 3.0, 1.0];
+    let kde = GaussianKde::try_new(&data, Some(&weights), KdeBandwidth::Silverman)?;
+    println!("effective sample size: {}", kde.effective_sample_size());
+    println!("probability in [-1, 1]: {}", kde.integrate_box_1d(-1.0, 1.0));
+    println!("tail log density: {}", kde.logpdf(100.0));
+    println!("overlap with N(0, 1): {}", kde.integrate_gaussian(0.0, 1.0)?);
+    Ok(())
+}
+```
+
 #### QMC sampling for a low-discrepancy design
 
 ```rust

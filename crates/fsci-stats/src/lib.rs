@@ -15,6 +15,7 @@ pub mod audit;
 pub mod censored;
 pub mod covariance;
 mod custom;
+mod kde;
 mod landau;
 mod levy_stable;
 pub mod mle;
@@ -22,6 +23,7 @@ mod permutation;
 pub mod qmc;
 
 pub use custom::{ContinuousDistributionSpec, CustomDistribution, make_distribution};
+pub use kde::KdeBandwidth;
 
 pub use audit::{
     SyncSharedAuditLedger, record_bounded_recovery, record_fail_closed, sync_audit_ledger,
@@ -51464,7 +51466,9 @@ fn dagostino_kurttest_z(g2: f64, n: f64) -> f64 {
 ///
 /// Matches `scipy.stats.gaussian_kde(dataset)`.
 ///
-/// Uses Silverman's rule for bandwidth selection by default.
+/// Uses Scott's rule for bandwidth selection by default.
+/// Weighted fitting, alternative bandwidth rules, log densities, and Gaussian
+/// integrals are available through the validated constructors and methods.
 #[derive(Debug, Clone)]
 pub struct GaussianKde {
     /// Data points.
@@ -51473,6 +51477,9 @@ pub struct GaussianKde {
     sorted_dataset: Vec<f64>,
     /// Bandwidth (standard deviation of the Gaussian kernel).
     bandwidth: f64,
+    /// Normalized weights for validated models; None retains the original uniform fast path.
+    weights: Option<Vec<f64>>,
+    effective_n: f64,
 }
 
 const KDE_SIMD_LANES: usize = 8;
@@ -51598,6 +51605,8 @@ impl GaussianKde {
             dataset: data.to_vec(),
             sorted_dataset: gaussian_kde_sorted_copy(data),
             bandwidth: bw.max(f64::EPSILON),
+            weights: None,
+            effective_n: n,
         }
     }
 
@@ -51639,11 +51648,16 @@ impl GaussianKde {
             dataset: data.to_vec(),
             sorted_dataset: gaussian_kde_sorted_copy(data),
             bandwidth: bandwidth.max(f64::EPSILON),
+            weights: None,
+            effective_n: data.len() as f64,
         }
     }
 
     /// Evaluate the KDE at a single point.
     pub fn evaluate(&self, x: f64) -> f64 {
+        if self.weights.is_some() {
+            return self.logpdf(x).exp();
+        }
         let n = self.dataset.len() as f64;
         let inv_bw = 1.0 / self.bandwidth;
         let norm = inv_bw / (n * (2.0 * std::f64::consts::PI).sqrt());
@@ -51661,6 +51675,9 @@ impl GaussianKde {
     }
 
     pub fn evaluate_many(&self, points: &[f64]) -> Vec<f64> {
+        if self.weights.is_some() {
+            return points.iter().map(|&point| self.evaluate(point)).collect();
+        }
         if !GAUSSIAN_KDE_TAIL_WINDOW_DISABLE.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(values) = self.evaluate_many_tail_window(points)
         {
@@ -52012,6 +52029,12 @@ pub struct GaussianKdeNd {
     /// not reproduce scalar `exp`'s NaN/∞ propagation, so a non-finite dataset
     /// falls back to the scalar loop).
     data_finite: bool,
+    /// Normalized weights for validated models; None retains the original uniform fast path.
+    weights: Option<Vec<f64>>,
+    effective_n: f64,
+    /// Validated models retain exact centers for Gaussian product integrals.
+    /// Legacy models keep their original storage and recover centers when needed.
+    original_dataset: Option<Vec<Vec<f64>>>,
 }
 
 /// Forward-substitution solve `L w = x` for lower-triangular `L` (`d×d`), i.e.
@@ -52196,6 +52219,9 @@ impl GaussianKdeNd {
             chol,
             norm,
             data_finite,
+            weights: None,
+            effective_n: nf,
+            original_dataset: None,
         })
     }
 
@@ -52206,6 +52232,9 @@ impl GaussianKdeNd {
 
     /// Evaluate the density at a single `d`-dimensional point.
     pub fn evaluate(&self, q: &[f64]) -> f64 {
+        if self.weights.is_some() {
+            return self.logpdf(q).exp();
+        }
         debug_assert_eq!(q.len(), self.d);
         let d = self.d;
         // Whiten the query ONCE (wq = L⁻¹q); then ‖L⁻¹(q-xᵢ)‖² = ‖wq - wᵢ‖² is a
@@ -52404,6 +52433,9 @@ impl GaussianKdeNd {
     /// split across threads; the per-point value is the pure `evaluate`, so the
     /// result is bit-identical to the sequential map (chunk order preserved).
     pub fn evaluate_many(&self, points: &[Vec<f64>]) -> Vec<f64> {
+        if self.weights.is_some() {
+            return points.iter().map(|point| self.evaluate(point)).collect();
+        }
         let m = points.len();
         let work = (m as u64)
             .saturating_mul(self.n as u64)
