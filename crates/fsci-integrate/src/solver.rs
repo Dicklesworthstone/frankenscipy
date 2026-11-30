@@ -23,11 +23,17 @@ pub enum StepFailure {
     SolverError,
     NonFiniteState,
     InvalidJacobian(crate::IntegrateValidationError),
+    InvalidRhs(crate::IntegrateValidationError),
     /// A sparse factorization failed for a reason that step reduction cannot repair.
     SparseLinearSolve {
         message: String,
     },
     NotYetImplemented(&'static str),
+}
+
+/// A malformed derivative cannot be repaired by Newton iteration or step reduction.
+pub(crate) fn validate_step_rhs(rhs: &[f64], dimension: usize) -> Result<(), StepFailure> {
+    crate::validation::validate_rhs_shape(rhs.len(), dimension).map_err(StepFailure::InvalidRhs)
 }
 
 pub trait OdeSolver {

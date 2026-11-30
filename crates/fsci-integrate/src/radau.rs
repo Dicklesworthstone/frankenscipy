@@ -963,7 +963,7 @@ impl<'a> RadauSolver<'a> {
                     self.nlu += 2;
                 }
                 let (converged, n_iter, z, rate) =
-                    self.solve_collocation(fun, t, &y, h, &z0, &scale, newton_tol);
+                    self.solve_collocation(fun, t, &y, h, &z0, &scale, newton_tol)?;
                 if converged {
                     solved = Some((n_iter, z, rate));
                     break;
@@ -1001,6 +1001,7 @@ impl<'a> RadauSolver<'a> {
                 let y_err: Vec<f64> = (0..n).map(|j| y[j] + error[j]).collect();
                 let f_err = fun(t, &y_err);
                 self.nfev += 1;
+                crate::solver::validate_step_rhs(&f_err, n)?;
                 let factors = self.factors.as_ref().expect("factors built above");
                 error = DVector::from_iterator(n, (0..n).map(|j| f_err[j] + ze[j]));
                 error_ok = factors.solve_real(&mut error);
@@ -1033,6 +1034,7 @@ impl<'a> RadauSolver<'a> {
 
         let f_new = fun(t_new, &y_new);
         self.nfev += 1;
+        crate::solver::validate_step_rhs(&f_new, n)?;
         if recompute_jac {
             self.refresh_jacobian(fun, t_new, &y_new, &f_new)?;
         } else {
@@ -1085,7 +1087,7 @@ impl<'a> RadauSolver<'a> {
         z0: &[Vec<f64>; 3],
         scale: &[f64],
         tol: f64,
-    ) -> (bool, usize, [Vec<f64>; 3], Option<f64>)
+    ) -> Result<(bool, usize, [Vec<f64>; 3], Option<f64>), StepFailure>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
@@ -1134,6 +1136,7 @@ impl<'a> RadauSolver<'a> {
                 }
                 let fi = fun(t + ch[i], &yi);
                 self.nfev += 1;
+                crate::solver::validate_step_rhs(&fi, n)?;
                 finite &= fi.iter().all(|v| v.is_finite());
                 stage[i] = fi;
             }
@@ -1189,7 +1192,7 @@ impl<'a> RadauSolver<'a> {
             }
             dw_norm_old = Some(dw_norm);
         }
-        (converged, iterations, z, rate)
+        Ok((converged, iterations, z, rate))
     }
 }
 

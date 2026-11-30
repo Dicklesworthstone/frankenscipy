@@ -1242,15 +1242,15 @@ impl<'a> BdfSolver<'a> {
                     self.nlu += 1;
                 }
                 match self.newton_bdf(fun, t_new, &y_predict, c, &psi, &scale, newton_tol) {
-                    Some((iters, y_sol, d_sol)) => {
-                        // status: newton_bdf is Some only on its Newton rate criterion
+                    Ok((iters, y_sol, d_sol)) => {
+                        // The Newton rate criterion was satisfied.
                         converged = true;
                         n_iter = iters;
                         y_new = y_sol;
                         d_corr = d_sol;
                         break;
                     }
-                    None => {
+                    Err(StepFailure::ConvergenceFailure) => {
                         if jac_fresh {
                             break; // Jacobian already fresh this step: shrink the step.
                         }
@@ -1270,6 +1270,7 @@ impl<'a> BdfSolver<'a> {
                             )
                         } else {
                             let f_pred = fun(t_new, &y_predict);
+                            crate::solver::validate_step_rhs(&f_pred, n)?;
                             if let Some(pattern) = self.jac_sparsity.as_ref() {
                                 BdfJacobian::Sparse(
                                     num_jac_sparse(
@@ -1303,6 +1304,7 @@ impl<'a> BdfSolver<'a> {
                         self.lu = None;
                         jac_fresh = true;
                     }
+                    Err(error) => return Err(error),
                 }
             }
 
@@ -1422,7 +1424,7 @@ impl<'a> BdfSolver<'a> {
 
     /// Modified-Newton corrector for the BDF system at the current order
     /// (scipy `solve_bdf_system`). Solves `(I − c·J) Δ = c·f − ψ − d`, accumulating
-    /// the correction `d`. Returns `Some((n_iter, y, d))` on convergence.
+    /// the correction `d`. Returns `(n_iter, y, d)` on convergence.
     #[allow(clippy::too_many_arguments)]
     fn newton_bdf<F>(
         &mut self,
@@ -1433,7 +1435,7 @@ impl<'a> BdfSolver<'a> {
         psi: &[f64],
         scale: &[f64],
         tol: f64,
-    ) -> Option<(usize, Vec<f64>, Vec<f64>)>
+    ) -> Result<(usize, Vec<f64>, Vec<f64>), StepFailure>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
@@ -1441,7 +1443,7 @@ impl<'a> BdfSolver<'a> {
         let mut d = vec![0.0; n];
         let mut y = y_predict.to_vec();
         let mut dy_norm_old: Option<f64> = None;
-        let factor = self.lu.as_ref()?;
+        let factor = self.lu.as_ref().ok_or(StepFailure::ConvergenceFailure)?;
         let force_alloc = BDF_FORCE_PER_ITER_ALLOC.load(Ordering::Relaxed);
         // Per-Newton-iteration linear-solve scratch, hoisted (default): `rhs` is filled in
         // place and solved in place each iteration instead of allocating a fresh `DVector`
@@ -1451,8 +1453,9 @@ impl<'a> BdfSolver<'a> {
         for k in 0..NEWTON_MAXITER {
             let f = fun(t_new, &y);
             self.nfev += 1;
+            crate::solver::validate_step_rhs(&f, n)?;
             if !f.iter().all(|v| v.is_finite()) {
-                return None;
+                return Err(StepFailure::ConvergenceFailure);
             }
             let dy_owned;
             let dy: &DVector<f64> = match factor {
@@ -1460,14 +1463,14 @@ impl<'a> BdfSolver<'a> {
                     if force_alloc {
                         let rhs_a =
                             DVector::from_iterator(n, (0..n).map(|j| c * f[j] - psi[j] - d[j]));
-                        dy_owned = lu.solve(&rhs_a)?;
+                        dy_owned = lu.solve(&rhs_a).ok_or(StepFailure::ConvergenceFailure)?;
                         &dy_owned
                     } else {
                         for j in 0..n {
                             rhs[j] = c * f[j] - psi[j] - d[j];
                         }
                         if !lu.solve_mut(&mut rhs) {
-                            return None;
+                            return Err(StepFailure::ConvergenceFailure);
                         }
                         &rhs
                     }
@@ -1477,7 +1480,7 @@ impl<'a> BdfSolver<'a> {
                         rhs[j] = c * f[j] - psi[j] - d[j];
                     }
                     if !band.solve_mut(&mut rhs) {
-                        return None;
+                        return Err(StepFailure::ConvergenceFailure);
                     }
                     &rhs
                 }
@@ -1485,14 +1488,15 @@ impl<'a> BdfSolver<'a> {
                     for j in 0..n {
                         rhs[j] = c * f[j] - psi[j] - d[j];
                     }
-                    let solved = splu_solve(lu, rhs.as_slice()).ok()?;
+                    let solved = splu_solve(lu, rhs.as_slice())
+                        .map_err(|_| StepFailure::ConvergenceFailure)?;
                     if solved.iter().any(|value| !value.is_finite()) {
-                        return None;
+                        return Err(StepFailure::ConvergenceFailure);
                     }
                     dy_owned = DVector::from_vec(solved);
                     &dy_owned
                 }
-                NewtonFactor::SparseUnusable => return None,
+                NewtonFactor::SparseUnusable => return Err(StepFailure::ConvergenceFailure),
                 NewtonFactor::Diagonal(diag) => {
                     // `(I − c·J) Δ = rhs` with a diagonal system is `n` divisions.
                     // `finite` guards the ONE case where the dense arm's zero-times-
@@ -1508,7 +1512,11 @@ impl<'a> BdfSolver<'a> {
                         rhs[j] = q;
                     }
                     if !finite {
-                        let jac = self.current_jac.as_ref()?.dense()?;
+                        let jac = self
+                            .current_jac
+                            .as_ref()
+                            .and_then(BdfJacobian::dense)
+                            .ok_or(StepFailure::ConvergenceFailure)?;
                         let lu_c = self.lu_c;
                         let lu = DMatrix::<f64>::from_fn(n, n, |row, col| {
                             let unit = if row == col { 1.0 } else { 0.0 };
@@ -1519,7 +1527,7 @@ impl<'a> BdfSolver<'a> {
                             rhs[j] = c * f[j] - psi[j] - d[j];
                         }
                         if !lu.solve_mut(&mut rhs) {
-                            return None;
+                            return Err(StepFailure::ConvergenceFailure);
                         }
                     }
                     &rhs
@@ -1531,7 +1539,7 @@ impl<'a> BdfSolver<'a> {
             if let Some(r) = rate
                 && (r >= 1.0 || r.powi((NEWTON_MAXITER - k) as i32) / (1.0 - r) * dy_norm > tol)
             {
-                return None;
+                return Err(StepFailure::ConvergenceFailure);
             }
 
             for j in 0..n {
@@ -1540,11 +1548,11 @@ impl<'a> BdfSolver<'a> {
             }
 
             if dy_norm == 0.0 || rate.is_some_and(|r| r / (1.0 - r) * dy_norm < tol) {
-                return Some((k + 1, y, d));
+                return Ok((k + 1, y, d));
             }
             dy_norm_old = Some(dy_norm);
         }
-        None
+        Err(StepFailure::ConvergenceFailure)
     }
 }
 

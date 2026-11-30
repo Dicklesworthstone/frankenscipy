@@ -1716,7 +1716,7 @@ where
                     break;
                 }
             }
-            Err(StepFailure::InvalidJacobian(error)) => {
+            Err(StepFailure::InvalidJacobian(error) | StepFailure::InvalidRhs(error)) => {
                 fail_closed(audit, error.reason_code(), "rejected");
                 return Err(error);
             }
@@ -5049,6 +5049,46 @@ mod tests {
                 assert_eq!(result.t, [0.1, 0.5, 1.0]);
                 for (&t, row) in result.t.iter().zip(&result.y) {
                     assert!((row[0] * (1.0 + 35.0 * t) - 1.0).abs() < 2e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stiff_solvers_reject_changed_rhs_dimensions_during_a_step() {
+        for method in [SolverKind::Bdf, SolverKind::Radau] {
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                for actual in [0, 2] {
+                    let mut bad_calls = 0;
+                    let mut rhs = |t: f64, y: &[f64]| {
+                        if t > 0.15 {
+                            bad_calls += 1;
+                            vec![0.0; actual]
+                        } else {
+                            vec![-y[0]]
+                        }
+                    };
+                    let result = solve_ivp(
+                        &mut rhs,
+                        &SolveIvpOptions {
+                            y0: &[1.0],
+                            t_span: (0.0, 1.0),
+                            first_step: Some(0.01),
+                            max_step: 0.05,
+                            method,
+                            mode,
+                            jac: Some(DenseJacobian::constant(vec![vec![-1.0]])),
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(
+                        result.unwrap_err(),
+                        IntegrateValidationError::RhsWrongShape {
+                            expected: 1,
+                            actual,
+                        }
+                    );
+                    assert_eq!(bad_calls, 1, "invalid derivatives cannot improve on retry");
                 }
             }
         }
