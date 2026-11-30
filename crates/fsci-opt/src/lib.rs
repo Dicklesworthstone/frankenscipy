@@ -47,9 +47,9 @@ pub use chandrupatla::{
 pub use curvefit::{
     CurveFitNanPolicy, CurveFitOptions, CurveFitResult, CurveFitSigma, JacobianSparsity,
     LeastSquaresCallback, LeastSquaresIteration, LeastSquaresJacobian, LeastSquaresLoss,
-    LeastSquaresMethod, LeastSquaresOptions, LeastSquaresResult, LeastsqResult, curve_fit,
-    curve_fit_bounded, curve_fit_bounded_many, curve_fit_many, least_squares,
-    least_squares_bounded, least_squares_many, leastsq,
+    LeastSquaresMethod, LeastSquaresOptions, LeastSquaresResult, LeastsqResult,
+    approx_derivative_complex_step, curve_fit, curve_fit_bounded, curve_fit_bounded_many,
+    curve_fit_many, least_squares, least_squares_bounded, least_squares_many, leastsq,
 };
 pub use linear_lsq::{
     LinearLeastSquaresOptions, LinearLeastSquaresResult, lsq_linear_with_options,
@@ -374,8 +374,8 @@ impl FiniteDiffMethod {
 ///
 /// Matches the dense path of `scipy.optimize.approx_derivative` for the
 /// `'2-point'` and `'3-point'` methods, including its relative/absolute step
-/// selection and bound-aware step adjustment. The complex-step (`'cs'`),
-/// sparse, and linear-operator variants are not supported. Returns the
+/// selection and bound-aware step adjustment. Use [`approx_derivative_complex_step`]
+/// with a complex-valued callback for SciPy's `'cs'` scheme. Returns the
 /// `m × n` Jacobian; for a scalar function (`m == 1`) the single row is the
 /// gradient.
 ///

@@ -246,7 +246,7 @@ impl LeastSquaresLoss {
     }
 }
 
-/// An analytic residual Jacobian shared by individual and batched fits.
+/// A residual Jacobian shared by individual and batched fits.
 ///
 /// Rows correspond to residuals and columns to parameters. Capturing closures can own
 /// model data; the callback is validated at every evaluation before a solver uses it.
@@ -271,6 +271,29 @@ impl LeastSquaresJacobian {
     {
         Self {
             callback: Arc::new(move |x| Ok(LeastSquaresMatrix::Dense(callback(x)))),
+            matrix_free: false,
+        }
+    }
+
+    /// Differentiate a real-valued model using its complex continuation, as in
+    /// SciPy's `jac='cs'`. Each `(real, imaginary)` pair is one complex number.
+    /// The callback must implement the same residuals as the real callback
+    /// (for `curve_fit`, the unweighted model on the original observations).
+    /// Operations such as taking an absolute value or discarding an imaginary
+    /// component inside the model can silently give an incorrect derivative.
+    ///
+    /// Works with LM, TRF and Dogbox. The real coordinates stay fixed during
+    /// differentiation, including at an active bound. The complex evaluations
+    /// count towards Jacobian work and leave the residual budget untouched.
+    /// See [`approx_derivative_complex_step`] for step selection.
+    pub fn complex_step<F>(model: F, rel_step: Option<f64>) -> Self
+    where
+        F: Fn(&[(f64, f64)]) -> Vec<(f64, f64)> + Send + Sync + 'static,
+    {
+        Self {
+            callback: Arc::new(move |x| {
+                approx_derivative_complex_step(&model, x, rel_step).map(LeastSquaresMatrix::Dense)
+            }),
             matrix_free: false,
         }
     }
@@ -1426,6 +1449,70 @@ fn fd_step_scipy(value: f64, method: FiniteDiffMethod, rel_step: Option<f64>) ->
             }
         }
     }
+}
+
+/// Dense Jacobian of a real-valued function that admits a complex analytic
+/// continuation. For each parameter, evaluate `Im(f(x + i h e_j)) / h`,
+/// without subtracting nearly equal function values. Input and output pairs
+/// are ordered `(real, imaginary)`. Each output component must be real on
+/// real inputs. Columns cost one model evaluation each.
+///
+/// As for SciPy's `approx_derivative(method='cs')`, the default step magnitude
+/// is `sqrt(eps) * max(1, |x_j|)`. A supplied positive relative step scales
+/// with `|x_j|` and falls back to the default when adding it would leave the
+/// real coordinate unchanged. The real coordinate itself is never perturbed.
+pub fn approx_derivative_complex_step<F>(
+    model: F,
+    x: &[f64],
+    rel_step: Option<f64>,
+) -> Result<Vec<Vec<f64>>, OptError>
+where
+    F: Fn(&[(f64, f64)]) -> Vec<(f64, f64)>,
+{
+    if x.is_empty() || rel_step.is_some_and(|step| !step.is_finite() || step <= 0.0) {
+        return Err(OptError::InvalidArgument {
+            detail: String::from(
+                "complex-step differentiation requires parameters and a finite positive relative step",
+            ),
+        });
+    }
+    if x.iter().any(|value| !value.is_finite()) {
+        return Err(OptError::NonFiniteInput {
+            detail: String::from("complex-step parameters must be finite"),
+        });
+    }
+    let mut point: Vec<_> = x.iter().map(|&value| (value, 0.0)).collect();
+    let mut jacobian = Vec::new();
+    for (column, &value) in x.iter().enumerate() {
+        let h = fd_step_scipy(value, FiniteDiffMethod::TwoPoint, rel_step);
+        if !h.is_finite() {
+            return Err(OptError::InvalidArgument {
+                detail: format!("complex-step perturbation overflows at parameter {column}"),
+            });
+        }
+        point[column].1 = h;
+        let sample = model(&point);
+        point[column].1 = 0.0;
+        if column == 0 {
+            jacobian = vec![vec![0.0; x.len()]; sample.len()];
+        } else if sample.len() != jacobian.len() {
+            return Err(OptError::InvalidArgument {
+                detail: String::from("complex-step model changed output length"),
+            });
+        }
+        for (row, (real, imag)) in jacobian.iter_mut().zip(sample) {
+            let derivative = imag / h;
+            if !real.is_finite() || !derivative.is_finite() {
+                return Err(OptError::NonFiniteInput {
+                    detail: format!(
+                        "nonfinite complex-step model value or derivative at parameter {column}"
+                    ),
+                });
+            }
+            row[column] = derivative;
+        }
+    }
+    Ok(jacobian)
 }
 
 /// Bound-aware, representable points shared by dense and grouped Jacobians.
@@ -5625,6 +5712,112 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(OptError::InvalidArgument { .. })));
+    }
+
+    #[test]
+    fn complex_step_recovers_derivatives_hidden_by_real_roundoff() {
+        // The 1e20 offset swallows even an O(1) change to the first output.
+        // The imaginary perturbation avoids this loss of information.
+        let sample = |x: &[(f64, f64)]| {
+            let [(a, ai), (b, bi)] = x[..] else {
+                unreachable!()
+            };
+            vec![
+                (1e20 + a * b - ai * bi, a * bi + b * ai),
+                (a.exp() * ai.cos() + b, a.exp() * ai.sin() + bi),
+            ]
+        };
+        for point in [[-2.0, 3.0], [0.0, -3.0]] {
+            let jac = approx_derivative_complex_step(sample, &point, None).unwrap();
+            assert_eq!(jac[0], [point[1], point[0]]);
+            assert!((jac[1][0] - point[0].exp()).abs() < 2e-15);
+            assert_eq!(jac[1][1], 1.0);
+        }
+        // Independently scaled columns, including the smallest subnormal real
+        // coordinate. Its requested relative step underflows and must fall back.
+        let x = [f64::from_bits(1), -1e200];
+        let jac = approx_derivative_complex_step(
+            |p| {
+                assert_eq!([p[0].0, p[1].0], x);
+                vec![(p[0].0 + 1e-200 * p[1].0, p[0].1 + 1e-200 * p[1].1)]
+            },
+            &x,
+            Some(1e-10),
+        )
+        .unwrap();
+        assert_eq!(jac[0][0], 1.0);
+        assert!((jac[0][1] / 1e-200 - 1.0).abs() < 2e-15);
+    }
+
+    #[test]
+    fn complex_step_drives_least_squares_with_and_without_active_bounds() {
+        // The unconstrained solution is (2, 4). With x[0] <= 1 the constrained
+        // minimizer is (1, 1); residuals there are (0, 1).
+        for method in [
+            LeastSquaresMethod::Lm,
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            let complex = move |x: &[(f64, f64)]| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                let (a, ai) = x[0];
+                let (b, bi) = x[1];
+                vec![(b - a * a + ai * ai, bi - 2.0 * a * ai), (2.0 - a, -ai)]
+            };
+            let options = LeastSquaresOptions {
+                method: Some(method),
+                jac: Some(LeastSquaresJacobian::complex_step(complex, None)),
+                ..Default::default()
+            };
+            let real = |x: &[f64]| vec![x[1] - x[0] * x[0], 2.0 - x[0]];
+            let start = [-0.5, 0.0];
+            let (fit, expected) = if method == LeastSquaresMethod::Lm {
+                (least_squares(real, &start, options).unwrap(), [2.0, 4.0])
+            } else {
+                let fit = least_squares_bounded(
+                    real,
+                    &start,
+                    &[f64::NEG_INFINITY; 2],
+                    &[1.0, f64::INFINITY],
+                    options,
+                )
+                .unwrap();
+                assert_eq!(fit.active_mask, [1, 0]);
+                (fit, [1.0, 1.0])
+            };
+            assert!(fit.success, "{fit:?}");
+            assert!((fit.x[0] - expected[0]).abs() < 1e-7, "{fit:?}");
+            assert!((fit.x[1] - expected[1]).abs() < 1e-7, "{fit:?}");
+            assert_eq!(calls.load(Ordering::Relaxed), 2 * fit.njev);
+        }
+    }
+
+    #[test]
+    fn complex_step_reports_invalid_steps_and_model_outputs() {
+        let identity = |x: &[(f64, f64)]| x.to_vec();
+        for step in [f64::NAN, -1.0, 0.0, f64::INFINITY] {
+            assert!(approx_derivative_complex_step(identity, &[1.0], Some(step)).is_err());
+        }
+        assert!(approx_derivative_complex_step(identity, &[f64::MAX], Some(2.0)).is_err());
+        assert!(approx_derivative_complex_step(identity, &[f64::NAN], None).is_err());
+        let varying = |x: &[(f64, f64)]| {
+            if x[0].1 == 0.0 { vec![] } else { vec![x[0]] }
+        };
+        assert!(approx_derivative_complex_step(varying, &[0.0, 0.0], None).is_err());
+        for output in [(f64::NAN, 0.0), (0.0, f64::INFINITY), (0.0, f64::MAX)] {
+            assert!(approx_derivative_complex_step(|_| vec![output], &[1.0], None).is_err());
+        }
+        let fit = least_squares(
+            |_| vec![0.0, 1.0],
+            &[0.0],
+            LeastSquaresOptions {
+                jac: Some(LeastSquaresJacobian::complex_step(identity, None)),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(fit, Err(OptError::InvalidArgument { .. })));
     }
 
     #[test]
