@@ -7,7 +7,7 @@ use fsci_opt::DifferentialEvolutionOptions;
 use fsci_runtime::RuntimeMode;
 use fsci_stats::{
     Binomial, DiscreteDistribution, DiscreteLaplace, FitError, MleResult, NegBinomial, Poisson,
-    RandInt, fit_mle_discrete, with_hardened_stats_caps, with_stats_runtime_mode,
+    RandInt, YuleSimon, fit_mle_discrete, with_hardened_stats_caps, with_stats_runtime_mode,
 };
 
 fn options(integrality: Vec<bool>) -> DifferentialEvolutionOptions {
@@ -17,6 +17,31 @@ fn options(integrality: Vec<bool>) -> DifferentialEvolutionOptions {
         tol: 1e-12,
         popsize: 20,
         ..Default::default()
+    }
+}
+
+#[test]
+fn yulesimon_mle_covers_infinite_mean_and_extreme_counts() {
+    // At [1, 1, 1, 2], the score vanishes at α² − 3α − 8 = 0.
+    let simple = YuleSimon::fit(&[1, 1, 1, 2]).unwrap();
+    assert!((simple.alpha - (3.0 + 41.0_f64.sqrt()) * 0.5).abs() < 1e-13);
+    // scipy.optimize.minimize_scalar on -sum(scipy.stats.yulesimon.logpmf).
+    for (data, alpha, nll) in [
+        (vec![1, 2, 4, 15, 110, 500], 0.3391938513, 28.54781697686818),
+        (
+            vec![1, i64::MAX, i64::MAX],
+            0.03357557486,
+            100.5207489060673,
+        ),
+    ] {
+        let fitted = YuleSimon::try_fit(&data).unwrap();
+        assert!((fitted.alpha - alpha).abs() < 1e-8);
+        let actual = -data.iter().map(|&k| fitted.logpmf(k)).sum::<f64>();
+        assert!((actual - nll).abs() < 1e-10);
+    }
+    assert!(YuleSimon::fit(&[u64::MAX, u64::MAX]).is_ok());
+    for data in [&[][..], &[1, 1], &[0, 2], &[-1, 3]] {
+        assert!(YuleSimon::try_fit(data).is_err());
     }
 }
 
@@ -179,6 +204,7 @@ cases = [
     ('poisson', stats.poisson, [(.6,), (4,), (15,)], [(.001, 30)]),
     ('dlaplace', stats.dlaplace, [(.3,), (1,), (2,)], [(.05, 4)]),
     ('randint', stats.randint, [(-8, 5), (-3, 12), (4, 16)], [(-12, 6), (1, 22)]),
+    ('yulesimon', stats.yulesimon, [(.7,), (1.5,), (4,)], [(.01, 30)]),
 ]
 for fi, (name, dist, parameters, bounds) in enumerate(cases):
     for ci, shapes in enumerate(parameters):
@@ -275,6 +301,11 @@ fn bounded_discrete_fits_match_live_scipy_likelihoods() {
                 |p| (p[0] < p[1]).then(|| RandInt::new(p[0] as i64, p[1] as i64)),
                 options(vec![true, true]),
             )),
+            "yulesimon" => {
+                let fit = YuleSimon::try_fit(&data).unwrap();
+                let nll = -data.iter().map(|&k| fit.logpmf(k)).sum::<f64>();
+                (vec![fit.alpha], nll)
+            }
             _ => panic!("unexpected oracle family {family}"),
         };
         println!(
@@ -295,6 +326,6 @@ fn bounded_discrete_fits_match_live_scipy_likelihoods() {
         );
         compared += 1;
     }
-    assert_eq!(compared, 15, "every family and parameter set must compare");
+    assert_eq!(compared, 18, "every family and parameter set must compare");
     println!("compared_discrete_fits={compared}");
 }

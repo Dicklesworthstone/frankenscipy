@@ -15454,8 +15454,12 @@ impl YuleSimon {
 
     #[inline]
     fn ln_beta_k(&self, kf: f64) -> f64 {
-        // ln B(k, α + 1) = ln Γ(k) + ln Γ(α + 1) − ln Γ(k + α + 1)
-        ln_gamma(kf) + ln_gamma(self.alpha + 1.0) - ln_gamma(kf + self.alpha + 1.0)
+        // Subtracting log gammas loses the whole tail when k + α rounds to k.
+        unwrap_special_scalar(fsci_special::betaln_scalar(
+            kf,
+            self.alpha + 1.0,
+            active_stats_mode(),
+        ))
     }
 
     /// Draw `count` random variates from the Yule-Simon distribution.
@@ -15483,7 +15487,8 @@ impl YuleSimon {
             .collect()
     }
 
-    /// Fit a Yule-Simon distribution to sample observations via method of moments ($\alpha = \bar{x} / (\bar{x} - 1)$).
+    /// Maximum-likelihood shape estimate, including infinite-mean shapes (α ≤ 1).
+    /// An all-ones sample has its likelihood supremum at α = infinity.
     pub fn fit(data: &[u64]) -> Result<Self, StatsError> {
         if data.is_empty() {
             return Err(StatsError::DataTooSmall {
@@ -15491,23 +15496,60 @@ impl YuleSimon {
                 got: 0,
             });
         }
-        let mut sum = 0u64;
-        for &x in data {
-            if x == 0 {
-                return Err(StatsError::InvalidArgument(
-                    "Yule-Simon observations must be >= 1".to_string(),
-                ));
-            }
-            sum += x;
-        }
-        let mean = sum as f64 / data.len() as f64;
-        if mean <= 1.0 {
+        if data.contains(&0) {
             return Err(StatsError::InvalidArgument(
-                "Yule-Simon requires sample mean > 1 for finite alpha".to_string(),
+                "Yule-Simon observations must be >= 1".into(),
             ));
         }
-        let alpha = mean / (mean - 1.0);
-        Ok(Self::new(alpha))
+        if data.iter().all(|&k| k == 1) {
+            return Err(StatsError::InvalidArgument(
+                "Yule-Simon has no finite MLE for an all-ones sample".into(),
+            ));
+        }
+        // Multiplying the score by α gives N/(α+1) minus the sum of
+        // α/(α+j) over j=2..k for each observation. This is strictly
+        // decreasing. Even one k=2 makes the score negative at α=N+1.
+        let count = data.len() as f64;
+        let score = |alpha: f64| {
+            let base = alpha + 2.0;
+            let psi_base = digamma(base);
+            let mut score = count / (alpha + 1.0);
+            for &k in data {
+                if k <= 8 {
+                    for j in 2..=k {
+                        score -= alpha / (alpha + j as f64);
+                    }
+                } else {
+                    let span = (k - 1) as f64;
+                    let end = base + span;
+                    let difference = if base >= 1e4 {
+                        // Asymptotic digamma difference; log1p preserves
+                        // nearby large arguments. O(base^-4) < 1e-16.
+                        let inv_diff = (span / end) / base;
+                        (span / base).ln_1p()
+                            + inv_diff * (0.5 + (base.recip() + end.recip()) / 12.0)
+                    } else {
+                        digamma(end) - psi_base
+                    };
+                    score -= alpha * difference;
+                }
+            }
+            score
+        };
+        let mut lo = 0.0;
+        let mut hi = count + 1.0;
+        for _ in 0..128 {
+            let mid = lo + (hi - lo) * 0.5;
+            if mid == lo || mid == hi {
+                break;
+            }
+            if score(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Self::new(lo + (hi - lo) * 0.5))
     }
 }
 
