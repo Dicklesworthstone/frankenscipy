@@ -4458,19 +4458,39 @@ where
         let node = |t: f64| -> Option<(f64, f64)> {
             let u = half_pi * t.sinh();
             let cu = u.cosh();
+            let ct = t.cosh();
             // Form the dimensionless weight first: d * half_pi * cosh(t)
             // can overflow even when the final weight is representable.
-            let w = d * (half_pi * t.cosh() / (cu * cu));
-            if w == 0.0 {
-                return None;
-            }
+            let mut w = d * (half_pi * ct / (cu * cu));
             if t == 0.0 {
                 return Some((c, w));
             }
             let e2 = (-2.0 * u.abs()).exp();
-            let r = 2.0 * e2 / (1.0 + e2); // 1 − tanh(|u|)
-            let delta = d * r;
-            if delta <= 0.0 {
+            let denominator = 1.0 + e2;
+            let r = 2.0 * e2 / denominator; // 1 − tanh(|u|)
+            let mut delta = d * r;
+            if w == 0.0 || delta == 0.0 {
+                // cosh(u)^2 can overflow, or exp(-2*|u|) underflow,
+                // before scaling by a large finite interval. Retain the
+                // two exp(-|u|) factors until the interval scale is applied.
+                // Otherwise a decaying integrand on [0, 1e300] can lose
+                // every nonzero sample and falsely converge to zero.
+                let e = (-u.abs()).exp();
+                delta = de_weighted_term(d, e, 2.0 * e / denominator);
+                w = de_weighted_term(
+                    d,
+                    e,
+                    4.0 * half_pi * ct * e / (denominator * denominator),
+                );
+                // Recover normal physical geometry, retaining the existing
+                // cutoff when the endpoint distance or weight itself is
+                // subnormal. Probing farther into that unresolved tail can
+                // overflow an otherwise integrable endpoint singularity.
+                if !delta.is_normal() || !w.is_normal() {
+                    return None;
+                }
+            }
+            if w == 0.0 || delta <= 0.0 {
                 return None;
             }
             let x = if t > 0.0 { hi - delta } else { lo + delta };
@@ -4802,6 +4822,7 @@ where
     let mut direct_error = 0.0;
     let mut nfev = 0usize;
     let mut filled = 0i64; // number of leading terms already in `direct`
+    let mut previous = f64::NEG_INFINITY;
     let mut prev_est = f64::INFINITY;
     let mut last_err = f64::INFINITY;
     let mut m = 8i64;
@@ -4816,9 +4837,21 @@ where
                 converged: false,
             };
         }
-        // Extend the direct partial sum to the first `m` terms.
+        // Extend the direct partial sum to the first `m` terms. Even when
+        // a + s advances, later lattice points can collapse as spacing grows
+        // across a binade boundary. Do not count a repeated node twice.
         while filled < m {
-            direct_error += direct.add(f(a + filled as f64 * s));
+            let x = a + filled as f64 * s;
+            if !x.is_finite() || x <= previous {
+                return NsumResult {
+                    sum: f64::NAN,
+                    error: f64::INFINITY,
+                    nfev,
+                    converged: false,
+                };
+            }
+            previous = x;
+            direct_error += direct.add(f(x));
             nfev += 1;
             filled += 1;
             if !direct.total().is_finite() {
@@ -4829,6 +4862,16 @@ where
                     converged: false,
                 };
             }
+        }
+        // The first tail term is the next point of the same lattice and
+        // must also remain distinct from the final direct term.
+        if n_m <= previous {
+            return NsumResult {
+                sum: f64::NAN,
+                error: f64::INFINITY,
+                nfev,
+                converged: false,
+            };
         }
         let f_nm = f(n_m);
         nfev += 1;
@@ -9926,6 +9969,42 @@ mod tests {
     }
 
     #[test]
+    fn tanhsinh_large_finite_intervals_preserve_decaying_endpoint_mass() {
+        // The exact integral is 1 - exp(-width), which rounds to 1.
+        // Squaring cosh(u) before applying the interval scale discarded
+        // every nonzero coarse sample and falsely returned 0 with error 0.
+        for width in [1e300_f64, 1e308] {
+            for (a, b, sign) in [
+                (0.0, width, 1.0),
+                (width, 0.0, -1.0),
+                (-width, 0.0, 1.0),
+                (0.0, -width, -1.0),
+            ] {
+                let calls = std::cell::Cell::new(0usize);
+                let result = tanhsinh(
+                    |x| {
+                        assert!(x.is_finite() && x > a.min(b) && x < a.max(b));
+                        calls.set(calls.get() + 1);
+                        (-x.abs()).exp()
+                    },
+                    a,
+                    b,
+                    0.0,
+                    1e-12,
+                    16,
+                );
+                assert!(result.converged, "{a}..{b}: {result:?}");
+                assert!(
+                    (result.integral - sign).abs() <= 1e-12,
+                    "{a}..{b}: {result:?}"
+                );
+                assert!(result.error.is_finite() && result.error <= 1e-12);
+                assert_eq!(result.neval, calls.get());
+            }
+        }
+    }
+
+    #[test]
     fn tanhsinh_error_estimate_preserves_relative_accuracy_at_small_scales() {
         for scale in [1e-200, 1e-300, -1e-200, 1e200] {
             let result = tanhsinh(|x| scale * x.exp(), 0.0, 1.0, 0.0, 1e-12, 16);
@@ -10391,6 +10470,50 @@ mod tests {
         assert!(!finite.converged);
         assert_eq!(finite.nfev, 1);
         assert_eq!(finite.error, f64::INFINITY);
+    }
+
+    #[test]
+    fn nsum_rejects_collapsed_infinite_lattice_nodes_before_evaluation() {
+        let boundary = (1_u64 << 53) as f64;
+        // All three starting points advance initially. The duplicate is
+        // either inside the direct window or its first tail term (8 calls).
+        for (start, expected_calls) in [
+            (boundary - 1.0, 2),
+            (boundary - 4.0, 5),
+            (boundary - 7.0, 8),
+        ] {
+            for reflected in [false, true] {
+                let calls = std::cell::Cell::new(0usize);
+                let previous = std::cell::Cell::new(f64::NEG_INFINITY);
+                let (a, b) = if reflected {
+                    (f64::NEG_INFINITY, -start)
+                } else {
+                    (start, f64::INFINITY)
+                };
+                let result = nsum(
+                    |x| {
+                        let point = if reflected { -x } else { x };
+                        assert!(
+                            point > previous.get(),
+                            "collapsed lattice point was evaluated twice: {point}"
+                        );
+                        previous.set(point);
+                        calls.set(calls.get() + 1);
+                        (-(point - start)).exp()
+                    },
+                    a,
+                    b,
+                    1.0,
+                    0.0,
+                    1e-11,
+                );
+                assert!(!result.converged, "{a}..{b}: {result:?}");
+                assert!(result.sum.is_nan());
+                assert_eq!(result.error, f64::INFINITY);
+                assert_eq!(result.nfev, expected_calls);
+                assert_eq!(result.nfev, calls.get());
+            }
+        }
     }
 
     #[test]
