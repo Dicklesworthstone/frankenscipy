@@ -603,7 +603,10 @@ pub enum CurveFitNanPolicy {
 /// Options for `curve_fit`.
 #[derive(Debug, Clone, Default)]
 pub struct CurveFitOptions {
-    /// Initial guess for parameters.
+    /// Initial guess for parameters. A bounded fit can infer the parameter
+    /// count and a feasible starting point from its bound vectors when omitted.
+    /// A fit without bound vectors needs an explicit guess because its Rust
+    /// callback accepts a parameter slice of unknown length.
     pub p0: Option<Vec<f64>>,
     /// Least-squares options. Analytic Jacobians and `jac_sparsity` describe
     /// the unweighted model; measurement-error whitening transforms both.
@@ -2157,11 +2160,30 @@ where
     let ydata = observations.y.as_ref();
     let whitening = whitening.get(observations.retained.as_deref())?;
 
-    let p0 = options.p0.ok_or_else(|| OptError::InvalidArgument {
-        detail: String::from("p0 (initial parameter guess) is required"),
-    })?;
+    let p0 = match (options.p0, bounds) {
+        (Some(guess), _) => guess,
+        (None, Some((lower, upper))) => lower
+            .iter()
+            .zip(upper)
+            .map(|(&l, &u)| match (l.is_finite(), u.is_finite()) {
+                (true, true) => l.midpoint(u),
+                (true, false) => l + 1.0,
+                (false, true) => u - 1.0,
+                (false, false) => 1.0,
+            })
+            .collect(),
+        (None, None) => {
+            return Err(OptError::InvalidArgument {
+                detail: String::from("p0 or parameter bound vectors are required"),
+            });
+        }
+    };
     let n_params = p0.len();
-    let method = options.ls_options.method.unwrap_or(if bounds.is_some() {
+    let has_bounds = bounds.is_some_and(|(lower, upper)| {
+        lower.iter().any(|&l| l != f64::NEG_INFINITY)
+            || upper.iter().any(|&u| u != f64::INFINITY)
+    });
+    let method = options.ls_options.method.unwrap_or(if has_bounds {
         LeastSquaresMethod::Trf
     } else {
         LeastSquaresMethod::Lm
@@ -2396,8 +2418,10 @@ where
 /// Box-constrained curve fitting: the bounded analogue of [`curve_fit`], matching
 /// `scipy.optimize.curve_fit(f, xdata, ydata, p0=..., bounds=(lower, upper))`.
 ///
-/// Runs [`least_squares_bounded`], i.e. SciPy's `trf`, as `curve_fit` does whenever bounds
-/// are given.
+/// Finite constraints select TRF by default. An explicitly unconstrained box
+/// selects LM by default. Without `p0`, two-sided coordinates start at their
+/// midpoint, one-sided coordinates start one unit inside their bound, and
+/// unconstrained coordinates start at one, following SciPy's initialization.
 pub fn curve_fit_bounded<F>(
     f: F,
     xdata: &[f64],
@@ -6282,6 +6306,80 @@ mod tests {
             assert!((many.x[1] - truth[i].1).abs() < 1e-6, "b {i}");
         }
         assert!(least_squares_many(resid, &[1.5, 1.0], &[], opt).is_empty());
+    }
+
+    #[test]
+    fn curve_fit_derives_feasible_start_from_each_parameter_bound() {
+        let lower = [f64::NEG_INFINITY, 2.0, f64::NEG_INFINITY, -6.0];
+        let upper = [f64::INFINITY, f64::INFINITY, -3.0, 2.0];
+        let x = [0.0, 1.0, 2.0, 3.0];
+        let y = [1.0, 3.0, -4.0, -2.0];
+        let first = Mutex::new(None);
+        let model = |i: f64, p: &[f64]| {
+            first.lock().unwrap().get_or_insert_with(|| p.to_vec());
+            p[i as usize]
+        };
+        let fit = curve_fit_bounded(model, &x, &y, &lower, &upper, Default::default()).unwrap();
+        assert_eq!(first.into_inner().unwrap().unwrap(), y);
+        assert_eq!(fit.popt, y);
+
+        let rows = vec![vec![1.0, 3.25, -4.5, -1.75]; 8];
+        let fits = curve_fit_bounded_many(
+            |i, p| p[i as usize],
+            &x,
+            &rows,
+            &lower,
+            &upper,
+            Default::default(),
+        )
+        .unwrap();
+        for fit in fits {
+            for (got, target) in fit.iter().zip(&rows[0]) {
+                assert!((got - target).abs() < 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    fn curve_fit_explicitly_unbounded_box_defaults_to_lm() {
+        // LM rejects an underdetermined fit. Both bound arrays are present
+        // but contain no finite constraint, so the default method is LM.
+        let fit = |options| {
+            curve_fit_bounded(
+                |_, p| p[0] + p[1],
+                &[0.0],
+                &[2.0],
+                &[f64::NEG_INFINITY; 2],
+                &[f64::INFINITY; 2],
+                options,
+            )
+        };
+        assert!(matches!(
+            fit(Default::default()),
+            Err(OptError::InvalidArgument { .. })
+        ));
+        let trf = fit(CurveFitOptions {
+            ls_options: LeastSquaresOptions {
+                method: Some(LeastSquaresMethod::Trf),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(trf.popt, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn trf_keeps_feasible_initial_coordinates_finite_near_extreme_bounds() {
+        let max = f64::MAX;
+        let min_subnormal = f64::from_bits(1);
+        let point = trf::make_strictly_feasible(
+            &[max, -max, max.next_down(), min_subnormal],
+            &[max, f64::NEG_INFINITY, max.next_down(), min_subnormal],
+            &[f64::INFINITY, -max, f64::INFINITY, min_subnormal * 3.0],
+            1e-10,
+        );
+        assert_eq!(point, [max, -max, max, min_subnormal * 2.0]);
     }
 
     #[test]

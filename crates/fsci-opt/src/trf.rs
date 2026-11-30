@@ -969,7 +969,16 @@ pub(crate) fn make_strictly_feasible(x: &[f64], lb: &[f64], ub: &[f64], rstep: f
                     u - rstep * u.abs().max(1.0)
                 };
             }
-            if v < l || v > u { 0.5 * l + 0.5 * u } else { v }
+            if v.is_finite() && v >= l && v <= u {
+                v
+            } else if l.is_finite() && u.is_finite() {
+                l.midpoint(u)
+            } else {
+                // A relative nudge can overflow near MAX on a one-sided box.
+                // Use the next finite point, or keep the sole feasible float.
+                let neighbor = if a == -1 { l.next_up() } else { u.next_down() };
+                if neighbor.is_finite() { neighbor } else { xi }
+            }
         })
         .collect()
 }
