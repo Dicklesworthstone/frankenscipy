@@ -11577,8 +11577,18 @@ const VON_MISES_QUADRATURE_KAPPA: f64 = 64.0;
 /// smallest f64 subnormal. Smaller supports are integrated in full. At most
 /// 64 panels keep work bounded for every finite concentration.
 fn von_mises_scaled_integral(kappa: f64, lower_angle: f64, power: i32) -> f64 {
+    von_mises_scaled_integral_values(kappa, lower_angle, power).0
+}
+
+/// Preserve both the probability and its logarithm before the tail amplitude
+/// underflows. The probability path retains the moment/CDF evaluation order.
+fn von_mises_scaled_integral_values(
+    kappa: f64,
+    lower_angle: f64,
+    power: i32,
+) -> (f64, f64) {
     if !kappa.is_finite() || !lower_angle.is_finite() {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
     let scale = kappa.sqrt();
     let lower = lower_angle * scale;
@@ -11586,7 +11596,7 @@ fn von_mises_scaled_integral(kappa: f64, lower_angle: f64, power: i32) -> f64 {
     // PI*scale even for the representable angle immediately below PI.
     let remaining = (64.0 - lower).min((PI - lower_angle) * scale);
     if remaining <= 0.0 {
-        return 0.0;
+        return (0.0, f64::NEG_INFINITY);
     }
     let panels = remaining.ceil() as usize;
     let width = remaining / panels as f64;
@@ -11620,13 +11630,140 @@ fn von_mises_scaled_integral(kappa: f64, lower_angle: f64, power: i32) -> f64 {
     // Multiply the scaled Bessel value before sqrt(kappa), avoiding overflow.
     let normalizer = (2.0 * PI * fsci_special::i0e_scalar(kappa)) * scale;
     if lower_angle == 0.0 {
-        integral / normalizer
+        let value = integral / normalizer;
+        (value, value.ln())
     } else {
         let half_sine = scale * (0.5 * lower_angle).sin();
         let energy = 2.0 * half_sine * half_sine;
-        // Apply the tail amplitude once, preserving subnormal probabilities.
-        (integral.ln() - normalizer.ln() - energy).exp()
+        let log_value = integral.ln() - normalizer.ln() - energy;
+        (log_value.exp(), log_value)
     }
+}
+
+/// Log of a concentrated smaller tail away from the mode.
+/// Let v = kappa*sin(angle)*delta_angle. Sine concavity gives
+/// E(angle+delta)-E(angle) >= v/2 on the remaining physical support.
+/// Truncating v at 128 discards less than 5.2e-28 of the factored integral.
+fn von_mises_far_log_tail(kappa: f64, angle: f64) -> f64 {
+    let half_sine = (0.5 * angle).sin();
+    let energy = (kappa * half_sine) * (2.0 * half_sine);
+    if energy.is_infinite() {
+        return f64::NEG_INFINITY;
+    }
+    let scale = kappa.sqrt();
+    let (sine, cosine) = angle.sin_cos();
+    let rate = kappa * sine;
+    let upper = (rate * (PI - angle)).min(128.0);
+    let panels = upper.ceil().max(1.0) as usize;
+    let width = upper / panels as f64;
+    let cotangent = cosine / sine;
+    let mut integral = 0.0;
+    let mut compensation = 0.0;
+    for panel in 0..panels {
+        let a = panel as f64 * width;
+        let b = if panel + 1 == panels {
+            upper
+        } else {
+            (panel + 1) as f64 * width
+        };
+        let value = fsci_integrate::gauss_legendre(
+            |v| {
+                // Do not form angle+delta, which can round back to angle.
+                // The sine addition identity also keeps the last angular ulp.
+                let q = 0.5 * (v / rate);
+                let (sin_q, cos_q) = q.sin_cos();
+                let sinc = if q == 0.0 { 1.0 } else { sin_q / q };
+                let difference = v * (cos_q + cotangent * sin_q) * sinc;
+                (-difference).exp()
+            },
+            a,
+            b,
+            32,
+        );
+        let corrected = value - compensation;
+        let next = integral + corrected;
+        compensation = (next - integral) - corrected;
+        integral = next;
+    }
+    let normalizer = (2.0 * PI * fsci_special::i0e_scalar(kappa)) * scale;
+    -energy + integral.ln() - normalizer.ln() - (scale * sine).ln()
+}
+
+/// Probability and log probability of the smaller principal-period tail.
+fn von_mises_small_tail(kappa: f64, angle: f64) -> (f64, f64) {
+    if !kappa.is_finite() || !angle.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if angle >= PI {
+        return (0.0, f64::NEG_INFINITY);
+    }
+    if angle == 0.0 {
+        return (0.5, -LN_2);
+    }
+    // The CDF cutoff controls absolute error. Switch well before that cutoff
+    // so its omitted probability never dominates the tail's relative error.
+    if angle * kappa.sqrt() < 8.0 {
+        let (probability, logarithm) = von_mises_scaled_integral_values(kappa, angle, 0);
+        return (probability.clamp(0.0, 0.5), logarithm.min(-LN_2));
+    }
+    let logarithm = von_mises_far_log_tail(kappa, angle);
+    (logarithm.exp(), logarithm)
+}
+
+/// Form log(integer +/- tail) without first rounding away a small tail.
+fn von_mises_log_period_probability(
+    integer: f64,
+    tail: f64,
+    log_tail: f64,
+    add: bool,
+) -> f64 {
+    if integer == 0.0 {
+        return if add {
+            log_tail
+        } else {
+            f64::NAN
+        };
+    }
+    if integer < 0.0 || integer.is_nan() {
+        return f64::NAN;
+    }
+    let fraction = if add { tail / integer } else { -tail / integer };
+    integer.ln() + fraction.ln_1p()
+}
+
+/// Central mass over [0, u] in units of 1/sqrt(kappa). A direct short
+/// integral retains probabilities immediately adjacent to one half.
+fn von_mises_central_mass(kappa: f64, upper: f64) -> f64 {
+    if upper == 0.0 {
+        return 0.0;
+    }
+    let scale = kappa.sqrt();
+    let panels = upper.ceil().max(1.0) as usize;
+    let width = upper / panels as f64;
+    let mut integral = 0.0;
+    let mut compensation = 0.0;
+    for panel in 0..panels {
+        let a = panel as f64 * width;
+        let b = if panel + 1 == panels {
+            upper
+        } else {
+            (panel + 1) as f64 * width
+        };
+        let value = fsci_integrate::gauss_legendre(
+            |u| {
+                let half_sine = scale * ((0.5 * u) / scale).sin();
+                (-(2.0 * half_sine) * half_sine).exp()
+            },
+            a,
+            b,
+            32,
+        );
+        let corrected = value - compensation;
+        let next = integral + corrected;
+        compensation = (next - integral) - corrected;
+        integral = next;
+    }
+    integral / ((2.0 * PI * fsci_special::i0e_scalar(kappa)) * scale)
 }
 
 /// Number of significant Bessel-Fourier terms for VonMises at concentration κ
@@ -11694,7 +11831,12 @@ impl VonMises {
                 return 0.5;
             }
             // Integrate the smaller tail directly, retaining tiny probabilities.
-            let tail = von_mises_scaled_integral(kappa, z.abs(), 0).clamp(0.0, 0.5);
+            let tail = self
+                .concentrated_endpoint_tail(x, start, end)
+                .map_or_else(
+                    || von_mises_scaled_integral(kappa, z.abs(), 0).clamp(0.0, 0.5),
+                    |(tail, _)| tail,
+                );
             return if z < 0.0 { tail } else { 1.0 - tail };
         }
         // F(z) = (z+π)/2π + (1/π) Σ_k (I_k(κ)/I_0(κ))/k sin(kz). Stream all ratios
@@ -11717,6 +11859,119 @@ impl VonMises {
     pub fn circular_variance(&self) -> f64 {
         mle::von_mises_ratio_complement(self.kappa)
     }
+    /// A translated support endpoint can retain a distance that x-loc loses.
+    /// Within a few angular ulps of +/-PI the density varies only by
+    /// O(kappa*EPSILON^2), so the endpoint density gives the interval mass.
+    fn concentrated_endpoint_tail(
+        &self,
+        x: f64,
+        start: f64,
+        end: f64,
+    ) -> Option<(f64, f64)> {
+        let z = x - self.loc;
+        if (z.abs() - PI).abs() > 8.0 * f64::EPSILON * PI {
+            return None;
+        }
+        let (endpoint, distance) = if z < 0.0 {
+            (start, x - start)
+        } else {
+            (end, end - x)
+        };
+        if distance > 0.0 && distance <= 32.0 * f64::EPSILON * PI {
+            let logarithm = distance.ln() + self.logpdf(endpoint);
+            return Some((logarithm.exp(), logarithm));
+        }
+        None
+    }
+
+    /// Invert the principal-period distribution in units of 1/sqrt(kappa),
+    /// keeping every stopping decision independent of the physical spread.
+    fn concentrated_quantile(
+        &self,
+        q: f64,
+        survival: bool,
+        start: f64,
+        end: f64,
+    ) -> f64 {
+        if !self.kappa.is_finite() {
+            return f64::NAN;
+        }
+        if q == 0.5 {
+            return self.loc;
+        }
+        let scale = self.kappa.sqrt();
+        let normalizer = (2.0 * PI * fsci_special::i0e_scalar(self.kappa)) * scale;
+        let log_normalizer = normalizer.ln();
+        let probability = q.min(1.0 - q);
+        let log_probability = probability.ln();
+        let right = if survival { q < 0.5 } else { q > 0.5 };
+        let endpoint = if right { end } else { start };
+        let log_width = log_probability - self.logpdf(endpoint);
+        if log_width < (8.0 * f64::EPSILON * PI).ln() {
+            // The physical answer may resolve this gap even when its angle
+            // rounds to PI, e.g. a lower support endpoint of exactly zero.
+            let distance = log_width.exp();
+            return if right { endpoint - distance } else { endpoint + distance };
+        }
+        let central_target = (q - 0.5).abs();
+        let central = central_target <= 0.25;
+        let mut lower = 0.0;
+        let support_limit = PI * scale;
+        let mut upper = support_limit.min(64.0);
+        let angle_at = |u: f64| {
+            if u == support_limit { PI } else { (u / scale).min(PI) }
+        };
+        let mut value = if central {
+            central_target * normalizer
+        } else {
+            -fsci_special::ndtri_scalar(probability)
+        }
+        .clamp(lower, upper);
+        for _ in 0..100 {
+            let angle = angle_at(value);
+            let half_sine = scale * (0.5 * angle).sin();
+            let log_density = -(2.0 * half_sine) * half_sine - log_normalizer;
+            let (residual, step) = if central {
+                let residual = von_mises_central_mass(self.kappa, value) - central_target;
+                (residual, -residual * (-log_density).exp())
+            } else {
+                let log_tail = von_mises_small_tail(self.kappa, angle).1;
+                let residual = log_tail - log_probability;
+                (residual, residual * (log_tail - log_density).exp())
+            };
+            if residual.is_nan() {
+                return f64::NAN;
+            }
+            if residual == 0.0 {
+                break;
+            }
+            if (central && residual < 0.0) || (!central && residual > 0.0) {
+                lower = value;
+            } else {
+                upper = value;
+            }
+            let middle = lower + 0.5 * (upper - lower);
+            if middle == lower || middle == upper {
+                value = middle;
+                break;
+            }
+            let candidate = value + step;
+            if candidate == value && step.is_finite() {
+                break;
+            }
+            // Newton is fast around the root; bisection remains the safeguard
+            // near a finite endpoint or an underflowed likelihood amplitude.
+            value = if candidate > lower && candidate < upper {
+                candidate
+            } else {
+                middle
+            };
+        }
+        let angle = angle_at(value);
+        let result = if right { self.loc + angle } else { self.loc - angle };
+        if start <= end { result.clamp(start, end) } else { result }
+    }
+
 }
 
 impl ContinuousDistribution for VonMises {
@@ -11738,12 +11993,138 @@ impl ContinuousDistribution for VonMises {
             && reduced > self.loc
             && reduced < start + period
         {
-            let tail = von_mises_scaled_integral(self.kappa, reduced - self.loc, 0)
-                .clamp(0.0, 0.5);
+            let tail = self
+                .concentrated_endpoint_tail(reduced, start, start + period)
+                .map_or_else(
+                    || von_mises_scaled_integral(self.kappa, reduced - self.loc, 0).clamp(0.0, 0.5),
+                    |(tail, _)| tail,
+                );
             // Add the period first: cycles=-1 must retain a tiny negative CDF.
             return (cycles + 1.0) - tail;
         }
         cycles + self.base_cdf(reduced)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if !self.kappa.is_finite() || self.kappa < VON_MISES_QUADRATURE_KAPPA {
+            return 1.0 - self.cdf(x);
+        }
+        let start = self.period_start();
+        let period = 2.0 * PI;
+        let (cycles, reduced) = if x > start && x < start + period {
+            (0.0, x)
+        } else {
+            let cycles = ((x - start) / period).floor();
+            (cycles, x - cycles * period)
+        };
+        if !(reduced > start && reduced < start + period) {
+            return 1.0 - self.cdf(x);
+        }
+        let z = reduced - self.loc;
+        let tail = if let Some((tail, _)) =
+            self.concentrated_endpoint_tail(reduced, start, start + period)
+        {
+            tail
+        } else if z == 0.0 {
+            0.5
+        } else {
+            von_mises_scaled_integral(self.kappa, z.abs(), 0).clamp(0.0, 0.5)
+        };
+        if z < 0.0 {
+            (1.0 - cycles) - tail
+        } else {
+            tail - cycles
+        }
+    }
+
+    fn logcdf(&self, x: f64) -> f64 {
+        if !self.kappa.is_finite() || self.kappa < VON_MISES_QUADRATURE_KAPPA {
+            return log_probability(self.cdf(x));
+        }
+        let start = self.period_start();
+        let period = 2.0 * PI;
+        let (cycles, reduced) = if x > start && x < start + period {
+            (0.0, x)
+        } else {
+            let cycles = ((x - start) / period).floor();
+            (cycles, x - cycles * period)
+        };
+        if !(reduced > start && reduced < start + period) {
+            return log_probability(self.cdf(x));
+        }
+        let z = reduced - self.loc;
+        let (tail, log_tail) = self
+            .concentrated_endpoint_tail(reduced, start, start + period)
+            .unwrap_or_else(|| von_mises_small_tail(self.kappa, z.abs()));
+        if z < 0.0 {
+            von_mises_log_period_probability(cycles, tail, log_tail, true)
+        } else {
+            von_mises_log_period_probability(cycles + 1.0, tail, log_tail, false)
+        }
+    }
+
+    fn logsf(&self, x: f64) -> f64 {
+        if !self.kappa.is_finite() || self.kappa < VON_MISES_QUADRATURE_KAPPA {
+            return log_probability(self.sf(x));
+        }
+        let start = self.period_start();
+        let period = 2.0 * PI;
+        let (cycles, reduced) = if x > start && x < start + period {
+            (0.0, x)
+        } else {
+            let cycles = ((x - start) / period).floor();
+            (cycles, x - cycles * period)
+        };
+        if !(reduced > start && reduced < start + period) {
+            return log_probability(self.sf(x));
+        }
+        let z = reduced - self.loc;
+        let (tail, log_tail) = self
+            .concentrated_endpoint_tail(reduced, start, start + period)
+            .unwrap_or_else(|| von_mises_small_tail(self.kappa, z.abs()));
+        if z < 0.0 {
+            von_mises_log_period_probability(1.0 - cycles, tail, log_tail, false)
+        } else {
+            von_mises_log_period_probability(-cycles, tail, log_tail, true)
+        }
+    }
+
+    fn ppf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if q == 1.0 {
+            return f64::INFINITY;
+        }
+        if self.kappa >= VON_MISES_QUADRATURE_KAPPA {
+            let start = self.period_start();
+            return self.concentrated_quantile(q, false, start, start + 2.0 * PI);
+        }
+        ppf_bisection(|x| self.cdf(x), q, self.mean(), self.std())
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        if self.kappa >= VON_MISES_QUADRATURE_KAPPA {
+            let start = self.period_start();
+            return self.concentrated_quantile(q, true, start, start + 2.0 * PI);
+        }
+        let p = 1.0 - q;
+        if p < 1.0 {
+            return self.ppf(p);
+        }
+        isf_bisection(|x| self.sf(x), q, self.mean(), self.std())
     }
 
     fn mean(&self) -> f64 {
@@ -11900,6 +12281,68 @@ impl ContinuousDistribution for VonmisesLine {
         self.circular().base_cdf(x)
     }
 
+    fn sf(&self, x: f64) -> f64 {
+        if !self.kappa.is_finite() || self.kappa < VON_MISES_QUADRATURE_KAPPA {
+            return 1.0 - self.cdf(x);
+        }
+        let (a, b) = self.support();
+        if x <= a {
+            return 1.0;
+        }
+        if x >= b {
+            return 0.0;
+        }
+        let z = x - self.loc;
+        let tail = if let Some((tail, _)) =
+            self.circular().concentrated_endpoint_tail(x, a, b)
+        {
+            tail
+        } else if z == 0.0 {
+            0.5
+        } else {
+            von_mises_scaled_integral(self.kappa, z.abs(), 0).clamp(0.0, 0.5)
+        };
+        if z < 0.0 { 1.0 - tail } else { tail }
+    }
+
+    fn logcdf(&self, x: f64) -> f64 {
+        if !self.kappa.is_finite() || self.kappa < VON_MISES_QUADRATURE_KAPPA {
+            return log_probability(self.cdf(x));
+        }
+        let (a, b) = self.support();
+        if x <= a {
+            return f64::NEG_INFINITY;
+        }
+        if x >= b {
+            return 0.0;
+        }
+        let z = x - self.loc;
+        let (tail, log_tail) = self
+            .circular()
+            .concentrated_endpoint_tail(x, a, b)
+            .unwrap_or_else(|| von_mises_small_tail(self.kappa, z.abs()));
+        if z < 0.0 { log_tail } else { (-tail).ln_1p() }
+    }
+
+    fn logsf(&self, x: f64) -> f64 {
+        if !self.kappa.is_finite() || self.kappa < VON_MISES_QUADRATURE_KAPPA {
+            return log_probability(self.sf(x));
+        }
+        let (a, b) = self.support();
+        if x <= a {
+            return 0.0;
+        }
+        if x >= b {
+            return f64::NEG_INFINITY;
+        }
+        let z = x - self.loc;
+        let (tail, log_tail) = self
+            .circular()
+            .concentrated_endpoint_tail(x, a, b)
+            .unwrap_or_else(|| von_mises_small_tail(self.kappa, z.abs()));
+        if z < 0.0 { (-tail).ln_1p() } else { log_tail }
+    }
+
     fn ppf(&self, q: f64) -> f64 {
         if !(0.0..=1.0).contains(&q) {
             return f64::NAN;
@@ -11910,6 +12353,9 @@ impl ContinuousDistribution for VonmisesLine {
         }
         if q == 1.0 {
             return b;
+        }
+        if self.kappa >= VON_MISES_QUADRATURE_KAPPA {
+            return self.circular().concentrated_quantile(q, false, a, b);
         }
         self.circular().ppf(q)
     }
@@ -11924,6 +12370,9 @@ impl ContinuousDistribution for VonmisesLine {
         }
         if q == 1.0 {
             return a;
+        }
+        if self.kappa >= VON_MISES_QUADRATURE_KAPPA {
+            return self.circular().concentrated_quantile(q, true, a, b);
         }
         self.circular().isf(q)
     }
