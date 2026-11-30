@@ -184,6 +184,7 @@ jobs:
               ;;
             signal-state)
               cargo test --locked -p fsci-signal --test state_space_mimo -- --nocapture
+              cargo test --locked -p fsci-signal --test cont2discrete_mimo -- --nocapture
               cargo test --locked -p fsci-signal --lib frequency_response -- --nocapture
               cargo test --locked -p fsci-signal --lib dbode -- --nocapture
               cargo test --locked -p fsci-signal --lib decimate -- --nocapture

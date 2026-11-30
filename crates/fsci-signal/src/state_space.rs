@@ -274,6 +274,123 @@ impl StateSpaceMimo {
         })
     }
 
+    /// Discretize a continuous model without converting through a transfer function.
+    ///
+    /// Methods match scipy.signal.cont2discrete: zoh, foh, impulse, gbt,
+    /// bilinear/tustin, euler/forward_diff, and backward_diff. GBT requires
+    /// a finite alpha in [0, 1]; other methods ignore alpha. Impulse matching
+    /// requires D to be zero within absolute tolerance 1e-8, as in SciPy.
+    ///
+    /// ZOH retains physical state coordinates. FOH returns the causal
+    /// realization z[k] = x[k] - H u[k], where H is the input-slope block of
+    /// the augmented exponential. GBT returns z[k] = (I-alpha*dt*A)x[k]
+    /// - alpha*dt*B*u[k]. Initial states for those realizations therefore
+    /// differ from the physical continuous state when the initial input
+    /// is nonzero. The resulting matrices follow SciPy's convention.
+    pub fn to_discrete(
+        &self,
+        dt: f64,
+        method: &str,
+        alpha: Option<f64>,
+        mode: RuntimeMode,
+    ) -> Result<Self, SignalError> {
+        let (n, m, p) = self.dimensions()?;
+        if self.dt.is_some() {
+            return Err(SignalError::UnsupportedMode {
+                detail: "to_discrete requires a continuous-time state-space model".into(),
+            });
+        }
+        sampling_period(dt)?;
+        check_size(mode, &[n, m, p])?;
+        let weight = match method {
+            "gbt" => Some(alpha.ok_or_else(|| SignalError::InvalidParameter {
+                detail: "generalized bilinear discretization requires alpha".into(),
+            })?),
+            "euler" | "forward_diff" => Some(0.0),
+            "bilinear" | "tustin" => Some(0.5),
+            "backward_diff" => Some(1.0),
+            "zoh" | "foh" | "impulse" => None,
+            other => {
+                return Err(SignalError::UnsupportedMode {
+                    detail: format!("unknown state-space discretization method: {other}"),
+                });
+            }
+        };
+        if weight.is_some_and(|weight| !weight.is_finite() || !(0.0..=1.0).contains(&weight)) {
+            return Err(SignalError::InvalidParameter {
+                detail: "generalized bilinear alpha must be finite and in [0, 1]".into(),
+            });
+        }
+        if method == "impulse" && self.d.iter().flatten().any(|value| value.abs() > 1.0e-8) {
+            return Err(SignalError::InvalidParameter {
+                detail: "impulse discretization requires a strictly proper system".into(),
+            });
+        }
+        if n == 0 {
+            return Self::new_discrete(
+                self.a.clone(),
+                self.b.clone(),
+                self.c.clone(),
+                if method == "impulse" {
+                    vec![vec![0.0; m]; p]
+                } else {
+                    self.d.clone()
+                },
+                dt,
+            );
+        }
+
+        let (a, b, c, d) = if let Some(weight) = weight {
+            let mut denominator = vec![vec![0.0; n]; n];
+            let mut numerator = vec![vec![0.0; n]; n];
+            for i in 0..n {
+                for j in 0..n {
+                    let identity = if i == j { 1.0 } else { 0.0 };
+                    denominator[i][j] = identity - weight * dt * self.a[i][j];
+                    numerator[i][j] = identity + (1.0 - weight) * dt * self.a[i][j];
+                }
+                finite_result(&denominator[i])?;
+                finite_result(&numerator[i])?;
+            }
+            let options = DecompOptions {
+                mode,
+                check_finite: true,
+            };
+            // Factor each coefficient matrix once, then reuse it for all
+            // state, input, and output right-hand sides. No inverse is formed.
+            let factor =
+                fsci_linalg::lu_factor(&denominator, options).map_err(discretization_error)?;
+            let a = solve_columns(&factor, &numerator)?;
+            let b = solve_columns(&factor, &scaled(&self.b, dt))?;
+            let transposed_factor = fsci_linalg::lu_factor(&transpose(&denominator), options)
+                .map_err(discretization_error)?;
+            let c = transpose(&solve_columns(&transposed_factor, &transpose(&self.c))?);
+            let mut d = self.d.clone();
+            add_product(&mut d, &self.c, &b, weight)?;
+            (a, b, c, d)
+        } else if method == "impulse" {
+            let a = exponential(scaled(&self.a, dt), mode)?;
+            let mut b = vec![vec![0.0; m]; n];
+            add_product(&mut b, &a, &self.b, dt)?;
+            let mut d = vec![vec![0.0; m]; p];
+            add_product(&mut d, &self.c, &self.b, dt)?;
+            (a, b, self.c.clone(), d)
+        } else {
+            let linear = method == "foh";
+            let (a, mut b, slope) = self.hold_transition(dt, linear, mode)?;
+            let mut d = self.d.clone();
+            if linear {
+                // Simulation uses physical x and both endpoint inputs.
+                // A causal FOH model instead uses z=x-Hu, requiring BOTH
+                // the A*H input correction and the C*H feedthrough.
+                add_product(&mut b, &a, &slope, 1.0)?;
+                add_product(&mut d, &self.c, &slope, 1.0)?;
+            }
+            (a, b, self.c.clone(), d)
+        };
+        Self::new_discrete(a, b, c, d, dt)
+    }
+
     fn dimensions(&self) -> Result<(usize, usize, usize), SignalError> {
         let n = self.a.len();
         let p = self.d.len();
@@ -509,4 +626,60 @@ fn linspace(stop: f64, count: usize) -> Vec<f64> {
     let mut times: Vec<f64> = (0..count).map(|index| index as f64 * step).collect();
     times[count - 1] = stop;
     times
+}
+
+fn transpose(matrix: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let columns = matrix.first().map_or(0, Vec::len);
+    (0..columns)
+        .map(|j| matrix.iter().map(|row| row[j]).collect())
+        .collect()
+}
+
+fn discretization_error(error: fsci_linalg::LinalgError) -> SignalError {
+    SignalError::NumericalFailure(format!("state-space discretization solve failed: {error}"))
+}
+
+fn solve_columns(
+    factor: &fsci_linalg::LuFactorResult,
+    rhs: &[Vec<f64>],
+) -> Result<Vec<Vec<f64>>, SignalError> {
+    for row in rhs {
+        finite_result(row)?;
+    }
+    let columns = rhs.first().map_or(0, Vec::len);
+    let mut result = vec![vec![0.0; columns]; rhs.len()];
+    for j in 0..columns {
+        let column: Vec<f64> = rhs.iter().map(|row| row[j]).collect();
+        let solution = fsci_linalg::lu_solve(factor, &column)
+            .map_err(discretization_error)?
+            .x;
+        finite_result(&solution)?;
+        for (row, value) in result.iter_mut().zip(solution) {
+            row[j] = value;
+        }
+    }
+    Ok(result)
+}
+
+fn add_product(
+    target: &mut [Vec<f64>],
+    left: &[Vec<f64>],
+    right: &[Vec<f64>],
+    factor: f64,
+) -> Result<(), SignalError> {
+    if factor == 0.0 {
+        return Ok(());
+    }
+    for (row, left_row) in target.iter_mut().zip(left) {
+        for (j, value) in row.iter_mut().enumerate() {
+            let product = left_row
+                .iter()
+                .zip(right)
+                .map(|(coefficient, right_row)| coefficient * right_row[j])
+                .sum::<f64>();
+            *value += factor * product;
+        }
+        finite_result(row)?;
+    }
+    Ok(())
 }

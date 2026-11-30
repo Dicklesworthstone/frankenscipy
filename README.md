@@ -785,6 +785,13 @@ zero-state static gains. `lsim` supports linear or zero-order-hold inputs;
 `StateSpaceResponse { t, y, x }`, retaining every output and state column.
 Pass `RuntimeMode::Hardened` to enforce dimension and sample-count bounds.
 
+`to_discrete` supports zero-order hold, first-order hold, impulse matching,
+Euler, backward differencing, and generalized bilinear transforms (including
+Tustin). The transfer-function `cont2discrete` entry point uses the same kernel
+and supports the same methods. FOH and generalized bilinear transforms use
+SciPy's transformed state coordinates; their initial-state mapping is documented
+on `StateSpaceMimo::to_discrete`. ZOH retains the continuous state coordinates.
+
 ```rust
 use fsci_signal::{RuntimeMode, StateSpaceMimo};
 
@@ -800,6 +807,9 @@ fn main() -> Result<(), fsci_signal::SignalError> {
     let response = system.lsim(Some(&inputs), &times, None, false, RuntimeMode::Strict)?;
     println!("final state: {:?}", response.x.last());
     println!("final output: {:?}", response.y.last());
+    let discrete = system.to_discrete(0.02, "zoh", None, RuntimeMode::Strict)?;
+    let sampled = discrete.dlsim(&inputs, None, None, RuntimeMode::Strict)?;
+    println!("sampled final state: {:?}", sampled.x.last());
     Ok(())
 }
 ```
