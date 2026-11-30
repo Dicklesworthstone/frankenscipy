@@ -35,12 +35,14 @@ pub type EventFn = fn(f64, &[f64]) -> f64;
 /// are distinct even if they evaluate the same function.
 pub struct JacobianCallback<'a, Matrix> {
     func: Arc<dyn Fn(f64, &[f64]) -> Matrix + Send + Sync + 'a>,
+    fixed: Option<Arc<Matrix>>,
 }
 
 impl<Matrix> Clone for JacobianCallback<'_, Matrix> {
     fn clone(&self) -> Self {
         Self {
             func: Arc::clone(&self.func),
+            fixed: self.fixed.clone(),
         }
     }
 }
@@ -49,6 +51,7 @@ impl<Matrix> std::fmt::Debug for JacobianCallback<'_, Matrix> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("JacobianCallback")
+            .field("constant", &self.fixed.is_some())
             .field("func", &"<callback>")
             .finish()
     }
@@ -67,6 +70,36 @@ impl<'a, Matrix> JacobianCallback<'a, Matrix> {
     {
         Self {
             func: Arc::new(func),
+            fixed: None,
+        }
+    }
+
+    /// Supply a constant matrix for BDF or Radau (SciPy's array-valued `jac`).
+    /// Both solvers validate it at initialization and retain it across retries.
+    /// Step size and order changes can still require new Newton factorizations.
+    pub fn constant(matrix: Matrix) -> Self
+    where
+        Matrix: Clone + Send + Sync + 'a,
+    {
+        let fixed = Arc::new(matrix);
+        let source = Arc::clone(&fixed);
+        Self {
+            func: Arc::new(move |_, _| (*source).clone()),
+            fixed: Some(fixed),
+        }
+    }
+
+    pub(crate) fn is_constant(&self) -> bool {
+        self.fixed.is_some()
+    }
+
+    pub(crate) fn value_at(&self, t: f64, y: &[f64]) -> std::borrow::Cow<'_, Matrix>
+    where
+        Matrix: Clone,
+    {
+        match self.fixed.as_deref() {
+            Some(matrix) => std::borrow::Cow::Borrowed(matrix),
+            None => std::borrow::Cow::Owned((self.func)(t, y)),
         }
     }
 }
@@ -351,10 +384,12 @@ pub struct SolveIvpOptions<'a> {
     pub mode: RuntimeMode,
     /// SciPy's `jac`: `jac(t, y)[i][j] = d f_i / d y_j`. BDF, Radau, and LSODA use it
     /// in place of finite differences, including every Jacobian refresh. BDF and Radau
-    /// validate the square shape and finite entries on each evaluation. The explicit
+    /// validate the square shape and finite entries on each evaluation. Both also
+    /// accept a fixed matrix via [`DenseJacobian::constant`]. The explicit
     /// Runge-Kutta methods ignore it, as SciPy's do (with a warning there).
     pub jac: Option<DenseJacobian<'a>>,
-    /// Analytic CSC Jacobian for BDF and Radau. Storage and Newton factorizations remain
+    /// Analytic CSC Jacobian for BDF and Radau, including [`SparseJacobian::constant`].
+    /// Storage and Newton factorizations remain
     /// sparse, including after Jacobian refreshes. `jac` and `jac_sparse` are
     /// mutually exclusive; other solver methods reject this option explicitly.
     /// See [`crate::SparseJacFn`] for shape and duplicate-entry handling.
@@ -509,8 +544,8 @@ fn validate_events_with_audit(
 /// `mode` (`Debug`), `jac` and `jac_sparse` (presence flags only), and `jac_sparsity`
 /// (presence flag and canonical column supports), then `lband` and `uband`
 /// (presence flag and value).
-/// The right-hand side, the event functions and the analytic Jacobian are code,
-/// not data, and are not part of it.
+/// Fixed Jacobians append their format, dimensions and matrix entries. Callback
+/// implementations (RHS, events and callable Jacobians) are excluded.
 fn feed_solve_ivp_options(fingerprinter: &mut Fingerprinter, options: &SolveIvpOptions<'_>) {
     fingerprinter
         .f64(options.t_span.0)
@@ -557,6 +592,27 @@ fn feed_solve_ivp_options(fingerprinter: &mut Fingerprinter, options: &SolveIvpO
         fingerprinter.bool(bandwidth.is_some());
         if let Some(bandwidth) = bandwidth {
             fingerprinter.usize(bandwidth);
+        }
+    }
+    if let Some(matrix) = options.jac.as_ref().and_then(|jac| jac.fixed.as_deref()) {
+        fingerprinter.str("constant_dense").usize(matrix.len());
+        for row in matrix {
+            fingerprinter.f64s(row);
+        }
+    }
+    if let Some(matrix) = options
+        .jac_sparse
+        .as_ref()
+        .and_then(|jac| jac.fixed.as_deref())
+    {
+        let shape = matrix.shape();
+        fingerprinter
+            .str("constant_csc")
+            .usize(shape.rows)
+            .usize(shape.cols)
+            .f64s(matrix.data());
+        for &index in matrix.indptr().iter().chain(matrix.indices()) {
+            fingerprinter.usize(index);
         }
     }
 }
@@ -1014,6 +1070,9 @@ impl<'a> LsodaSolver<'a> {
     /// [`crate::validate_tol`], [`crate::validate_first_step`] and [`crate::validate_max_step`]
     /// reject (SciPy's `LSODA.__init__` checks).
     pub fn new(config: LsodaSolverConfig<'_, 'a>) -> Result<Self, IntegrateValidationError> {
+        if config.jac.as_ref().is_some_and(DenseJacobian::is_constant) {
+            return Err(IntegrateValidationError::LsodaConstantJacobian);
+        }
         let n = config.y0.len();
         if n == 0 {
             return Err(IntegrateValidationError::EmptyY0);
@@ -1755,7 +1814,8 @@ impl From<OdeSolverAction> for SolverKind {
 ///
 /// # Formula
 /// 1. Uses a supplied dense or sparse analytic Jacobian, with one Jacobian evaluation
-///    and no RHS evaluations. Sparse callbacks retain CSC storage throughout the probe.
+///    and no RHS evaluations. A fixed matrix costs zero Jacobian evaluations.
+///    Sparse Jacobians retain CSC storage throughout the probe.
 ///    Without an analytic callback, evaluates $f_0 = f(t_0, y_0)$ and $n$ forward-difference columns
 ///    $J_{:,j} = (f(t_0, y_0 + \delta_j e_j) - f_0) / \delta_j$ ($n + 1$ RHS evaluations total,
 ///    counted in [`SolveIvpResult::nfev`]). With `jac_sparsity` and no analytic callback, columns
@@ -1933,13 +1993,13 @@ where
     }
 
     let analytic_dense = if let Some(jac) = options.jac.as_ref() {
-        evaluations.njev += 1;
+        evaluations.njev += usize::from(!jac.is_constant());
         Some(crate::validation::evaluate_jacobian(jac, t0, options.y0)?)
     } else {
         None
     };
     let analytic_sparse = if let Some(jac) = options.jac_sparse.as_ref() {
-        evaluations.njev += 1;
+        evaluations.njev += usize::from(!jac.is_constant());
         Some(crate::bdf::evaluate_sparse_jacobian(
             jac,
             t0,
@@ -4949,6 +5009,81 @@ mod tests {
 
     std::thread_local! {
         static IMPLICIT_JAC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn fixed_jacobians_survive_step_retries_without_an_evaluation() {
+        // y' = -35 y² has solution 1/(1+35t). A deliberately approximate
+        // fixed Jacobian and large first step exercise Newton recovery.
+        for method in [SolverKind::Bdf, SolverKind::Radau] {
+            for sparse in [false, true] {
+                let options = SolveIvpOptions {
+                    t_span: (0.0, 1.0),
+                    y0: &[1.0],
+                    method,
+                    first_step: Some(0.5),
+                    rtol: 1e-7,
+                    atol: ToleranceValue::Scalar(1e-10),
+                    t_eval: Some(&[0.1, 0.5, 1.0]),
+                    jac: (!sparse).then(|| DenseJacobian::constant(vec![vec![-5.0]])),
+                    jac_sparse: sparse.then(|| {
+                        SparseJacobian::constant(
+                            fsci_sparse::CscMatrix::from_components(
+                                fsci_sparse::Shape2D::new(1, 1),
+                                vec![-5.0],
+                                vec![0],
+                                vec![0, 1],
+                                true,
+                            )
+                            .unwrap(),
+                        )
+                    }),
+                    ..Default::default()
+                };
+                let probe = probe_ode_stiffness(&mut |_, _| panic!("unexpected RHS"), &options);
+                assert_eq!((probe.probe_njev, probe.probe_nfev), (0, 0));
+                assert!((probe.spectral_radius - 5.0).abs() < 1e-12);
+                let result = solve_ivp(&mut |_, y| vec![-35.0 * y[0] * y[0]], &options).unwrap();
+                assert!(result.success && result.nlu > 1);
+                assert_eq!(result.njev, 0);
+                assert_eq!(result.t, [0.1, 0.5, 1.0]);
+                for (&t, row) in result.t.iter().zip(&result.y) {
+                    assert!((row[0] * (1.0 + 35.0 * t) - 1.0).abs() < 2e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_jacobian_validation_and_fingerprint() {
+        let options = SolveIvpOptions {
+            t_span: (0.0, 1.0),
+            y0: &[1.0],
+            method: SolverKind::Bdf,
+            jac: Some(DenseJacobian::constant(vec![vec![1.0, 2.0]])),
+            ..Default::default()
+        };
+        let mut rhs = |_: f64, y: &[f64]| y.to_vec();
+        assert_eq!(
+            solve_ivp(&mut rhs, &options).unwrap_err(),
+            IntegrateValidationError::JacobianWrongShape { expected: 1 }
+        );
+        let lsoda = SolveIvpOptions {
+            method: SolverKind::Lsoda,
+            ..options.clone()
+        };
+        assert_eq!(
+            solve_ivp(&mut rhs, &lsoda).unwrap_err(),
+            IntegrateValidationError::LsodaConstantJacobian
+        );
+        let changed = SolveIvpOptions {
+            jac: Some(DenseJacobian::constant(vec![vec![2.0, 1.0]])),
+            ..options.clone()
+        };
+        assert_ne!(
+            solve_ivp_fingerprint(&options),
+            solve_ivp_fingerprint(&changed)
+        );
     }
 
     #[test]

@@ -211,6 +211,7 @@ pub enum IntegrateValidationError {
     },
     ConflictingJacobians,
     SparseJacobianUnsupported,
+    LsodaConstantJacobian,
     NonFiniteJacobian,
     NonFiniteEventDirection {
         index: usize,
@@ -299,6 +300,7 @@ impl std::fmt::Display for IntegrateValidationError {
                     "`jac_sparse` is supported only by the BDF and Radau methods."
                 )
             }
+            Self::LsodaConstantJacobian => write!(f, "LSODA requires a callable Jacobian."),
             Self::NonFiniteJacobian => write!(f, "`jac` must contain only finite values."),
             Self::NonFiniteEventDirection { index } => {
                 write!(f, "event {index} has a non-finite direction.")
@@ -356,6 +358,7 @@ impl IntegrateValidationError {
             Self::InvalidJacobianSparsity { .. } => "invalid_jacobian_sparsity",
             Self::ConflictingJacobians => "conflicting_jacobians",
             Self::SparseJacobianUnsupported => "sparse_jacobian_unsupported",
+            Self::LsodaConstantJacobian => "lsoda_constant_jacobian",
             Self::NonFiniteJacobian => "non_finite_jacobian",
             Self::NonFiniteEventDirection { .. } => "event_direction_must_be_finite",
             Self::EventMaxEventsMustBePositive { .. } => "event_max_events_must_be_positive",
@@ -390,7 +393,7 @@ pub(crate) fn evaluate_jacobian(
     t: f64,
     y: &[f64],
 ) -> Result<nalgebra::DMatrix<f64>, IntegrateValidationError> {
-    let rows = jac(t, y);
+    let rows = jac.value_at(t, y);
     let n = y.len();
     if rows.len() != n || rows.iter().any(|row| row.len() != n) {
         return Err(IntegrateValidationError::JacobianWrongShape { expected: n });

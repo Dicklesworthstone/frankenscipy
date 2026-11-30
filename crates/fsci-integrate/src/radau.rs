@@ -550,6 +550,7 @@ pub struct RadauSolver<'a> {
 
     jac_callback: Option<crate::DenseJacobian<'a>>,
     jac_sparse_callback: Option<crate::SparseJacobian<'a>>,
+    constant_jac: bool,
     jac_sparsity: Option<JacobianSparsity>,
     jac: RadauJacobian,
     /// SciPy's `jac_factor`, carried by `num_jac` from one Jacobian to the next.
@@ -735,6 +736,12 @@ impl<'a> RadauSolver<'a> {
             )?)
         };
         let jac_diagonal = jac.diagonal();
+        let constant_jac = jac_callback
+            .as_ref()
+            .is_some_and(crate::DenseJacobian::is_constant)
+            || jac_sparse_callback
+                .as_ref()
+                .is_some_and(crate::SparseJacobian::is_constant);
 
         Ok(Self {
             n,
@@ -752,13 +759,14 @@ impl<'a> RadauSolver<'a> {
             state: OdeSolverState::Running,
             tableau: Tableau::scipy(),
             nfev,
-            njev: 1,
+            njev: usize::from(!constant_jac),
             nlu: 0,
             f: f0,
             t_old: None,
             y_old: None,
             jac_callback,
             jac_sparse_callback,
+            constant_jac,
             jac_sparsity: jac_sparsity.cloned(),
             jac,
             jac_factor,
@@ -1013,7 +1021,8 @@ impl<'a> RadauSolver<'a> {
             }
         };
 
-        let recompute_jac = n_iter > 2 && rate.is_some_and(|r| r > JAC_REFRESH_RATE);
+        let recompute_jac =
+            !self.constant_jac && n_iter > 2 && rate.is_some_and(|r| r > JAC_REFRESH_RATE);
         let mut factor =
             MAX_FACTOR.min(safety * predict_factor(h_abs, h_abs_old, error_norm, error_norm_old));
         if !recompute_jac && factor < 1.2 {
@@ -1027,7 +1036,7 @@ impl<'a> RadauSolver<'a> {
         if recompute_jac {
             self.refresh_jacobian(fun, t_new, &y_new, &f_new)?;
         } else {
-            self.current_jac = false;
+            self.current_jac = self.constant_jac;
         }
 
         self.h_abs_old = Some(self.h_abs);

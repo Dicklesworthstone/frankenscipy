@@ -68,7 +68,7 @@ pub(crate) fn evaluate_sparse_jacobian(
     y: &[f64],
     mode: RuntimeMode,
 ) -> Result<CscMatrix, crate::IntegrateValidationError> {
-    let matrix = jac(t, y);
+    let matrix = jac.value_at(t, y);
     let n = y.len();
     if matrix.shape() != Shape2D::new(n, n) {
         return Err(crate::IntegrateValidationError::JacobianWrongShape { expected: n });
@@ -667,6 +667,7 @@ pub struct BdfSolver<'a> {
     // once per step, when Newton fails on it. `None` uses SciPy's finite-difference num_jac.
     jac_callback: Option<crate::DenseJacobian<'a>>,
     jac_sparse_callback: Option<crate::SparseJacobian<'a>>,
+    constant_jac: bool,
     jac_sparsity: Option<JacobianSparsity>,
     current_jac: Option<BdfJacobian>,
     /// SciPy's `jac_factor`: the per-column relative difference step `num_jac` carries
@@ -897,6 +898,12 @@ impl<'a> BdfSolver<'a> {
             )?)
         };
         let (jac_diagonal, jac_band) = jac.dense_structure();
+        let constant_jac = jac_callback
+            .as_ref()
+            .is_some_and(crate::DenseJacobian::is_constant)
+            || jac_sparse_callback
+                .as_ref()
+                .is_some_and(crate::SparseJacobian::is_constant);
 
         Ok(Self {
             n,
@@ -913,12 +920,13 @@ impl<'a> BdfSolver<'a> {
             n_equal_steps: 0,
             state: OdeSolverState::Running,
             nfev,
-            njev: 1,
+            njev: usize::from(!constant_jac),
             nlu: 0,
             mode: config.mode,
             d,
             jac_callback,
             jac_sparse_callback,
+            constant_jac,
             jac_sparsity: jac_sparsity.cloned(),
             current_jac: Some(jac),
             jac_factor,
@@ -1059,7 +1067,7 @@ impl<'a> BdfSolver<'a> {
         let mut reached_bound;
         // SciPy's `current_jac`: whether the Jacobian was refreshed during THIS step call.
         // It survives step-size retries, so a step refreshes the Jacobian at most once.
-        let mut jac_fresh = false;
+        let mut jac_fresh = self.constant_jac;
 
         loop {
             if h_abs < min_step {
