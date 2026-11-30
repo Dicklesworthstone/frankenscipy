@@ -43562,14 +43562,46 @@ pub struct LobpcgResult {
 /// A dense block of column vectors (SciPy's `blockVector*`).
 type LobpcgBlock = DMatrix<f64>;
 
+/// Validate every opaque product before it can enter a Gram matrix or a
+/// convergence test. A successful callback must overwrite every output entry;
+/// zero-filled scratch would otherwise silently turn a partial write into a
+/// different operator, including an apparently converged zero eigenproblem.
+fn lobpcg_matvec(op: &dyn LinearOperator, input: &[f64], output: &mut [f64]) -> SparseResult<()> {
+    let expected = Shape2D::new(output.len(), input.len());
+    if op.shape() != expected {
+        return Err(SparseError::IncompatibleShape {
+            message: "lobpcg operator changed shape during the solve".to_string(),
+        });
+    }
+    if !all_finite(input) {
+        return Err(SparseError::NonFiniteInput {
+            message: "lobpcg operator input contains NaN or Inf".to_string(),
+        });
+    }
+    output.fill(f64::NAN);
+    op.matvec_into(input, output)?;
+    if op.shape() != expected {
+        return Err(SparseError::IncompatibleShape {
+            message: "lobpcg operator changed shape while applying a product".to_string(),
+        });
+    }
+    if !all_finite(output) {
+        return Err(SparseError::NonFiniteInput {
+            message: "lobpcg operator returned a non-finite or incomplete product".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// `op(X)` column by column (SciPy's `A(X)` for a `LinearOperator`, its default `matmat`).
 fn lobpcg_apply(op: &dyn LinearOperator, x: &LobpcgBlock) -> SparseResult<LobpcgBlock> {
     let (n, k) = x.shape();
-    let rows = op.shape().rows;
-    let mut out = LobpcgBlock::zeros(rows, k);
+    // LOBPCG's A, B and M are square maps of the original problem size.
+    // Do not resize scratch to a shape a callback may have changed.
+    let mut out = LobpcgBlock::zeros(n, k);
     for j in 0..k {
         let input = &x.as_slice()[j * n..(j + 1) * n];
-        op.matvec_into(input, &mut out.as_mut_slice()[j * rows..(j + 1) * rows])?;
+        lobpcg_matvec(op, input, &mut out.as_mut_slice()[j * n..(j + 1) * n])?;
     }
     Ok(out)
 }
@@ -43758,8 +43790,21 @@ fn lobpcg_dense(
 ) -> SparseResult<LobpcgResult> {
     let size_x = size_x.min(n);
     let to_matrix = |op: &dyn LinearOperator| -> SparseResult<DMatrix<f64>> {
-        let rows = op.to_dense()?;
-        Ok(DMatrix::from_fn(n, n, |i, j| rows[i][j]))
+        // Materialize through the same checked product contract as the
+        // iterative branch. An opaque to_dense override can be ragged, and
+        // the trait's default zero-filled scratch cannot detect partial writes.
+        let mut matrix = DMatrix::zeros(n, n);
+        let mut unit = vec![0.0; n];
+        for column in 0..n {
+            unit[column] = 1.0;
+            lobpcg_matvec(
+                op,
+                &unit,
+                &mut matrix.as_mut_slice()[column * n..(column + 1) * n],
+            )?;
+            unit[column] = 0.0;
+        }
+        Ok(matrix)
     };
     let a_dense = to_matrix(a)?;
     let b_dense = b.map(to_matrix).transpose()?;
@@ -43813,10 +43858,15 @@ fn lobpcg_dense(
 /// (`converged = false`). The small dense eigenproblems run through nalgebra (Cholesky reduction
 /// plus symmetric QR) instead of LAPACK, and block products are not BLAS-ordered, so iterates
 /// agree with SciPy's to rounding, not bitwise.
+/// Both the iterative and dense branches validate every operator product for
+/// complete, finite output and an unchanged shape. Dense fallback materializes
+/// identity-column products rather than invoking an opaque `to_dense` override.
 ///
 /// # Errors
 /// - [`SparseError::InvalidShape`] for a non-square `A`; [`SparseError::IncompatibleShape`]
-///   for `B`, `M`, `x` or `y` of the wrong size.
+///   for `B`, `M`, `x` or `y` of the wrong size, or an operator that changes shape.
+/// - [`SparseError::NonFiniteInput`] for non-finite initial or constraint vectors,
+///   or a non-finite or incomplete operator product.
 /// - [`SparseError::InvalidArgument`] for an empty `x`, a NaN `tol`, linearly dependent
 ///   constraints or initial vectors (SciPy's `ValueError`s), or a failed final eigensolve.
 /// - [`SparseError::Unsupported`] for constraints in the dense branch (SciPy's
@@ -43848,6 +43898,11 @@ pub fn lobpcg(
             message: format!("every initial vector must have length {n}"),
         });
     }
+    if x.iter().any(|column| !all_finite(column)) {
+        return Err(SparseError::NonFiniteInput {
+            message: "lobpcg initial vectors contain NaN or Inf".to_string(),
+        });
+    }
     for (name, op) in [("B", b), ("M", m)] {
         if let Some(op) = op
             && op.shape() != shape
@@ -43863,6 +43918,11 @@ pub fn lobpcg(
     {
         return Err(SparseError::IncompatibleShape {
             message: format!("every constraint vector must have length {n}"),
+        });
+    }
+    if y.is_some_and(|columns| columns.iter().any(|column| !all_finite(column))) {
+        return Err(SparseError::NonFiniteInput {
+            message: "lobpcg constraint vectors contain NaN or Inf".to_string(),
         });
     }
     if options.tol.is_some_and(f64::is_nan) {
@@ -53127,6 +53187,7 @@ mod gcrotmk_tests {
 mod lobpcg_tests {
     use super::*;
     use crate::interface::FunctionOperator;
+    use std::cell::Cell;
 
     fn diagonal(values: Vec<f64>) -> CsrMatrix {
         let n = values.len();
@@ -53173,6 +53234,231 @@ mod lobpcg_tests {
 
     fn laplacian_eigenvalue(n: usize, j: usize) -> f64 {
         2.0 - 2.0 * (j as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos()
+    }
+
+    #[test]
+    fn lobpcg_rejects_incomplete_and_nonfinite_products_in_every_operator_role() {
+        struct BadProduct {
+            diagonal: Vec<f64>,
+            fail_at: usize,
+            calls: Cell<usize>,
+            value: Option<f64>,
+        }
+
+        impl LinearOperator for BadProduct {
+            fn shape(&self) -> Shape2D {
+                Shape2D::new(self.diagonal.len(), self.diagonal.len())
+            }
+
+            fn matvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
+                self.calls.set(self.calls.get() + 1);
+                let fail = self.calls.get() == self.fail_at;
+                for i in 0..y.len() {
+                    if fail && i + 1 == y.len() {
+                        if let Some(value) = self.value {
+                            y[i] = value;
+                        }
+                    } else {
+                        y[i] = self.diagonal[i] * x[i];
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        for value in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            // n=3 exercises the dense fallback, including its later basis
+            // columns; n=12 exercises the iterative path and final Ritz pass.
+            for n in [3, 12] {
+                let a = diagonal((1..=n).map(|i| i as f64).collect());
+                let mut eigenvector = vec![0.0; n];
+                eigenvector[n - 1] = 1.0;
+                for role in ["A", "B"] {
+                    for fail_at in [1, 2] {
+                        let bad = BadProduct {
+                            diagonal: if role == "A" {
+                                (1..=n).map(|i| i as f64).collect()
+                            } else {
+                                vec![1.0; n]
+                            },
+                            fail_at,
+                            calls: Cell::new(0),
+                            value,
+                        };
+                        let (operator, mass): (&dyn LinearOperator, Option<&dyn LinearOperator>) =
+                            if role == "A" {
+                                (&bad, None)
+                            } else {
+                                (&a, Some(&bad))
+                            };
+                        let result = lobpcg(
+                            operator,
+                            std::slice::from_ref(&eigenvector),
+                            mass,
+                            None,
+                            None,
+                            LobpcgOptions::default(),
+                        );
+                        assert!(
+                            matches!(result, Err(SparseError::NonFiniteInput { .. })),
+                            "n={n}, role={role}, fail_at={fail_at}, value={value:?}: {result:?}"
+                        );
+                        assert_eq!(bad.calls.get(), fail_at, "stop at the invalid product");
+                    }
+                }
+            }
+
+            let n = 12;
+            let a = diagonal((1..=n).map(|i| i as f64).collect());
+            let bad = BadProduct {
+                diagonal: vec![1.0; n],
+                fail_at: 1,
+                calls: Cell::new(0),
+                value,
+            };
+            let result = lobpcg(
+                &a,
+                &start(n, 1),
+                None,
+                Some(&bad),
+                None,
+                LobpcgOptions::default(),
+            );
+            assert!(
+                matches!(result, Err(SparseError::NonFiniteInput { .. })),
+                "preconditioner value={value:?}: {result:?}"
+            );
+            assert_eq!(bad.calls.get(), 1, "the preconditioner must be exercised");
+        }
+    }
+
+    #[test]
+    fn lobpcg_materializes_checked_products_instead_of_ragged_dense_overrides() {
+        struct ProductsOnly {
+            diagonal: Vec<f64>,
+            calls: Cell<usize>,
+            dense_calls: Cell<usize>,
+        }
+
+        impl LinearOperator for ProductsOnly {
+            fn shape(&self) -> Shape2D {
+                Shape2D::new(self.diagonal.len(), self.diagonal.len())
+            }
+
+            fn matvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
+                self.calls.set(self.calls.get() + 1);
+                for i in 0..y.len() {
+                    y[i] = self.diagonal[i] * x[i];
+                }
+                Ok(())
+            }
+
+            fn to_dense(&self) -> SparseResult<Vec<Vec<f64>>> {
+                self.dense_calls.set(self.dense_calls.get() + 1);
+                // The operator's product is authoritative in both paths.
+                // Indexing this unchecked override used to panic.
+                Ok(vec![vec![]])
+            }
+        }
+
+        for n in [3, 12] {
+            let a = ProductsOnly {
+                diagonal: (1..=n).map(|i| i as f64).collect(),
+                calls: Cell::new(0),
+                dense_calls: Cell::new(0),
+            };
+            let b = ProductsOnly {
+                diagonal: vec![2.0; n],
+                calls: Cell::new(0),
+                dense_calls: Cell::new(0),
+            };
+            let mut eigenvector = vec![0.0; n];
+            eigenvector[n - 1] = 1.0;
+            let result = lobpcg(
+                &a,
+                &[eigenvector],
+                Some(&b),
+                None,
+                None,
+                LobpcgOptions::default(),
+            )
+            .expect("valid products must work without an opaque dense conversion");
+            assert!(result.converged);
+            assert_eq!(result.dense_fallback, n == 3);
+            assert!((result.eigenvalues[0] - n as f64 / 2.0).abs() < 1e-12);
+            assert!(result.residual_norms[0] < 1e-12);
+            assert!(a.calls.get() > 0 && b.calls.get() > 0);
+            assert_eq!(a.dense_calls.get(), 0);
+            assert_eq!(b.dense_calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn lobpcg_rejects_shape_changes_during_dense_and_iterative_products() {
+        struct ChangingShape {
+            n: usize,
+            changed: Cell<bool>,
+        }
+
+        impl LinearOperator for ChangingShape {
+            fn shape(&self) -> Shape2D {
+                let n = self.n + usize::from(self.changed.get());
+                Shape2D::new(n, n)
+            }
+
+            fn matvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
+                y.copy_from_slice(x);
+                self.changed.set(true);
+                Ok(())
+            }
+        }
+
+        for n in [3, 12] {
+            let a = ChangingShape {
+                n,
+                changed: Cell::new(false),
+            };
+            let result = lobpcg(&a, &start(n, 1), None, None, None, LobpcgOptions::default());
+            assert!(
+                matches!(result, Err(SparseError::IncompatibleShape { .. })),
+                "n={n}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lobpcg_rejects_nonfinite_start_and_constraint_vectors_before_products() {
+        let n = 12;
+        let a = FunctionOperator::new(Shape2D::new(n, n), |_: &[f64]| {
+            panic!("invalid vectors must be rejected before invoking the operator")
+        });
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut invalid = vec![1.0; n];
+            invalid[n - 1] = value;
+            let result = lobpcg(
+                &a,
+                std::slice::from_ref(&invalid),
+                None,
+                None,
+                None,
+                LobpcgOptions::default(),
+            );
+            assert!(matches!(result, Err(SparseError::NonFiniteInput { .. })));
+            let result = lobpcg(
+                &a,
+                &start(n, 1),
+                None,
+                None,
+                Some(&[invalid]),
+                LobpcgOptions::default(),
+            );
+            assert!(matches!(result, Err(SparseError::NonFiniteInput { .. })));
+        }
     }
 
     #[test]
