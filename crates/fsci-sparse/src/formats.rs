@@ -1683,16 +1683,57 @@ impl BsrMatrix {
         indptr: Vec<usize>,
         canonicalize: bool,
     ) -> SparseResult<Self> {
-        let canonical =
-            validate_bsr_components(shape, block_shape, &data, &indices, &indptr, canonicalize)?;
-        Ok(Self {
+        let canonical = validate_bsr_components(shape, block_shape, &data, &indices, &indptr)?;
+        let mut matrix = Self {
             shape,
             block_shape,
             data,
             indices,
             indptr,
             canonical,
-        })
+        };
+        if canonicalize && !(canonical.sorted_indices && canonical.deduplicated) {
+            matrix.canonicalize_blocks();
+        }
+        Ok(matrix)
+    }
+
+    /// Merge only blocks at the same block column within a row. Moving the
+    /// first block verbatim retains signed zeros and payloads in unique blocks.
+    fn canonicalize_blocks(&mut self) {
+        use std::collections::btree_map::Entry;
+
+        let mut entries = std::mem::take(&mut self.indices)
+            .into_iter()
+            .zip(std::mem::take(&mut self.data));
+        self.indices.reserve(entries.len());
+        self.data.reserve(entries.len());
+        let mut old_start = 0;
+        for end in &mut self.indptr[1..] {
+            let mut row = BTreeMap::<usize, Vec<f64>>::new();
+            for (column, block) in entries.by_ref().take(*end - old_start) {
+                match row.entry(column) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(block);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        for (sum, value) in slot.get_mut().iter_mut().zip(block) {
+                            *sum += value;
+                        }
+                    }
+                }
+            }
+            old_start = *end;
+            for (column, block) in row {
+                self.indices.push(column);
+                self.data.push(block);
+            }
+            *end = self.indices.len();
+        }
+        self.canonical = CanonicalMeta {
+            sorted_indices: true,
+            deduplicated: true,
+        };
     }
 
     pub fn from_triplets(
@@ -3095,7 +3136,6 @@ fn validate_bsr_components(
     data: &[Vec<f64>],
     indices: &[usize],
     indptr: &[usize],
-    canonicalize: bool,
 ) -> SparseResult<CanonicalMeta> {
     let (block_rows, block_cols, block_area) = validate_bsr_block_shape(shape, block_shape)?;
     if data.len() != indices.len() {
@@ -3110,7 +3150,7 @@ fn validate_bsr_components(
             });
         }
     }
-    if indptr.len() != block_rows + 1 {
+    if indptr.len().checked_sub(1) != Some(block_rows) {
         return Err(SparseError::InvalidShape {
             message: "BSR indptr length must be block_rows + 1".to_string(),
         });
@@ -3138,8 +3178,8 @@ fn validate_bsr_components(
 
     let (sorted, deduplicated) = detect_canonical(indptr, indices);
     Ok(CanonicalMeta {
-        sorted_indices: canonicalize || sorted,
-        deduplicated: canonicalize || deduplicated,
+        sorted_indices: sorted,
+        deduplicated,
     })
 }
 
@@ -3294,6 +3334,45 @@ fn mode_label(mode: RuntimeMode) -> &'static str {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn bsr_canonicalization_preserves_explicit_blocks_and_block_lane_order() {
+        let blocks = vec![
+            vec![1e16, 1.0, 3.0, 4.0],
+            vec![-0.0, 6.0, 7.0, 8.0],
+            vec![-1e16, -1.0, -3.0, -4.0],
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![2.0, 3.0, 4.0, 5.0],
+            vec![-2.0, -3.0, -4.0, -5.0],
+        ];
+        let columns = vec![2, 0, 2, 2, 1, 1];
+        for canonicalize in [false, true] {
+            let matrix = BsrMatrix::from_components(
+                Shape2D::new(6, 6),
+                Shape2D::new(2, 2),
+                blocks.clone(),
+                columns.clone(),
+                vec![0, 0, 6, 6],
+                canonicalize,
+            )
+            .unwrap();
+            if canonicalize {
+                assert_eq!(matrix.indptr(), &[0, 0, 3, 3]);
+                assert_eq!(matrix.indices(), &[0, 1, 2]);
+                assert_eq!(matrix.data()[0][0].to_bits(), (-0.0_f64).to_bits());
+                assert_eq!(matrix.data()[0], blocks[1]);
+                assert_eq!(matrix.data()[1], vec![0.0; 4]);
+                assert_eq!(matrix.data()[2], vec![1.0, 0.0, 0.0, 0.0]);
+            } else {
+                assert_eq!(matrix.indptr(), &[0, 0, 6, 6]);
+                assert_eq!(matrix.indices(), columns.as_slice());
+                assert_eq!(matrix.data(), blocks.as_slice());
+            }
+            assert_eq!(matrix.canonical_meta().sorted_indices, canonicalize);
+            assert_eq!(matrix.canonical_meta().deduplicated, canonicalize);
+            assert_eq!(matrix.get(2, 4).unwrap(), 1.0);
+        }
+    }
 
     #[test]
     fn compressed_lookup_sums_duplicates_and_preserves_storage_order() {

@@ -284,8 +284,7 @@ impl LeastSquaresMatrix {
 
     /// Normalize CSR rows by sorting column indices and summing duplicates.
     /// Already sorted, duplicate-free input is retained without copying. The
-    /// actual indices are checked, because callers can construct CSR storage
-    /// whose metadata claims it is canonical without reordering its entries.
+    /// actual indices are checked so raw CSR storage is normalized as well.
     pub fn from_sparse(matrix: CsrMatrix) -> SparseResult<Self> {
         let ordered = (0..matrix.shape().rows).all(|row| {
             matrix.indices()[matrix.indptr()[row]..matrix.indptr()[row + 1]]
@@ -755,15 +754,16 @@ mod tests {
     }
 
     #[test]
-    fn sparse_constructor_sums_duplicates_even_when_metadata_claims_canonical() {
+    fn sparse_constructor_sums_duplicates_from_raw_storage() {
         let input = CsrMatrix::from_components(
             Shape2D::new(2, 3),
             vec![2.0, 3.0, -1.0, 4.0],
             vec![2, 0, 2, 1],
             vec![0, 3, 4],
-            true,
+            false,
         )
         .unwrap();
+        assert_eq!(input.nnz(), 4);
         let matrix = LeastSquaresMatrix::from_sparse(input).unwrap();
         assert_eq!(matrix.as_sparse().unwrap().nnz(), 3);
         assert_eq!(
