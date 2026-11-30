@@ -15950,16 +15950,14 @@ impl NegBinomial {
         Self { n, p }
     }
 
-    fn log_mass(&self, k: f64, lg_n: f64, n_log_p: f64, log_q: f64) -> f64 {
+    fn log_mass(&self, k: f64, lg_n: Option<f64>, n_log_p: f64, log_q: f64) -> f64 {
         if k == 0.0 {
             return n_log_p;
         }
-        if self.p == 1.0 {
-            return f64::NEG_INFINITY;
-        }
         let r = self.n;
         if k.max(r) < 1e6 {
-            let log_comb = ln_gamma(k + r) - ln_gamma(k + 1.0) - lg_n;
+            let log_shape = lg_n.unwrap_or_else(|| ln_gamma(r));
+            let log_comb = ln_gamma(k + r) - ln_gamma(k + 1.0) - log_shape;
             return log_comb + n_log_p + k * log_q;
         }
 
@@ -16016,166 +16014,157 @@ impl NegBinomial {
     /// loop and uses the same log-mass evaluation as scalar `pmf`.
     #[must_use]
     pub fn pmf_many(&self, ks: &[u64]) -> Vec<f64> {
-        let lg_n = ln_gamma(self.n);
+        if self.p == 1.0 {
+            return ks
+                .iter()
+                .map(|&k| if k == 0 { 1.0 } else { 0.0 })
+                .collect();
+        }
+        let lg_n = (self.n < 1e6).then(|| ln_gamma(self.n));
         let n_ln_p = self.n * self.p.ln();
         let log_q = (-self.p).ln_1p();
         par_discrete_map(ks, |k| self.log_mass(k as f64, lg_n, n_ln_p, log_q).exp())
     }
 
-    /// Cumulative distribution at many points via a mode-anchored pmf recurrence + prefix sum
-    /// (O(max_k) cheap mults) instead of a per-point regularized incomplete beta. Anchoring at the
-    /// mode (pmf via lnΓ once) avoids the pmf(0)=p^n underflow for large n. Matches
-    /// scipy.stats.nbinom.cdf to ~1e-13 in the bulk; deep left tail (<~1e-15) underflows to 0.
-    #[must_use]
-    pub fn cdf_many(&self, ks: &[u64]) -> Vec<f64> {
-        if ks.is_empty() {
-            return Vec::new();
-        }
-        let n = self.n;
-        let p = self.p;
-        if p >= 1.0 {
-            return ks.iter().map(|_| 1.0).collect();
-        }
-        let max_k = *ks.iter().max().unwrap() as usize;
-        let ln_p = p.ln();
-        let ln_1mp = (-p).ln_1p();
-        let mode = (if n > 1.0 {
-            ((n - 1.0) * (1.0 - p) / p) as usize
-        } else {
-            0
-        })
-        .min(max_k);
-        let mut pmf = vec![0.0f64; max_k + 1];
-        pmf[mode] = self
-            .log_mass(mode as f64, ln_gamma(n), n * ln_p, ln_1mp)
-            .exp();
-        for k in (mode + 1)..=max_k {
-            pmf[k] = pmf[k - 1] * ((k as f64 + n - 1.0) / k as f64) * (1.0 - p);
-        }
-        for k in (0..mode).rev() {
-            pmf[k] = pmf[k + 1] * (k as f64 + 1.0) / ((k as f64 + n) * (1.0 - p));
-        }
-        let mut acc = 0.0;
-        let mut cdf = vec![0.0f64; max_k + 1];
-        for k in 0..=max_k {
-            acc += pmf[k];
-            cdf[k] = acc.min(1.0);
-        }
-        ks.iter().map(|&k| cdf[k as usize]).collect()
+    // Bound the recurrence workspace in proportion to useful work. One f64
+    // table occupies at most 8 MiB, including for a single u64::MAX outlier.
+    fn table_limit(query_count: usize) -> usize {
+        query_count.saturating_mul(8).clamp(64, 1 << 20) - 1
     }
 
-    /// Survival function P(X>k) at many points via a mode-anchored recurrence + suffix sum. The
-    /// table extends ~12σ past the mean so the upper tail is captured when max_k is small.
-    /// Tail-accurate; matches scipy.stats.nbinom.sf to ~1e-13 in the bulk.
-    #[must_use]
-    pub fn sf_many(&self, ks: &[u64]) -> Vec<f64> {
-        if ks.is_empty() {
-            return Vec::new();
+    fn probability_at_count(&self, k: u64, survival: bool) -> f64 {
+        if self.p == 1.0 {
+            return if survival { 0.0 } else { 1.0 };
         }
-        let n = self.n;
-        let p = self.p;
-        if p >= 1.0 {
-            return ks.iter().map(|_| 0.0).collect();
+        let b = k as f64 + 1.0;
+        if self.n == 1.0 {
+            // The geometric tail stays accurate even when 1-p rounds to one.
+            let log_tail = b * (-self.p).ln_1p();
+            return if survival {
+                log_tail.exp()
+            } else {
+                -log_tail.exp_m1()
+            };
         }
-        let max_k = *ks.iter().max().unwrap() as usize;
-        let ln_p = p.ln();
-        let ln_1mp = (-p).ln_1p();
-        let mean = n * (1.0 - p) / p;
-        let std = (n * (1.0 - p)).sqrt() / p;
-        let k_hi = max_k.max((mean + 12.0 * std + 12.0) as usize);
-        let mode = (if n > 1.0 {
-            ((n - 1.0) * (1.0 - p) / p) as usize
+        if survival {
+            unwrap_special_scalar(fsci_special::betaincc_scalar(
+                self.n,
+                b,
+                self.p,
+                active_stats_mode(),
+            ))
         } else {
-            0
-        })
-        .min(k_hi);
-        let mut pmf = vec![0.0f64; k_hi + 1];
-        pmf[mode] = self
-            .log_mass(mode as f64, ln_gamma(n), n * ln_p, ln_1mp)
+            regularized_incomplete_beta(self.n, b, self.p)
+        }
+    }
+
+    fn probability_table(&self, last: usize, survival: bool) -> Vec<f64> {
+        let mode = self.mode().min(last as f64) as usize;
+        let q = 1.0 - self.p;
+        let mut table = vec![0.0; last + 1];
+        table[mode] = self
+            .log_mass(
+                mode as f64,
+                None,
+                self.n * self.p.ln(),
+                (-self.p).ln_1p(),
+            )
             .exp();
-        for k in (mode + 1)..=k_hi {
-            pmf[k] = pmf[k - 1] * ((k as f64 + n - 1.0) / k as f64) * (1.0 - p);
+        for k in mode + 1..=last {
+            table[k] = table[k - 1] * (((k - 1) as f64 + self.n) / k as f64) * q;
         }
         for k in (0..mode).rev() {
-            pmf[k] = pmf[k + 1] * (k as f64 + 1.0) / ((k as f64 + n) * (1.0 - p));
+            table[k] = table[k + 1] * (k as f64 + 1.0) / ((k as f64 + self.n) * q);
         }
-        let mut suf = vec![0.0f64; k_hi + 2];
-        for k in (0..k_hi).rev() {
-            suf[k] = suf[k + 1] + pmf[k + 1];
+        if survival {
+            // P(X>last) is generally nonzero. Write P(X>k) before adding
+            // P(X=k) so the backward recurrence is strict at every index.
+            let mut tail = self.probability_at_count(last as u64, true);
+            for mass in table.iter_mut().rev() {
+                let next = tail + *mass;
+                *mass = tail.clamp(0.0, 1.0);
+                tail = next;
+            }
+        } else {
+            let mut sum = 0.0;
+            for mass in &mut table {
+                sum += *mass;
+                *mass = sum.min(1.0);
+            }
         }
+        table
+    }
+
+    fn probabilities_many(&self, ks: &[u64], survival: bool) -> Vec<f64> {
+        if self.p == 1.0 {
+            return vec![if survival { 0.0 } else { 1.0 }; ks.len()];
+        }
+        let limit = Self::table_limit(ks.len()) as u64;
+        let table = ks
+            .iter()
+            .copied()
+            .filter(|&k| k <= limit)
+            .max()
+            .map(|k| self.probability_table(k as usize, survival))
+            .unwrap_or_default();
         ks.iter()
-            .map(|&k| suf[(k as usize).min(k_hi)].clamp(0.0, 1.0))
+            .map(|&k| {
+                if k < table.len() as u64 {
+                    table[k as usize]
+                } else {
+                    self.probability_at_count(k, survival)
+                }
+            })
             .collect()
     }
 
-    /// Inverse cdf at many probabilities: cdf table (mode-anchored recurrence + prefix sum, extended
-    /// ~15σ past the mean) + binary search, with a guarded scalar-cdf disambiguation near cdf steps
-    /// so it equals the scalar `ppf`. Quantiles past the table fall back to the scalar `ppf`.
+    /// Cumulative probabilities from a shared PMF recurrence for dense count
+    /// queries, with direct evaluation for counts beyond the table.
+    #[must_use]
+    pub fn cdf_many(&self, ks: &[u64]) -> Vec<f64> {
+        self.probabilities_many(ks, false)
+    }
+
+    /// Strict upper-tail probabilities, anchored at the survival probability
+    /// of the largest tabulated count.
+    #[must_use]
+    pub fn sf_many(&self, ks: &[u64]) -> Vec<f64> {
+        self.probabilities_many(ks, true)
+    }
+
+    /// Invert a bounded CDF table and use scalar quantiles outside its range.
     #[must_use]
     pub fn ppf_many(&self, qs: &[f64]) -> Vec<f64> {
         if qs.is_empty() {
             return Vec::new();
         }
-        let n = self.n;
-        let p = self.p;
-        if p >= 1.0 {
-            return qs
-                .iter()
-                .map(|&q| if q <= 0.0 { -1.0 } else { 0.0 })
-                .collect();
-        }
-        let ln_p = p.ln();
-        let ln_1mp = (-p).ln_1p();
-        let mean = n * (1.0 - p) / p;
-        let std = (n * (1.0 - p)).sqrt() / p;
-        let k_hi = (mean + 15.0 * std + 15.0) as usize;
-        let mode = (if n > 1.0 {
-            ((n - 1.0) * (1.0 - p) / p) as usize
+        let high = self.mean() + 15.0 * (self.n * (1.0 - self.p)).sqrt() / self.p + 15.0;
+        let limit = Self::table_limit(qs.len());
+        let cdf = if self.p < 1.0 && high <= limit as f64 {
+            self.probability_table(high as usize, false)
         } else {
-            0
-        })
-        .min(k_hi);
-        let mut pmf = vec![0.0f64; k_hi + 1];
-        pmf[mode] = self
-            .log_mass(mode as f64, ln_gamma(n), n * ln_p, ln_1mp)
-            .exp();
-        for k in (mode + 1)..=k_hi {
-            pmf[k] = pmf[k - 1] * ((k as f64 + n - 1.0) / k as f64) * (1.0 - p);
-        }
-        for k in (0..mode).rev() {
-            pmf[k] = pmf[k + 1] * (k as f64 + 1.0) / ((k as f64 + n) * (1.0 - p));
-        }
-        let mut acc = 0.0;
-        let mut cdf = vec![0.0f64; k_hi + 1];
-        for k in 0..=k_hi {
-            acc += pmf[k];
-            cdf[k] = acc.min(1.0);
-        }
-        // Independent per-quantile `partition_point` + boundary refinement into the shared CDF table,
-        // so fan across cores for large `qs` via the order-preserving `par_continuous_map_min` —
-        // BYTE-IDENTICAL (same index per quantile, tail overflow → scalar `ppf`, same order). Below
-        // 800k use the direct serial map. Shares `DISCRETE_PPF_MANY_FORCE_SERIAL`.
-        let cdf_ref = &cdf;
-        let this = self;
-        let eval = move |q: f64| -> f64 {
-            if q <= 0.0 {
-                return -1.0;
+            Vec::new()
+        };
+        let eval = |q: f64| {
+            if !(q > 0.0 && q < 1.0) {
+                return self.ppf(q);
             }
-            if q >= 1.0 {
-                return f64::INFINITY;
+            if self.p == 1.0 {
+                return 0.0;
             }
-            let idx = cdf_ref.partition_point(|&c| c < q);
-            if idx > k_hi {
-                return this.ppf(q);
+            let mut k = cdf.partition_point(|&c| c < q);
+            if k == cdf.len() {
+                return self.ppf(q);
             }
-            let mut k = idx;
-            let near = (k > 0 && q - cdf_ref[k - 1] < 1e-11) || (cdf_ref[k] - q < 1e-11);
-            if near {
-                while k > 0 && this.cdf((k - 1) as i64) >= q {
+            if (k > 0 && q - cdf[k - 1] < 1e-11) || cdf[k] - q < 1e-11 {
+                while k > 0 && self.cdf((k - 1) as i64) >= q {
                     k -= 1;
                 }
-                while k < k_hi && this.cdf(k as i64) < q {
+                while self.cdf(k as i64) < q {
                     k += 1;
+                    if k == cdf.len() {
+                        return self.ppf(q);
+                    }
                 }
             }
             k as f64
@@ -16262,37 +16251,72 @@ impl DiscreteDistribution for NegBinomial {
 
     fn cdf(&self, k: i64) -> f64 {
         let Ok(k) = u64::try_from(k) else { return 0.0 };
-        // Closed form P(X<=k) = I_p(n, k+1), matching scipy's nbdtr. O(1) vs the
-        // old O(k) pmf summation. frankenscipy-7kq9d
-        regularized_incomplete_beta(self.n, k as f64 + 1.0, self.p)
+        self.probability_at_count(k, false)
+    }
+    fn ppf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return -1.0;
+        }
+        if q == 1.0 {
+            return f64::INFINITY;
+        }
+        if self.p == 1.0 {
+            return 0.0;
+        }
+        if self.n == 1.0 {
+            // P(X <= k) >= q exactly when (k+1) log(1-p) <= log(1-q).
+            // Beyond the consecutive-integer range, return the rounded
+            // analytic quantile without narrowing the index to i64.
+            let trials = (-q).ln_1p() / (-self.p).ln_1p();
+            if trials >= (1_u64 << 53) as f64 {
+                return trials.ceil() - 1.0;
+            }
+        }
+        smallest_integer_where(0.0, self.mean(), |k| self.cdf(k) >= q)
     }
     fn logpmf(&self, k: i64) -> f64 {
         if k < 0 {
             return f64::NEG_INFINITY;
         }
-        self.log_mass(
-            k as f64,
-            ln_gamma(self.n),
-            self.n * self.p.ln(),
-            (-self.p).ln_1p(),
-        )
+        if self.p == 1.0 {
+            return if k == 0 { 0.0 } else { f64::NEG_INFINITY };
+        }
+        self.log_mass(k as f64, None, self.n * self.p.ln(), (-self.p).ln_1p())
     }
 
     fn sf(&self, k: i64) -> f64 {
         let Ok(k) = u64::try_from(k) else { return 1.0 };
-        // P(X>k) = I_{1-p}(k+1, n); direct so the right tail does not collapse
-        // like the default 1-cdf. frankenscipy-r4933
-        regularized_incomplete_beta(k as f64 + 1.0, self.n, 1.0 - self.p)
+        self.probability_at_count(k, true)
     }
     fn logcdf(&self, k: i64) -> f64 {
         let Ok(k) = u64::try_from(k) else {
             return f64::NEG_INFINITY;
         };
+        if self.p == 1.0 {
+            return 0.0;
+        }
+        if self.n == 1.0 {
+            let log_tail = (k as f64 + 1.0) * (-self.p).ln_1p();
+            return if log_tail < -std::f64::consts::LN_2 {
+                (-log_tail.exp()).ln_1p()
+            } else {
+                (-log_tail.exp_m1()).ln()
+            };
+        }
         // log P(X<=k) = log I_p(n, k+1); finite in the left tail. frankenscipy-r4933
         fsci_special::log_betainc_scalar(self.n, k as f64 + 1.0, self.p)
     }
     fn logsf(&self, k: i64) -> f64 {
         let Ok(k) = u64::try_from(k) else { return 0.0 };
+        if self.p == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        if self.n == 1.0 {
+            return (k as f64 + 1.0) * (-self.p).ln_1p();
+        }
         // log P(X>k) = log I_{1-p}(k+1, n); finite in the right tail. frankenscipy-r4933
         fsci_special::log_betainc_scalar(k as f64 + 1.0, self.n, 1.0 - self.p)
     }
@@ -88349,6 +88373,61 @@ mod tests {
         assert_eq!(d_samples.len(), 10);
         let fitted_trait = Geometric::try_fit(&signed_variates(samples.clone()));
         assert!(fitted_trait.is_ok());
+    }
+
+    #[test]
+    fn negbinomial_batch_probabilities_cover_the_last_count_and_u64_outliers() {
+        let nb = NegBinomial::new(1.0, 0.5);
+        let ks = [50, 0, u64::MAX, 49, 50];
+        let cdf = nb.cdf_many(&ks);
+        let sf = nb.sf_many(&ks);
+        for (i, &k) in ks.iter().enumerate() {
+            let tail = if k == u64::MAX {
+                0.0
+            } else {
+                0.5_f64.powi(k as i32 + 1)
+            };
+            assert!((sf[i] - tail).abs() <= 2e-14 * tail, "k={k}");
+            assert!((cdf[i] - (1.0 - tail)).abs() <= 2e-14, "k={k}");
+        }
+
+        // With p=2^-64, k=u64::MAX has a nontrivial geometric tail.
+        // Evaluating 1-p first would round to 1; narrowing to i64 would
+        // place k below the distribution's support.
+        let wide = NegBinomial::new(1.0, 2.0_f64.powi(-64));
+        let ks = [0, u64::MAX, 0];
+        let sf = wide.sf_many(&ks);
+        let cdf = wide.cdf_many(&ks);
+        assert!((sf[1] - (-1.0_f64).exp()).abs() < 2e-15);
+        assert!((cdf[1] + (-1.0_f64).exp() - 1.0).abs() < 2e-15);
+        assert!((cdf[0] / wide.p - 1.0).abs() < 1e-14);
+        assert_eq!(cdf[2], cdf[0]);
+        assert_eq!(wide.logsf(i64::MAX), -0.5);
+        assert!((wide.logcdf(i64::MAX) - (-(-0.5_f64).exp_m1()).ln()).abs() < 1e-15);
+        assert!((nb.logcdf(99) / -2.0_f64.powi(-100) - 1.0).abs() < 1e-13);
+    }
+
+    #[test]
+    fn negbinomial_batch_quantiles_cover_steps_boundaries_and_wide_means() {
+        let qs = [0.5, 0.5_f64.next_up(), 0.75, 0.0, 1.0, -0.1, 1.1, f64::NAN];
+        for nb in [NegBinomial::new(1.0, 0.5), NegBinomial::new(3.0, 1.0)] {
+            let values = nb.ppf_many(&qs);
+            for (&q, &actual) in qs.iter().zip(&values) {
+                let expected = nb.ppf(q);
+                assert!(actual == expected || (actual.is_nan() && expected.is_nan()));
+            }
+            if nb.p == 0.5 {
+                assert_eq!(&values[..3], &[0.0, 1.0, 1.0]);
+            } else {
+                assert_eq!(&values[..3], &[0.0, 0.0, 0.0]);
+            }
+        }
+        let wide = NegBinomial::new(1.0, 2.0_f64.powi(-64));
+        let median = wide.ppf_many(&[0.5])[0];
+        let expected = std::f64::consts::LN_2 * 2.0_f64.powi(64);
+        assert!(median.is_finite() && median > i64::MAX as f64);
+        assert!((median / expected - 1.0).abs() <= 2.0 * f64::EPSILON);
+        assert_eq!(median, wide.ppf(0.5));
     }
 
     #[test]

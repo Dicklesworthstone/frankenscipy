@@ -91,6 +91,13 @@ fn real_negative_binomial_mle_profiles_shape_and_handles_poisson_limits() {
         ));
     }
     assert_eq!(NegBinomial::fit(&[0, 0]).unwrap().p, 1.0);
+    for shape in [0.5, f64::MAX, f64::INFINITY] {
+        let point_mass = NegBinomial::new(shape, 1.0);
+        assert_eq!(point_mass.pmf(0), 1.0);
+        assert_eq!(point_mass.logpmf(0), 0.0);
+        assert_eq!(point_mass.logpmf(1), f64::NEG_INFINITY);
+        assert_eq!(point_mass.pmf_many(&[0, 1, u64::MAX]), [1.0, 0.0, 0.0]);
+    }
     assert!(NegBinomial::try_fit(&[-1, 2]).is_err());
     assert!(NegBinomial::try_fit(&[]).is_err());
     assert_eq!(NegBinomial::fit_moments(&[1, 2, 3]).unwrap().n, 1.0);
