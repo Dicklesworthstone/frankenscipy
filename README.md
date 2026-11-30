@@ -1430,6 +1430,13 @@ These fits report `FitError::NonConvergent` for an unbounded likelihood or an
 unattained boundary maximum instead of returning a moment estimate. Both use
 stable log densities, including near-normal shapes and tail observations.
 
+`Kappa4::try_fit` estimates both shape parameters with location fixed at zero
+and scale fixed at one, using multiple support-aware likelihood starts. A
+successful result is a finite local likelihood maximum; the unrestricted family
+can also have an unbounded likelihood at a moving singular endpoint. Invalid,
+constant, or boundary-chasing samples return typed errors. Its `logpdf` remains
+stable at zero and near-zero shapes, in extreme tails, and at support endpoints.
+
 `ExponNorm::try_fit` estimates its positive shape with location fixed at zero
 and scale fixed at one, comparing multiple likelihood basins with the normal
 boundary. An unbounded likelihood or a maximum that exists only at an excluded

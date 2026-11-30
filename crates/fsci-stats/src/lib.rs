@@ -33140,88 +33140,28 @@ impl ContinuousDistribution for Argus {
 
 impl ContinuousDistribution for Kappa4 {
     fn pdf(&self, x: f64) -> f64 {
-        if x.is_nan() {
-            return f64::NAN;
-        }
-
-        let (h, k) = self.normalized_shapes();
-        let (lower, upper) = self.support();
-        if x < lower || x > upper {
-            return 0.0;
-        }
-
-        if h != 0.0 && k != 0.0 {
-            let base = 1.0 - k * x;
-            if base < 0.0 {
-                return 0.0;
-            }
-            let transformed = base.powf(1.0 / k);
-            let inner = 1.0 - h * transformed;
-            if inner < 0.0 {
-                return 0.0;
-            }
-            base.powf(1.0 / k - 1.0) * inner.powf(1.0 / h - 1.0)
-        } else if h == 0.0 && k != 0.0 {
-            let base = 1.0 - k * x;
-            if base < 0.0 {
-                return 0.0;
-            }
-            let transformed = base.powf(1.0 / k);
-            base.powf(1.0 / k - 1.0) * (-transformed).exp()
-        } else if h != 0.0 {
-            let exp_neg_x = (-x).exp();
-            let inner = 1.0 - h * exp_neg_x;
-            if inner < 0.0 {
-                return 0.0;
-            }
-            exp_neg_x * inner.powf(1.0 / h - 1.0)
-        } else {
-            let exp_neg_x = (-x).exp();
-            (-x - exp_neg_x).exp()
-        }
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        if x.is_nan() {
-            return f64::NAN;
-        }
-        let (h, k) = self.normalized_shapes();
-        let (lower, upper) = self.support();
-        if x < lower || x > upper {
-            return f64::NEG_INFINITY;
-        }
-        // Branch-by-branch log of pdf so the tail stays finite where pdf -> 0.
-        // The default logpdf = ln(pdf) returned -inf once pdf underflowed, e.g.
-        // kappa4(0,0) (Gumbel) logpdf(1e4) = -1e4 vs scipy, where pdf(1e4)=0.
-        if h != 0.0 && k != 0.0 {
-            let base = 1.0 - k * x;
-            if base <= 0.0 {
-                return f64::NEG_INFINITY;
-            }
-            let transformed = base.powf(1.0 / k);
-            let inner = 1.0 - h * transformed;
-            if inner <= 0.0 {
-                return f64::NEG_INFINITY;
-            }
-            (1.0 / k - 1.0) * base.ln() + (1.0 / h - 1.0) * inner.ln()
-        } else if h == 0.0 && k != 0.0 {
-            let base = 1.0 - k * x;
-            if base <= 0.0 {
-                return f64::NEG_INFINITY;
-            }
-            let transformed = base.powf(1.0 / k);
-            (1.0 / k - 1.0) * base.ln() - transformed
-        } else if h != 0.0 {
-            let exp_neg_x = (-x).exp();
-            let inner = 1.0 - h * exp_neg_x;
-            if inner <= 0.0 {
-                return f64::NEG_INFINITY;
-            }
-            -x + (1.0 / h - 1.0) * inner.ln()
-        } else {
-            // h == 0 && k == 0: Gumbel. pdf = exp(-x - exp(-x)).
-            -x - (-x).exp()
-        }
+        mle::kappa4_log_density(self.h, self.k, x)
+    }
+
+    fn fit(data: &[f64]) -> Self {
+        Self::try_fit(data).unwrap_or(Self {
+            h: f64::NAN,
+            k: f64::NAN,
+        })
+    }
+
+    /// Fit both shapes with location zero and scale one, using multiple
+    /// support-aware starts. A successful fit is a finite local likelihood
+    /// maximum, as with SciPy's local optimizer; the unrestricted Kappa4
+    /// family also admits unbounded likelihoods at singular support endpoints.
+    /// Boundary-chasing, constant or invalid samples return a typed error.
+    /// For explicit shape bounds or fixed shapes use [`fit_mle`].
+    fn try_fit(data: &[f64]) -> Result<Self, FitError> {
+        mle::kappa4_mle(data)
     }
 
     fn cdf(&self, x: f64) -> f64 {

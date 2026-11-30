@@ -152,6 +152,7 @@ jobs:
               cargo test --locked -p fsci-stats --lib doublegamma_ -- --nocapture
               cargo test --locked -p fsci-stats --lib gennorm_fit -- --nocapture
               cargo test --locked -p fsci-stats --lib gen_gamma_fit -- --nocapture
+              cargo test --locked -p fsci-stats --lib kappa4 -- --nocapture
               cargo test --locked -p fsci-stats --lib generalized_exponential_fit_is_at_least_as_good_as_scipy -- --nocapture
               cargo test --locked -p fsci-stats --lib noncentral_f_fit_is_at_least_as_good_as_scipy -- --nocapture
               cargo test --locked -p fsci-stats --lib try_fit_folded_normal -- --nocapture

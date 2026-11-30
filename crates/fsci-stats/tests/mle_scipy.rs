@@ -11,11 +11,12 @@ use fsci_runtime::RuntimeMode;
 use fsci_stats::{
     Alpha, Argus, BetaDist, Burr3, Burr12, CensoredData, Chi, ChiSquared, ContinuousDistribution,
     CrystalBall, DiscreteDistribution, ExponPow, ExponWeibull, FDistribution, FitError,
-    FoldedCauchy, GammaDist, JohnsonSU, Kappa3, Landau, LocationScale, LogSeries, Lognormal,
-    Mielke, MleOptions, MleParameter, MleResult, Nakagami, NormInvGauss, Normal, RDist, RandInt,
-    Rice, SkewCauchy, StatsError, StudentT, Trapezoid, TruncNormal, TruncPareto, TruncWeibullMin,
-    VonMises, VonmisesLine, Weibull, Zipfian, fit_mle, fit_mle_censored, fit_mle_location_scale,
-    fit_mle_location_scale_censored, with_hardened_stats_caps, with_stats_runtime_mode,
+    FoldedCauchy, GammaDist, JohnsonSU, Kappa3, Kappa4, Landau, LocationScale, LogSeries,
+    Lognormal, Mielke, MleOptions, MleParameter, MleResult, Nakagami, NormInvGauss, Normal, RDist,
+    RandInt, Rice, SkewCauchy, StatsError, StudentT, Trapezoid, TruncNormal, TruncPareto,
+    TruncWeibullMin, VonMises, VonmisesLine, Weibull, Zipfian, fit_mle, fit_mle_censored,
+    fit_mle_location_scale, fit_mle_location_scale_censored, with_hardened_stats_caps,
+    with_stats_runtime_mode,
 };
 use fsci_stats::{
     Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenGamma, GenHalfLogistic,
@@ -5896,11 +5897,13 @@ if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
     assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
 name = sys.argv[1]
 dist = getattr(stats, name)
-shapes = ([(0.8, 1.3), (1.5, -0.9), (7.0, 2.0)] if name == 'nct'
-          else [(-1.5,), (0.5,), (1.0,)])
+shapes = {'nct': [(0.8, 1.3), (1.5, -0.9), (7.0, 2.0)],
+          'pearson3': [(-1.5,), (0.5,), (1.0,)],
+          'kappa4': [(-1., 0.2), (0., -0.2), (0.5, 0.3)]}[name]
 for index, shape in enumerate(shapes):
     data = dist.rvs(*shape, size=2000, random_state=np.random.default_rng(20261129 + index))
     starts = ([(1., 0.), (5., 1.), shape] if name == 'nct'
+              else [(-1., 0.), (0., 0.), (0.5, 0.), shape] if name == 'kappa4'
               else [(-1.,), (0.5,), (1.,), shape])
     fits = [dist.fit(data, *start, floc=0., fscale=1.) for start in starts]
     nll = lambda parameters: -np.sum(dist.logpdf(data, *parameters[:-2], loc=0., scale=1.))
@@ -5933,7 +5936,7 @@ for index, shape in enumerate(shapes):
         let index: usize = fields[0].parse().unwrap();
         let count: usize = fields[1].parse().unwrap();
         assert_eq!(fields.len(), count + 3);
-        assert_eq!(count, if family == "nct" { 2 } else { 1 });
+        assert_eq!(count, if family == "pearson3" { 1 } else { 2 });
         let parameters: Vec<f64> = fields[2..2 + count]
             .iter()
             .map(|field| field.parse().unwrap())
@@ -5960,6 +5963,13 @@ for index, shape in enumerate(shapes):
                         vec![fitted.df, fitted.nc],
                         likelihood(&fitted, &data),
                         likelihood(&NoncentralT::new(parameters[0], parameters[1]), &data),
+                    )
+                } else if family == "kappa4" {
+                    let fitted = Kappa4::try_fit(&data).expect("finite local Kappa4 MLE");
+                    (
+                        vec![fitted.h, fitted.k],
+                        likelihood(&fitted, &data),
+                        likelihood(&Kappa4::new(parameters[0], parameters[1]), &data),
                     )
                 } else {
                     let fitted = Pearson3::try_fit(&data).expect("Pearson III MLE");
@@ -6056,4 +6066,57 @@ fn noncentral_t_mle_matches_live_scipy() {
 #[test]
 fn pearson3_mle_matches_live_scipy() {
     remaining_shape_mle_matches_scipy("pearson3");
+}
+
+#[test]
+fn kappa4_mle_matches_live_scipy() {
+    remaining_shape_mle_matches_scipy("kappa4");
+}
+
+#[test]
+fn kappa4_mle_fits_both_shapes_and_validates_samples() {
+    for (h, k) in [(-1.0, 0.2), (0.0, -0.2), (0.5, 0.3)] {
+        let original = Kappa4::new(h, k);
+        let sample: Vec<f64> = (0..400)
+            .map(|i| original.ppf((f64::from(i) + 0.5) / 400.0))
+            .collect();
+        let fitted = Kappa4::try_fit(&sample).expect("finite local Kappa4 fit");
+        assert!((fitted.h - h).abs() < 0.06, "{fitted:?}, h={h}, k={k}");
+        assert!((fitted.k - k).abs() < 0.03, "{fitted:?}, h={h}, k={k}");
+        assert!(likelihood(&fitted, &sample) <= likelihood(&original, &sample) + 1.0e-9);
+        let generic = fsci_stats::fit::<Kappa4>(&sample);
+        assert_eq!(generic, fitted);
+        for (dh, dk) in [(0.01, 0.0), (-0.01, 0.0), (0.0, 0.01), (0.0, -0.01)] {
+            assert!(
+                likelihood(&fitted, &sample)
+                    < likelihood(&Kappa4::new(fitted.h + dh, fitted.k + dk), &sample)
+            );
+        }
+    }
+    for sample in [vec![], vec![0.0], vec![0.0, 1.0]] {
+        assert!(matches!(
+            Kappa4::try_fit(&sample),
+            Err(FitError::InsufficientData { .. })
+        ));
+    }
+    for sample in [[0.0, 1.0, f64::NAN], [0.0, 1.0, f64::INFINITY]] {
+        assert!(matches!(
+            Kappa4::try_fit(&sample),
+            Err(FitError::UnsupportedData(_))
+        ));
+    }
+    assert!(matches!(
+        Kappa4::try_fit(&[1.0, 1.0, 1.0]),
+        Err(FitError::NonConvergent(_))
+    ));
+    let invalid = Kappa4::fit(&[]);
+    assert!(invalid.h.is_nan() && invalid.k.is_nan());
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(2, 2, || {
+            assert!(matches!(
+                Kappa4::try_fit(&[-1.0, 0.0, 1.0]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+        });
+    });
 }

@@ -923,6 +923,231 @@ pub(crate) fn pearson3_mle(data: &[f64]) -> Result<crate::Pearson3, FitError> {
     }
 }
 
+/// Kappa4 density in logarithmic coordinates. Both zero-shape limits are
+/// continuous: computing `(1/k - 1)*ln(1-k*x)` or the power before its log
+/// destroys the likelihood near zero shapes and in the long tails.
+pub(crate) fn kappa4_log_density(h: f64, k: f64, x: f64) -> f64 {
+    if !h.is_finite() || !k.is_finite() || x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return f64::NEG_INFINITY;
+    }
+    let product = -k * x;
+    if product < -1.0 {
+        return f64::NEG_INFINITY;
+    }
+    if product == -1.0 {
+        // At a finite endpoint use the one-sided density limit. A zero
+        // exponent contributes one, including the uniform h=k=1 case.
+        if k > 0.0 {
+            return if k < 1.0 {
+                f64::NEG_INFINITY
+            } else if k == 1.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            };
+        }
+        if h >= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        return if h * k < 1.0 {
+            f64::NEG_INFINITY
+        } else if h * k == 1.0 {
+            (1.0 / h - 1.0) * (-h).ln()
+        } else {
+            f64::INFINITY
+        };
+    }
+    let log_base = if product.is_infinite() {
+        k.abs().ln() + x.abs().ln()
+    } else {
+        product.ln_1p()
+    };
+    let log_power = if k == 0.0 || product == 0.0 {
+        -x
+    } else if product.abs() < 1.0e-5 {
+        // This order retains the k=0 limit even for a subnormal k*x.
+        -x * (log_base / product)
+    } else {
+        log_base / k
+    };
+    if log_power == f64::INFINITY {
+        // exp(log_power) dominates when h>=0. For large negative h the
+        // final logarithm can still be finite: combine k*h before division
+        // so an overflowing log_power is never divided after the fact.
+        return if h < -1.0 {
+            log_base / (k * h) - log_base + (h.recip() - 1.0) * (-h).ln()
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if h == 0.0 {
+        return log_power - log_base - log_power.exp();
+    }
+
+    let log_abs_h = h.abs().ln();
+    let log_product = log_abs_h + log_power;
+    if h > 0.0 && log_product >= 0.0 {
+        return if log_product > 0.0 || h < 1.0 {
+            f64::NEG_INFINITY
+        } else if h == 1.0 {
+            log_power - log_base
+        } else {
+            f64::INFINITY
+        };
+    }
+    if h > 0.0 {
+        let q = log_product.exp();
+        let log_inner = if log_product > -std::f64::consts::LN_2 {
+            (-log_product.exp_m1()).ln()
+        } else {
+            (-q).ln_1p()
+        };
+        let log_cdf = if q < 0.01 {
+            -log_power.exp() * if q == 0.0 { 1.0 } else { -log_inner / q }
+        } else {
+            log_inner / h
+        };
+        log_power - log_base + (1.0 - h) * log_cdf
+    } else {
+        let log_inner = if log_product > 0.0 {
+            log_product + (-log_product).exp().ln_1p()
+        } else {
+            log_product.exp().ln_1p()
+        };
+        let q = log_product.exp();
+        let log_cdf = if q < 0.01 {
+            -log_power.exp() * if q == 0.0 { 1.0 } else { log_inner / q }
+        } else {
+            log_inner / h
+        };
+        // The two terms are individually O(|x|) in the left logistic
+        // tail. Cancel their common logarithm symbolically, before adding.
+        let power_minus_inner = if log_product > 0.0 {
+            -log_abs_h - (-log_product).exp().ln_1p()
+        } else {
+            log_power - log_inner
+        };
+        power_minus_inner - log_base + log_cdf
+    }
+}
+
+/// A finite local maximum of the Kappa4 shape likelihood (loc=0, scale=1).
+/// The data extrema determine the admissible k interval; h's support
+/// restriction remains coupled to k. Multiple feasible starts cover both
+/// shape signs. As with SciPy's local fitter, this is not a global maximum
+/// certificate: the unrestricted family admits singular endpoint suprema.
+pub(crate) fn kappa4_mle(data: &[f64]) -> Result<crate::Kappa4, FitError> {
+    validate_shape_sample(data, 3, "Kappa4")?;
+    let minimum = data.iter().copied().fold(f64::INFINITY, f64::min);
+    let maximum = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if minimum == maximum {
+        return Err(FitError::NonConvergent(
+            "Kappa4 shape fitting requires a nonconstant sample".into(),
+        ));
+    }
+    let lower = if minimum < 0.0 {
+        minimum.recip()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let upper = if maximum > 0.0 {
+        maximum.recip()
+    } else {
+        f64::INFINITY
+    };
+    let mean_nll = |h: f64, k: f64| {
+        -compensated_mean(
+            data.iter().map(|&x| kappa4_log_density(h, k, x)),
+            data.len(),
+        )
+    };
+    let mut best: Option<MleResult<crate::Kappa4>> = None;
+    for k_start in [
+        if lower.is_finite() {
+            (-0.5_f64).max(0.5 * lower)
+        } else {
+            -0.5
+        },
+        0.0,
+        if upper.is_finite() {
+            0.5_f64.min(0.5 * upper)
+        } else {
+            0.5
+        },
+    ] {
+        let max_h = if k_start == 0.0 {
+            minimum.exp()
+        } else {
+            (-(-k_start * minimum).ln_1p() / k_start).exp()
+        };
+        for h_start in [-1.0, 0.0, 0.5 * max_h.min(1.0)] {
+            let fitted = fit_mle(
+                data,
+                &[
+                    MleParameter::Free(h_start),
+                    MleParameter::Bounded {
+                        initial: k_start,
+                        lower,
+                        upper,
+                    },
+                ],
+                |p| Some(crate::Kappa4 { h: p[0], k: p[1] }),
+                MleOptions::default(),
+            );
+            let Ok(fitted) = fitted else {
+                continue;
+            };
+            let h = fitted.distribution.h;
+            let k = fitted.distribution.k;
+            let nll = fitted.negative_log_likelihood / data.len() as f64;
+            // Simplex collapse at a moving singular support endpoint can
+            // satisfy Nelder-Mead's size tolerances without a finite local
+            // maximum. Require a resolved two-sided score in both shapes.
+            let mut stationary = true;
+            for coordinate in 0..2 {
+                let value = if coordinate == 0 { h } else { k };
+                let mut step = f64::EPSILON.cbrt() * value.abs().max(1.0);
+                let mut resolved = false;
+                for _ in 0..24 {
+                    if value - step == value || value + step == value {
+                        break;
+                    }
+                    let (below, above) = if coordinate == 0 {
+                        (mean_nll(h - step, k), mean_nll(h + step, k))
+                    } else {
+                        (mean_nll(h, k - step), mean_nll(h, k + step))
+                    };
+                    if below.is_finite() && above.is_finite() {
+                        let score = (above - below) / (2.0 * step);
+                        resolved = score.abs() <= 1.0e-4 * (1.0 + nll.abs())
+                            && below >= nll - 1.0e-8 * (1.0 + nll.abs())
+                            && above >= nll - 1.0e-8 * (1.0 + nll.abs());
+                        break;
+                    }
+                    step *= 0.5;
+                }
+                stationary &= resolved;
+            }
+            if stationary
+                && best.as_ref().is_none_or(|current| {
+                    fitted.negative_log_likelihood < current.negative_log_likelihood
+                })
+            {
+                best = Some(fitted);
+            }
+        }
+    }
+    best.map(|fit| fit.distribution).ok_or_else(|| {
+        FitError::NonConvergent(
+            "Kappa4 likelihood did not reach a finite stationary maximum; a singular support endpoint may be preferred"
+                .into(),
+        )
+    })
+}
+
 #[derive(Clone, Copy)]
 struct StudentTObservation {
     square: f64,
@@ -4052,6 +4277,78 @@ where
         FitError::NonConvergent("MLE parameters are not finite or are outside their domains".into())
     })?;
     finish(values, result.nit, result.nfev)
+}
+
+#[cfg(test)]
+mod kappa4_tests {
+    use crate::{ContinuousDistribution, Kappa4};
+
+    #[test]
+    fn kappa4_density_preserves_zero_shapes_and_logistic_tails() {
+        // Direct 100-digit evaluations of the density formula, including
+        // nonzero shapes whose reciprocal-power evaluation loses digits.
+        for (h, k, x, expected) in [
+            (-0.7, 0.2, -0.9, -1.659_805_789_458_733),
+            (0.4, -0.3, 0.7, -1.183_196_383_374_905_6),
+            (1.0e-12, 1.0e-12, 2.0, -2.135_335_283_236_216),
+            (-1.0e-12, -1.0e-12, -2.0, -5.389_056_098_921_518),
+        ] {
+            let actual = Kappa4::new(h, k).logpdf(x);
+            assert!(
+                (actual - expected).abs() < 1.0e-14,
+                "{actual} vs {expected}"
+            );
+        }
+        for shape in [-1.0e-20, -1.0e-12, 0.0, 1.0e-12, 1.0e-20] {
+            for x in [-4.0_f64, -1.0, 0.0, 2.0, 20.0] {
+                let expected = -x - (-x).exp();
+                for (h, k) in [(shape, 0.0), (0.0, shape), (shape, shape)] {
+                    let density = Kappa4::new(h, k).logpdf(x);
+                    assert!(
+                        (density - expected).abs() <= 1.0e-8 * (1.0 + expected.abs()),
+                        "h={h}, k={k}, x={x}: {density} versus Gumbel {expected}"
+                    );
+                }
+            }
+        }
+        for x in [-1.0e300_f64, -1000.0, -40.0, 0.0, 40.0, 1000.0, 1.0e300] {
+            let expected = -x.abs() - 2.0 * (-x.abs()).exp().ln_1p();
+            assert_eq!(Kappa4::new(-1.0, 0.0).logpdf(x), expected);
+        }
+        assert!(Kappa4::new(f64::NAN, 0.0).logpdf(0.0).is_nan());
+        assert!(Kappa4::new(0.0, f64::INFINITY).logpdf(0.0).is_nan());
+        assert!(Kappa4::new(0.0, 0.0).logpdf(f64::NAN).is_nan());
+        for x in [f64::NEG_INFINITY, f64::INFINITY] {
+            assert_eq!(Kappa4::new(-1.0, 0.0).logpdf(x), f64::NEG_INFINITY);
+        }
+        let x = -9.999_999_999_999_998e307;
+        assert_eq!(Kappa4::new(0.0, -1.0e-308).logpdf(x), f64::NEG_INFINITY);
+        let rescued = Kappa4::new(-100.0, -1.0e-308).logpdf(x);
+        let expected = -3.563_818_828_100_899e307;
+        assert!(rescued.is_finite() && (rescued / expected - 1.0).abs() < 1.0e-14);
+    }
+
+    #[test]
+    fn kappa4_density_includes_finite_and_singular_support_endpoints() {
+        let uniform = Kappa4::new(1.0, 1.0);
+        for x in [0.0, 0.25, 0.75, 1.0] {
+            assert_eq!(uniform.logpdf(x), 0.0);
+            assert_eq!(uniform.pdf(x), 1.0);
+        }
+        for x in [-0.1, 1.1] {
+            assert_eq!(uniform.logpdf(x), f64::NEG_INFINITY);
+            assert_eq!(uniform.pdf(x), 0.0);
+        }
+        // At x=1/k with h<0,k<0 the density exponent is 1/(h*k)-1.
+        assert_eq!(Kappa4::new(-1.0, -0.5).pdf(-2.0), 0.0);
+        let finite = Kappa4::new(-2.0, -0.5).logpdf(-2.0);
+        assert!((finite + 1.5 * 2.0_f64.ln()).abs() < 1.0e-15);
+        assert_eq!(Kappa4::new(-3.0, -0.5).pdf(-2.0), f64::INFINITY);
+        assert_eq!(Kappa4::new(0.0, 0.5).pdf(2.0), 0.0);
+        assert_eq!(Kappa4::new(0.0, 1.0).pdf(1.0), 1.0);
+        assert_eq!(Kappa4::new(0.0, 2.0).pdf(0.5), f64::INFINITY);
+        assert_eq!(Kappa4::new(1.0, 0.0).pdf(0.0), 1.0);
+    }
 }
 
 #[cfg(test)]
