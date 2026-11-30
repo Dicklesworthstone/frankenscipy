@@ -775,6 +775,26 @@ fn update_tr_radius(
     (delta, ratio)
 }
 
+/// A descent ray with finite, dimensionless components. Positive rescaling
+/// preserves the ray and its constrained quadratic minimizer, but avoids
+/// forming J*g and ||g||²: those can overflow even when J, g, the objective
+/// and every candidate step are finite. Use the largest component rather
+/// than ||g|| so normalization itself does not require a representable norm.
+pub(crate) fn normalized_descent(g: &[f64]) -> fsci_sparse::SparseResult<Vec<f64>> {
+    if g.iter().any(|value| !value.is_finite()) {
+        return Err(fsci_sparse::SparseError::NonFiniteInput {
+            message: String::from("least-squares descent gradient contains NaN or infinity"),
+        });
+    }
+    let magnitude = g
+        .iter()
+        .fold(0.0_f64, |maximum, value| maximum.max(value.abs()));
+    if magnitude == 0.0 {
+        return Ok(g.iter().map(|value| -value).collect());
+    }
+    Ok(g.iter().map(|value| -value / magnitude).collect())
+}
+
 /// `build_quadratic_1d`: coefficients of q(t) = a·t² + b·t (+ c with `s0`).
 pub(crate) fn build_quadratic_1d(
     j: &LeastSquaresMatrix,
@@ -1078,7 +1098,7 @@ fn select_step(
         *v *= theta;
     }
     let p_value = evaluate_quadratic(j_h, g_h, &p_h, Some(diag_h))?;
-    let mut ag_h: Vec<f64> = g_h.iter().map(|v| -v).collect();
+    let mut ag_h = normalized_descent(g_h)?;
     let mut ag: Vec<f64> = d.iter().zip(&ag_h).map(|(a, b)| a * b).collect();
     let to_tr = delta / norm(&ag_h);
     let (to_bound, _) = step_size_to_bound(x, &ag, lb, ub);
@@ -1420,7 +1440,7 @@ fn rectangular_dogleg(
         return Ok((newton.to_vec(), vec![0; n], false));
     }
 
-    let anti_gradient: Vec<f64> = g.iter().map(|v| -v).collect();
+    let anti_gradient = normalized_descent(g)?;
     // A finite Newton step needs no Cauchy model. Its unused J*(-g)
     // product can overflow for a large, but perfectly usable, Jacobian.
     // Cache the model only when needed, including across rejected trials.

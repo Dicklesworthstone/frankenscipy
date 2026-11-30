@@ -12,7 +12,7 @@ use crate::OptError;
 use crate::lsq_matrix::LeastSquaresMatrix;
 use crate::trf::{
     build_quadratic_1d, cl_scaling_vector, evaluate_quadratic, find_active_constraints, in_bounds,
-    make_strictly_feasible, minimize_quadratic_1d, step_size_to_bound,
+    make_strictly_feasible, minimize_quadratic_1d, normalized_descent, step_size_to_bound,
 };
 use crate::trf_lsmr::AugmentedJacobian;
 use fsci_runtime::RuntimeMode;
@@ -200,7 +200,7 @@ fn select_step(
         *ph *= theta;
     }
     let step_value = evaluate_quadratic(scaled, gradient, &step_h, Some(diagonal))?;
-    let descent_h: Vec<f64> = gradient.iter().map(|g| -g).collect();
+    let descent_h = normalized_descent(gradient)?;
     let mut descent: Vec<f64> = scale.iter().zip(&descent_h).map(|(d, g)| d * g).collect();
     let (descent_stride, _) = step_size_to_bound(x, &descent, lb, ub);
     let (a, b, c) = build_quadratic_1d(scaled, gradient, &descent_h, Some(diagonal), None)?;

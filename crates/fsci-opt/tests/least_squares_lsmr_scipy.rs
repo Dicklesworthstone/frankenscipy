@@ -15,6 +15,91 @@ use fsci_sparse::{CsrMatrix, DenseLinearOperator, Shape2D};
 use serde::{Deserialize, Serialize};
 
 #[test]
+fn bounded_least_squares_descent_preserves_large_residual_units() {
+    // These bounds force reflected/TRF or Cauchy/Dogbox steps. The unique
+    // minimizer is (1, 0), where the residual is (7, 0, -4), the gradient
+    // is (-1, 18), and both active-bound KKT signs hold. Changing residual
+    // units preserves this minimizer without requiring an extreme-scale oracle.
+    for magnitude in [1.0_f64, 1e60, 1e100, 1e150] {
+        for method in [LeastSquaresMethod::Trf, LeastSquaresMethod::Dogbox] {
+            for storage in 0..4 {
+                let rows = vec![
+                    vec![magnitude, 2.0 * magnitude],
+                    vec![2.0 * magnitude, 3.0 * magnitude],
+                    vec![2.0 * magnitude, -magnitude],
+                ];
+                let jacobian = match storage {
+                    0 | 1 => LeastSquaresJacobian::new(move |_| rows.clone()),
+                    2 => LeastSquaresJacobian::new_sparse(move |_| {
+                        CsrMatrix::from_components(
+                            Shape2D::new(3, 2),
+                            rows.iter().flatten().copied().collect(),
+                            vec![0, 1, 0, 1, 0, 1],
+                            vec![0, 2, 4, 6],
+                            true,
+                        )
+                        .unwrap()
+                    }),
+                    _ => LeastSquaresJacobian::new_operator(move |_| {
+                        DenseLinearOperator::from_rows(&rows).unwrap()
+                    }),
+                };
+                let fit = least_squares_bounded(
+                    move |x| {
+                        vec![
+                            magnitude * (x[0] + 2.0 * x[1] + 6.0),
+                            magnitude * (2.0 * x[0] + 3.0 * x[1] - 2.0),
+                            magnitude * (2.0 * x[0] - x[1] - 6.0),
+                        ]
+                    },
+                    &[16.0 / 45.0, 2.0 / 15.0],
+                    &[0.0; 2],
+                    &[1.0; 2],
+                    LeastSquaresOptions {
+                        method: Some(method),
+                        jac: Some(jacobian),
+                        tr_solver: if storage == 0 {
+                            TrustRegionSolver::Exact
+                        } else {
+                            TrustRegionSolver::Lsmr(TrustRegionLsmrOptions {
+                                atol: 1e-14,
+                                btol: 1e-14,
+                                max_iter: Some(8),
+                                ..Default::default()
+                            })
+                        },
+                        ftol: 1e-12,
+                        xtol: 1e-12,
+                        gtol: 1e-12 * magnitude * magnitude,
+                        max_nfev: Some(200),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{method:?}/{storage}/scale={magnitude:e}: {error}")
+                });
+                assert!(
+                    fit.success,
+                    "{method:?}/{storage}/scale={magnitude:e}: {fit:?}"
+                );
+                assert!((fit.x[0] - 1.0).abs() < 1e-10, "{fit:?}");
+                assert!(fit.x[1].abs() < 1e-10, "{fit:?}");
+                assert!(
+                    ((fit.cost / magnitude) / magnitude - 32.5).abs() < 1e-9,
+                    "{method:?}/{storage}/scale={magnitude:e}: {fit:?}"
+                );
+                for (gradient, expected) in fit.grad.iter().zip([-1.0, 18.0]) {
+                    assert!(((gradient / magnitude) / magnitude - expected).abs() < 1e-8);
+                }
+                assert_eq!(fit.active_mask, vec![1, -1]);
+                assert_eq!(fit.jac.is_sparse(), storage == 2);
+                assert_eq!(fit.jac.is_operator(), storage == 3);
+            }
+        }
+    }
+}
+
+#[test]
 fn exact_trf_matches_scipy_across_residual_units() {
     #[derive(Debug, Serialize)]
     struct UnitsCase {

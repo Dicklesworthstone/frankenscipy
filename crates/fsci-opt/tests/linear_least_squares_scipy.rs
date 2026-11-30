@@ -91,6 +91,63 @@ fn linear_trf_solves_active_bounds_and_inconsistent_stationarity() {
 }
 
 #[test]
+fn linear_trf_reflected_steps_preserve_finite_large_scale_problems() {
+    // The unconstrained minimizer is (106/45, -28/15). Its reflection
+    // into [0, 1]^2 gives a first TRF step that crosses the lower bound,
+    // exercising the competition between reflection and scaled descent.
+    // At the constrained minimizer (1, 0), A^T(A*x-b) = (-1, 18), so both
+    // active-bound KKT signs hold and the exact residual cost is 65/2.
+    let coefficients = [[1.0, 2.0], [2.0, 3.0], [2.0, -1.0]];
+    let targets = [-6.0, 2.0, 6.0];
+    for magnitude in [1.0_f64, 1e60, 1e100, 1e150] {
+        let a: Vec<Vec<f64>> = coefficients
+            .iter()
+            .map(|row| row.iter().map(|value| magnitude * value).collect())
+            .collect();
+        let b: Vec<f64> = targets.iter().map(|value| magnitude * value).collect();
+        for matrix in representations(&a) {
+            let fit = lsq_linear_with_options(
+                &matrix,
+                &b,
+                &[0.0; 2],
+                &[1.0; 2],
+                LinearLeastSquaresOptions {
+                    tol: 1e-12,
+                    lsmr_tol: Some(1e-14),
+                    lsmr_max_iter: Some(8),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("scale={magnitude:e}: {error}"));
+            assert!(fit.success, "scale={magnitude:e}: {fit:?}");
+            assert!((fit.x[0] - 1.0).abs() < 1e-10, "{fit:?}");
+            assert!(fit.x[1].abs() < 1e-10, "{fit:?}");
+            assert!(
+                ((fit.cost / magnitude) / magnitude - 32.5).abs() < 1e-9,
+                "scale={magnitude:e}: {fit:?}"
+            );
+            let normalized_residual: Vec<f64> = coefficients
+                .iter()
+                .zip(targets)
+                .map(|(row, target)| row[0] * fit.x[0] + row[1] * fit.x[1] - target)
+                .collect();
+            for (column, expected) in [(0, -1.0), (1, 18.0)] {
+                let gradient: f64 = coefficients
+                    .iter()
+                    .zip(&normalized_residual)
+                    .map(|(row, residual)| row[column] * residual)
+                    .sum();
+                assert!((gradient - expected).abs() < 1e-8, "{fit:?}");
+                assert!(
+                    ((fit.grad[column] / magnitude) / magnitude - gradient).abs() < 1e-10,
+                    "scale={magnitude:e}: {fit:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn linear_trf_matrix_free_large_problem_never_probes_entries() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
