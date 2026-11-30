@@ -41,6 +41,9 @@
 
 mod gustafsson;
 mod short_time;
+mod state_space;
+
+pub use state_space::{StateSpaceMimo, StateSpaceResponse};
 
 pub use gustafsson::filtfilt_gust;
 pub use short_time::{

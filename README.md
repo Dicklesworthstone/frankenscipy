@@ -777,6 +777,33 @@ fn main() {
 }
 ```
 
+#### Control systems: multiple inputs, outputs, and state trajectories
+
+`StateSpaceMimo` accepts matrix-valued `A`, `B`, `C`, and `D`, including
+zero-state static gains. `lsim` supports linear or zero-order-hold inputs;
+`dlsim` accepts a sampling period and optional input timestamps. Both return
+`StateSpaceResponse { t, y, x }`, retaining every output and state column.
+Pass `RuntimeMode::Hardened` to enforce dimension and sample-count bounds.
+
+```rust
+use fsci_signal::{RuntimeMode, StateSpaceMimo};
+
+fn main() -> Result<(), fsci_signal::SignalError> {
+    let system = StateSpaceMimo::new(
+        vec![vec![-1.0, 0.0], vec![0.0, -2.0]],
+        vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+        vec![vec![1.0, 1.0]],
+        vec![vec![0.0, 0.0]],
+    )?;
+    let times: Vec<f64> = (0..101).map(|i| f64::from(i) * 0.02).collect();
+    let inputs = vec![vec![1.0, -0.5]; times.len()];
+    let response = system.lsim(Some(&inputs), &times, None, false, RuntimeMode::Strict)?;
+    println!("final state: {:?}", response.x.last());
+    println!("final output: {:?}", response.y.last());
+    Ok(())
+}
+```
+
 #### FFT round-trip
 
 ```rust
