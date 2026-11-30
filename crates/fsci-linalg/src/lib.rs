@@ -72,6 +72,9 @@ mod cholesky_tiled;
 // `qz` / `ordqz` (frankenscipy-szq1n.5). See generalized_schur.rs.
 mod generalized_schur;
 
+mod riccati;
+pub use riccati::{solve_continuous_are_generalized, solve_discrete_are_generalized};
+
 // Bunch–Kaufman LDLᵀ (LAPACK dsytf2 / dsytrs / dsytri) behind `solve` / `inv` on symmetric
 // matrices that are not positive definite and on `assume_a='sym'` (frankenscipy-7tb8d.15).
 mod bunch_kaufman;
@@ -22200,8 +22203,8 @@ fn dare_stabilizes(
 ///
 /// Matches `scipy.linalg.solve_continuous_are(a, b, q, r)` for the
 /// well-conditioned, invertible-`R` problems in the CAREX benchmark
-/// set. The optional cross-term `s` and descriptor `e` arguments are
-/// not yet wired through (out of scope per br-60cm).
+/// set. Use [`solve_continuous_are_generalized`] for a descriptor matrix
+/// or a state–control cross term.
 pub fn solve_continuous_are(
     a: &[Vec<f64>],
     b: &[Vec<f64>],

@@ -868,6 +868,7 @@ eig, eigh, eig_banded, eigh_tridiagonal, eigvals, eigvalsh,
 schur, hessenberg, qz,
 expm, logm, sqrtm, funm,
 solve_sylvester, solve_lyapunov, solve_continuous_are, solve_discrete_are,
+solve_continuous_are_generalized, solve_discrete_are_generalized,
 solve_continuous_lyapunov, solve_discrete_lyapunov,
 orth, null_space, subspace_angles, polar,
 block_diag, bmat, vstack, hstack,
@@ -875,6 +876,16 @@ leslie, pascal, vander, hankel, toeplitz, circulant, dft, helmert, hilbert,
 random_spd, random_matrix, mat_allclose,
 solve_with_casp, solve_with_audit, lstsq_with_casp, …
 ```
+
+The generalized Riccati solvers accept an optional descriptor matrix `E` and
+state–control cross term `S`, matching the real-valued `e`/`s` inputs of SciPy's
+continuous and discrete algebraic Riccati solvers. They retain `E` in an extended
+Hamiltonian or symplectic pencil, use QR deflation and ordered QZ, and verify the
+original equation and generalized closed-loop poles before returning a solution.
+`None` selects an identity descriptor or zero cross term. The discrete solver
+also accepts singular `R` when the resulting feedback matrix is nonsingular.
+This generalized path uses an unbalanced pencil; ill-conditioned problems that
+fail the residual or stability check return an error.
 
 #### `fsci-sparse` public surface (selected)
 
