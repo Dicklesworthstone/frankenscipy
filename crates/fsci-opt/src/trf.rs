@@ -54,7 +54,16 @@ impl Loss {
             }
             LossKind::SoftL1 => {
                 let t = 1.0 + z;
-                (2.0 * (t.sqrt() - 1.0), t.powf(-0.5), -0.5 * t.powf(-1.5))
+                let root = t.sqrt();
+                // Rationalize sqrt(1 + z) - 1 around zero. Distinct residuals
+                // can round to the same nonzero cost even before subtraction
+                // loses the entire result.
+                let value = if z <= 1.0 {
+                    z * (2.0 / (root + 1.0))
+                } else {
+                    2.0 * (root - 1.0)
+                };
+                (value, t.powf(-0.5), -0.5 * t.powf(-1.5))
             }
             LossKind::Cauchy => {
                 let t = 1.0 + z;
@@ -90,18 +99,15 @@ impl Loss {
     }
 
     /// Preserve the ordinary-range arithmetic, including the different sum order
-    /// used on the first iteration. Only replace it when an intermediate loses
-    /// the residual's scale or soft_l1's subtraction rounds a nonzero loss to zero.
+    /// used on the first iteration. Recompute in physical units when an
+    /// intermediate loses the residual's scale.
     fn checked_cost(&self, f: &[f64], ordinary: f64) -> f64 {
         let fs2 = self.f_scale * self.f_scale;
         let use_ordinary = ordinary.is_finite()
             && fs2.is_normal()
             && f.iter().all(|&value| {
                 let z = (value / self.f_scale).powi(2);
-                z.is_finite()
-                    && (value == 0.0
-                        || (z.is_normal()
-                            && (self.kind != LossKind::SoftL1 || self.raw(z).0 != 0.0)))
+                z.is_finite() && (value == 0.0 || z.is_normal())
             });
         if use_ordinary {
             ordinary
@@ -2041,6 +2047,41 @@ mod tests {
                     assert_eq!(row, f64::EPSILON.sqrt());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn soft_l1_accepts_descent_between_tiny_nonzero_costs() {
+        // For r = x ± a the strictly convex objective is symmetric about 0.
+        // At x = 2e-9 the old subtraction rounded both residual contributions
+        // to EPS. It gave the same cost at zero and rejected the minimizing step.
+        let a = 2.3e-8;
+        let start = 2.0e-9;
+        let residuals = |x: &[f64]| vec![x[0] - a, x[0] + a];
+        let loss = Loss {
+            kind: LossKind::SoftL1,
+            f_scale: 1.0,
+        };
+        let minimum = a * a; // Higher order correction is below one ulp.
+        let start_cost = loss.cost(&residuals(&[start]));
+        let min_cost = loss.cost(&residuals(&[0.0]));
+        assert!((min_cost - minimum).abs() <= 2.0 * f64::EPSILON * minimum);
+        assert!(start_cost > min_cost);
+        for method in [LeastSquaresMethod::Trf, LeastSquaresMethod::Dogbox] {
+            let result = least_squares(
+                residuals,
+                &[start],
+                LeastSquaresOptions {
+                    method: Some(method),
+                    loss: LossKind::SoftL1,
+                    jac: Some(LeastSquaresJacobian::new(|_| vec![vec![1.0], vec![1.0]])),
+                    gtol: 1e-14,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(result.success && result.x[0].abs() < 1e-14, "{result:?}");
+            assert!((result.cost - minimum).abs() < 1e-12 * minimum);
         }
     }
 
