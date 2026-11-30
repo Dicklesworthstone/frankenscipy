@@ -7,6 +7,7 @@
 use std::f64::consts::PI;
 
 use fsci_stats::{ContinuousDistribution, VonMises, VonmisesLine};
+use rand::{SeedableRng, rngs::StdRng};
 
 fn assert_relative(actual: f64, expected: f64, tolerance: f64) {
     let error = (actual / expected - 1.0).abs();
@@ -446,4 +447,207 @@ fn unconcentrated_tail_fallbacks_remain_unchanged() {
     assert!(invalid.sf(0.0).is_nan());
     assert!(invalid.logcdf(0.0).is_nan());
     assert!(invalid.logsf(0.0).is_nan());
+}
+
+struct VonMisesUnusedRng;
+
+impl rand::TryRng for VonMisesUnusedRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        panic!("zero-sized or invalid von Mises sampling consumed randomness");
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        panic!("zero-sized or invalid von Mises sampling consumed randomness");
+    }
+
+    fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), Self::Error> {
+        panic!("zero-sized or invalid von Mises sampling consumed randomness");
+    }
+}
+
+struct VonMisesBudgetRng {
+    inner: StdRng,
+    remaining: usize,
+}
+
+impl VonMisesBudgetRng {
+    fn seeded(seed: u64, samples: usize) -> Self {
+        Self {
+            inner: StdRng::seed_from_u64(seed),
+            remaining: 128 * samples + 1,
+        }
+    }
+
+    fn charge(&mut self) {
+        assert!(self.remaining > 0, "von Mises sampler exhausted its draw budget");
+        self.remaining -= 1;
+    }
+}
+
+impl rand::TryRng for VonMisesBudgetRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        self.charge();
+        rand::TryRng::try_next_u32(&mut self.inner)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.charge();
+        rand::TryRng::try_next_u64(&mut self.inner)
+    }
+
+    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        self.charge();
+        rand::TryRng::try_fill_bytes(&mut self.inner, bytes)
+    }
+}
+
+#[test]
+fn direct_sampling_is_seeded_and_uses_the_centered_period() {
+    let concentrations = [
+        0.0,
+        1.0e-12,
+        1.0e-9,
+        1.0e-8,
+        1.0e-7,
+        1.0e-5,
+        2.0,
+        64.0,
+        1.0e6_f64.next_down(),
+        1.0e6,
+        1.0e6_f64.next_up(),
+        1.0e7,
+        1.0e30,
+        1.0e308,
+        f64::MAX,
+    ];
+    let count = 128;
+    for (case, kappa) in concentrations.into_iter().enumerate() {
+        let seed = 0x564d_5256_5300_u64 + case as u64;
+        let offsets = VonMises::new(kappa, 0.0)
+            .rvs(count, &mut VonMisesBudgetRng::seeded(seed, count));
+        for loc in [-5.14, 0.0, 5.14, 1000.0, f64::MAX] {
+            let circular = VonMises::new(kappa, loc);
+            let line = VonmisesLine::new(kappa, loc);
+            let samples = circular.rvs(count, &mut VonMisesBudgetRng::seeded(seed, count));
+            let repeated = circular.rvs(count, &mut VonMisesBudgetRng::seeded(seed, count));
+            let line_samples = line.rvs(count, &mut VonMisesBudgetRng::seeded(seed, count));
+            assert_eq!(samples, repeated);
+            assert_eq!(samples, line_samples);
+            assert_eq!(samples.len(), count);
+            let (lower, upper) = line.support();
+            for (sample, offset) in samples.iter().zip(&offsets) {
+                assert!(sample.is_finite());
+                assert!(
+                    *sample >= lower && *sample <= upper,
+                    "kappa={kappa}, loc={loc}, sample={sample}, support=({lower}, {upper})"
+                );
+                assert_eq!(*sample, *offset + loc);
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_sampling_matches_circular_moments() {
+    let cases: [(f64, f64); 4] = [
+        (0.0, 1.0),
+        (0.5, 0.757_500_387_419_198),
+        (2.0, 0.302_225_342_035_992),
+        (64.0, 0.007_843_506_451_188_804),
+    ];
+    let count = 16_384;
+    for (case, (kappa, expected_variance)) in cases.into_iter().enumerate() {
+        let samples = VonMises::new(kappa, 0.0).rvs(
+            count,
+            &mut VonMisesBudgetRng::seeded(0x564d_4d4f_4d00 + case as u64, count),
+        );
+        let mut mean_sine = 0.0;
+        let mut mean_circular_offset = 0.0;
+        for sample in samples {
+            mean_sine += sample.sin();
+            let half_sine = (0.5 * sample).sin();
+            mean_circular_offset += 2.0 * half_sine * half_sine;
+        }
+        mean_sine /= count as f64;
+        mean_circular_offset /= count as f64;
+        assert_relative(mean_circular_offset, expected_variance, 0.06);
+        assert!(
+            mean_sine.abs() < 0.06 * expected_variance.sqrt(),
+            "kappa={kappa}, mean sine={mean_sine}"
+        );
+    }
+}
+
+#[test]
+fn direct_sampling_retains_extreme_concentration_spread() {
+    let count = 16_384;
+    for (case, kappa) in [
+        1.0e6_f64.next_down(),
+        1.0e6,
+        1.0e6_f64.next_up(),
+        1.0e7,
+        1.0e30,
+        1.0e308,
+        f64::MAX,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let samples = VonMises::new(kappa, 0.0).rvs(
+            count,
+            &mut VonMisesBudgetRng::seeded(0x564d_5350_5200 + case as u64, count),
+        );
+        let scale = kappa.sqrt();
+        let mut mean = 0.0;
+        let mut second = 0.0;
+        let mut fourth = 0.0;
+        for sample in samples {
+            // Normalize before taking powers, which can underflow at kappa=MAX.
+            let normalized = sample * scale;
+            assert!(normalized.is_finite());
+            let square = normalized * normalized;
+            mean += normalized;
+            second += square;
+            fourth += square * square;
+        }
+        mean /= count as f64;
+        second /= count as f64;
+        fourth /= count as f64;
+        // These concentrations have Gaussian-limit moments up to O(1/kappa).
+        // The bounds allow sampling variation while rejecting collapsed draws
+        // or an incorrect width/tail distribution.
+        assert!(mean.abs() < 0.05, "kappa={kappa}, mean={mean}");
+        assert!((second - 1.0).abs() < 0.08, "kappa={kappa}, second={second}");
+        assert!((fourth - 3.0).abs() < 0.6, "kappa={kappa}, fourth={fourth}");
+    }
+}
+
+#[test]
+fn direct_sampling_validates_before_using_randomness() {
+    let mut rng = VonMisesUnusedRng;
+    assert!(VonMises::new(2.0, 0.5).rvs(0, &mut rng).is_empty());
+    assert!(VonmisesLine::new(2.0, 0.5).rvs(0, &mut rng).is_empty());
+    for (kappa, loc) in [
+        (f64::NAN, 0.0),
+        (f64::INFINITY, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+        (-1.0, 0.0),
+        (1.0, f64::NAN),
+        (1.0, f64::INFINITY),
+        (1.0, f64::NEG_INFINITY),
+    ] {
+        // Public fields can contain values rejected by the constructors.
+        let circular = VonMises { kappa, loc };
+        let line = VonmisesLine { kappa, loc };
+        assert!(circular.rvs(0, &mut rng).is_empty());
+        assert!(line.rvs(0, &mut rng).is_empty());
+        for samples in [circular.rvs(16, &mut rng), line.rvs(16, &mut rng)] {
+            assert_eq!(samples.len(), 16);
+            assert!(samples.iter().all(|sample| sample.is_nan()));
+        }
+    }
 }

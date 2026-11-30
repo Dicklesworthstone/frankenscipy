@@ -12213,6 +12213,24 @@ impl ContinuousDistribution for VonMises {
         self.loc
     }
 
+    /// Draw from the shared direct sampler in the period centered on loc.
+    /// Invalid public parameters produce NaN samples without consuming randomness.
+    fn rvs(&self, n: usize, rng: &mut impl Rng) -> Vec<f64> {
+        if n == 0 {
+            return Vec::new();
+        }
+        // Public fields may have changed since construction. Reject invalid
+        // parameters before entering the sampler's rejection loop.
+        if !self.kappa.is_finite() || self.kappa < 0.0 || !self.loc.is_finite() {
+            return vec![f64::NAN; n];
+        }
+        // Apply location after the helper's wrapping so both families retain
+        // their period centered on loc, including noncanonical locations.
+        (0..n)
+            .map(|_| sample_von_mises_best_fisher(self.kappa, 0.0, rng) + self.loc)
+            .collect()
+    }
+
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
         mle::von_mises_mle(data, false)
     }
@@ -12399,6 +12417,10 @@ impl ContinuousDistribution for VonmisesLine {
 
     fn mode(&self) -> f64 {
         self.loc
+    }
+
+    fn rvs(&self, n: usize, rng: &mut impl Rng) -> Vec<f64> {
+        self.circular().rvs(n, rng)
     }
 
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
