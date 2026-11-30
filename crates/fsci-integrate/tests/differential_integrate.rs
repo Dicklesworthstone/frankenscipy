@@ -909,6 +909,12 @@ integral('shift_tight', lambda x: np.exp(-(x-1))/np.sqrt(x-1), 1., np.inf)
 integral('mirror_tight', lambda x: np.exp(x+1)/np.sqrt(-1-x), -np.inf, -1.)
 integral('right_singular', lambda x: (1-x)**(-0.75), 0., 1.)
 integral('gaussian', lambda x: np.exp(-x*x), -np.inf, np.inf)
+# x = 1e308*u: these physical intervals overflow the unsplit Jacobian.
+# Normalize the oracle coordinates so its own geometry stays representable.
+integral('wide_constant', lambda x: np.ones_like(x), -1.7, 1.7)
+integral('wide_reverse', lambda x: np.ones_like(x), 1.7, -1.7)
+integral('wide_quadratic', lambda x: x*x, -1.6, 1.4)
+integral('wide_gaussian', lambda x: np.exp(-x*x), -1.7, 1.7)
 for name, f, a, b, step in [
     ('finite_series', lambda x: x*x, -2., 2., 0.5),
     ('infinite_series', lambda x: 1/(x*x), 1., np.inf, 1.),
@@ -979,6 +985,24 @@ for name, f, a, b, step in [
                 1e-12,
                 10,
             ),
+            "wide_constant" => tanhsinh(|_| 1e-308, -1.7e308, 1.7e308, 0.0, 1e-12, 10),
+            "wide_reverse" => tanhsinh(|_| 1e-308, 1.7e308, -1.7e308, 0.0, 1e-12, 10),
+            "wide_quadratic" => tanhsinh(
+                |x| 1e-308 * (x / 1e308).powi(2),
+                -1.6e308,
+                1.4e308,
+                0.0,
+                1e-12,
+                10,
+            ),
+            "wide_gaussian" => tanhsinh(
+                |x| 1e-308 * (-(x / 1e308).powi(2)).exp(),
+                -1.7e308,
+                1.7e308,
+                0.0,
+                1e-12,
+                10,
+            ),
             name if name.ends_with("_series") => {
                 let sum = match name {
                     "finite_series" => nsum(|x| x * x, -2.0, 2.0, 0.5, 0.0, 1e-11),
@@ -1043,7 +1067,7 @@ for name, f, a, b, step in [
         compared += 1;
     }
     assert_eq!(
-        compared, 14,
+        compared, 18,
         "every case must be compared against the live oracle"
     );
 }

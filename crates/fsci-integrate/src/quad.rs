@@ -4455,6 +4455,50 @@ where
         } else {
             0.5 * hi - 0.5 * lo
         };
+        if !(d * half_pi).is_finite() {
+            // The central Jacobian can exceed MAX even when the weighted
+            // integrand and its integral are small. One midpoint split is
+            // sufficient: each child's half-width is at most MAX/2, so its
+            // largest Jacobian is representable. Keep the ordinary transform
+            // unchanged and combine both error budgets, including roundoff.
+            // The trait object fixes the recursive instantiation's type.
+            // The split must not hide a non-finite value at the old interior
+            // midpoint by turning it into two omitted endpoint samples.
+            if !f(c).is_finite() {
+                return QuadResult {
+                    integral: f64::NAN,
+                    error: f64::INFINITY,
+                    neval: 1,
+                    converged: false,
+                };
+            }
+            let integrand: &dyn Fn(f64) -> f64 = &f;
+            let left = tanhsinh(integrand, lo, c, 0.5 * atol, rtol, max_level);
+            let right = tanhsinh(integrand, c, hi, 0.5 * atol, rtol, max_level);
+            let integral = left.integral + right.integral;
+            let neval = 1 + left.neval + right.neval;
+            if !integral.is_finite() {
+                return QuadResult {
+                    integral: f64::NAN,
+                    error: f64::INFINITY,
+                    neval,
+                    converged: false,
+                };
+            }
+            let error = left.error
+                + right.error
+                + sum_residual(left.integral, right.integral, integral).abs();
+            return QuadResult {
+                integral: sign * integral,
+                error,
+                neval,
+                // status: both panels converged and their combined error meets tolerance
+                converged: left.converged
+                    && right.converged
+                    && error.is_finite()
+                    && error <= atol + rtol * integral.abs(),
+            };
+        }
         let node = |t: f64| -> Option<(f64, f64)> {
             let u = half_pi * t.sinh();
             let cu = u.cosh();
@@ -4477,11 +4521,7 @@ where
                 // every nonzero sample and falsely converge to zero.
                 let e = (-u.abs()).exp();
                 delta = de_weighted_term(d, e, 2.0 * e / denominator);
-                w = de_weighted_term(
-                    d,
-                    e,
-                    4.0 * half_pi * ct * e / (denominator * denominator),
-                );
+                w = de_weighted_term(d, e, 4.0 * half_pi * ct * e / (denominator * denominator));
                 // Recover normal physical geometry, retaining the existing
                 // cutoff when the endpoint distance or weight itself is
                 // subnormal. Probing farther into that unresolved tail can
@@ -9966,6 +10006,78 @@ mod tests {
         let result = tanhsinh(|x| 1e-308 * (x / 1e308), 1e308, 1.7e308, 0.0, 1e-12, 16);
         assert!(result.converged);
         assert!((result.integral - 0.945).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn tanhsinh_finite_intervals_with_unrepresentable_central_jacobians() {
+        for width in [1.2e308_f64, 1.7e308, f64::MAX] {
+            assert!(!(width * std::f64::consts::FRAC_PI_2).is_finite());
+            for (a, b, sign) in [(-width, width, 1.0), (width, -width, -1.0)] {
+                let calls = std::cell::Cell::new(0usize);
+                let result = tanhsinh(
+                    |x| {
+                        assert!(x.is_finite() && x > -width && x < width);
+                        calls.set(calls.get() + 1);
+                        1e-308
+                    },
+                    a,
+                    b,
+                    0.0,
+                    1e-12,
+                    10,
+                );
+                let expected = sign * 2.0 * (width * 1e-308);
+                assert!(result.converged, "width={width}: {result:?}");
+                assert!((result.integral - expected).abs() <= 1e-12 * expected.abs());
+                assert!(result.error.is_finite() && result.error <= 1e-12 * expected.abs());
+                assert_eq!(result.neval, calls.get());
+                assert!(result.neval > 0 && result.neval < 1000);
+            }
+        }
+
+        // The midpoint is not zero, and the integrand is not constant.
+        let quadratic = tanhsinh(
+            |x| 1e-308 * (x / 1e308).powi(2),
+            -1.6e308,
+            1.4e308,
+            0.0,
+            1e-12,
+            10,
+        );
+        let expected = (1.6_f64.powi(3) + 1.4_f64.powi(3)) / 3.0;
+        assert!(quadratic.converged, "{quadratic:?}");
+        assert!((quadratic.integral - expected).abs() <= 1e-12 * expected);
+
+        // Relative accuracy on each half does not certify their cancellation.
+        let cancelled = tanhsinh(
+            |x| 1e-308 * (x / 1.7e308),
+            -1.7e308,
+            1.7e308,
+            0.0,
+            1e-12,
+            10,
+        );
+        assert!(!cancelled.converged, "{cancelled:?}");
+        assert!(cancelled.integral.abs() <= cancelled.error);
+        assert!(cancelled.error.is_finite() && cancelled.error > 0.0);
+
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let result = tanhsinh(
+                |x| if x == 0.0 { invalid } else { 1e-308 },
+                -1.7e308,
+                1.7e308,
+                0.0,
+                1e-12,
+                10,
+            );
+            assert!(!result.converged);
+            assert!(result.integral.is_nan());
+            assert_eq!(result.error, f64::INFINITY);
+            assert_eq!(
+                result.neval, 1,
+                "must reject the original interior midpoint"
+            );
+        }
     }
 
     #[test]
