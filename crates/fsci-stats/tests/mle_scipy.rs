@@ -10,17 +10,16 @@ use std::process::Command;
 use fsci_runtime::RuntimeMode;
 use fsci_stats::{
     Alpha, Argus, BetaDist, Burr3, Burr12, CensoredData, Chi, ChiSquared, ContinuousDistribution,
-    CrystalBall, DiscreteDistribution, ExponPow, ExponWeibull, FDistribution, FitError, FoldedCauchy,
-    GammaDist, JohnsonSU, Kappa3, Landau, LocationScale, LogSeries, Lognormal, Mielke, MleOptions,
-    MleParameter, MleResult, Nakagami, NormInvGauss, Normal, RDist, RandInt, Rice, SkewCauchy,
-    StatsError, StudentT, Trapezoid, TruncNormal, TruncPareto, TruncWeibullMin, VonMises, VonmisesLine,
-    Weibull, Zipfian,
-    fit_mle, fit_mle_censored, fit_mle_location_scale, fit_mle_location_scale_censored,
-    with_hardened_stats_caps, with_stats_runtime_mode,
+    CrystalBall, DiscreteDistribution, ExponPow, ExponWeibull, FDistribution, FitError,
+    FoldedCauchy, GammaDist, JohnsonSU, Kappa3, Landau, LocationScale, LogSeries, Lognormal,
+    Mielke, MleOptions, MleParameter, MleResult, Nakagami, NormInvGauss, Normal, RDist, RandInt,
+    Rice, SkewCauchy, StatsError, StudentT, Trapezoid, TruncNormal, TruncPareto, TruncWeibullMin,
+    VonMises, VonmisesLine, Weibull, Zipfian, fit_mle, fit_mle_censored, fit_mle_location_scale,
+    fit_mle_location_scale_censored, with_hardened_stats_caps, with_stats_runtime_mode,
 };
 use fsci_stats::{
     Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenGamma, GenHalfLogistic,
-    GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, SkewNorm,
+    GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, NoncentralT, Pearson3, SkewNorm,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -5527,10 +5526,10 @@ fn von_mises_mle_solves_the_score_and_preserves_high_concentration() {
             let sample = [-1.0_f64, -0.2, 0.0, 0.3, 1.8];
             let fitted = VonMises::try_fit(&sample).unwrap();
             assert_eq!(VonMises::fit(&sample), fitted);
-            let resultant = sample.iter().map(|x| (x - fitted.loc).cos()).sum::<f64>()
-                / sample.len() as f64;
-            let ratio = fsci_special::i1e_scalar(fitted.kappa)
-                / fsci_special::i0e_scalar(fitted.kappa);
+            let resultant =
+                sample.iter().map(|x| (x - fitted.loc).cos()).sum::<f64>() / sample.len() as f64;
+            let ratio =
+                fsci_special::i1e_scalar(fitted.kappa) / fsci_special::i0e_scalar(fitted.kappa);
             assert!((resultant - ratio).abs() < 2.0e-14);
             let direction_score = sample.iter().map(|x| (x - fitted.loc).sin()).sum::<f64>();
             assert!(direction_score.abs() < 2.0e-14);
@@ -5719,7 +5718,10 @@ fn exponpow_and_von_mises_mle_match_live_scipy() {
         .output()
         .is_ok_and(|output| output.status.success());
     if !available {
-        assert!(!required, "required SciPy oracle is unavailable via {python}");
+        assert!(
+            !required,
+            "required SciPy oracle is unavailable via {python}"
+        );
         eprintln!("SKIP ExponPow/VonMises MLE: SciPy oracle unavailable; compared cases = 0");
         return;
     }
@@ -5849,14 +5851,209 @@ emit('vonmises_line', 4, data, 0., 0., stats.vonmises_line)
                     );
                 }
                 assert!(
-                    nll.is_finite()
-                        && nll <= expected_nll + 1.0e-8 * expected_nll.abs().max(1.0),
+                    nll.is_finite() && nll <= expected_nll + 1.0e-8 * expected_nll.abs().max(1.0),
                     "{family}[{index}], {mode:?}: nll={nll}, scipy={expected_nll}"
                 );
             });
             compared += 1;
         }
     }
-    assert_eq!(compared, 34, "all ExponPow/VonMises oracle cases must be compared");
+    assert_eq!(
+        compared, 34,
+        "all ExponPow/VonMises oracle cases must be compared"
+    );
     eprintln!("ExponPow/VonMises MLE compared cases = {compared}");
+}
+
+/// Compare the optimizer and its density separately. A falsely high likelihood
+/// from an inaccurate density must not masquerade as a better fit than SciPy.
+fn remaining_shape_mle_matches_scipy(family: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let available = Command::new(&python)
+        .args(["-c", "import numpy; import scipy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(
+            !required,
+            "required SciPy oracle is unavailable via {python}"
+        );
+        eprintln!("SKIP {family} MLE: SciPy unavailable; compared cases = 0");
+        return;
+    }
+    let script = r#"
+import os
+import sys
+import numpy as np
+import scipy
+from scipy import stats
+print('versions', scipy.__version__, np.__version__)
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+name = sys.argv[1]
+dist = getattr(stats, name)
+shapes = ([(0.8, 1.3), (1.5, -0.9), (7.0, 2.0)] if name == 'nct'
+          else [(-1.5,), (0.5,), (1.0,)])
+for index, shape in enumerate(shapes):
+    data = dist.rvs(*shape, size=2000, random_state=np.random.default_rng(20261129 + index))
+    starts = ([(1., 0.), (5., 1.), shape] if name == 'nct'
+              else [(-1.,), (0.5,), (1.,), shape])
+    fits = [dist.fit(data, *start, floc=0., fscale=1.) for start in starts]
+    nll = lambda parameters: -np.sum(dist.logpdf(data, *parameters[:-2], loc=0., scale=1.))
+    fitted = min(fits, key=nll)
+    assert np.isfinite(nll(fitted)), (name, index, fitted)
+    print(index, len(fitted)-2, *(format(x, '.17g') for x in fitted[:-2]),
+          format(nll(fitted), '.17g'))
+    print(' '.join(format(x, '.17g') for x in data))
+"#;
+    let output = Command::new(&python)
+        .args(["-c", script, family])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{family} fit oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let versions = lines.next().expect("oracle version metadata");
+    eprintln!("{family} MLE oracle {versions}");
+    if required {
+        assert_eq!(versions, "versions 1.17.1 2.4.3");
+    }
+    let mut density_requests = String::new();
+    let mut comparisons = Vec::new();
+    while let Some(header) = lines.next() {
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        let index: usize = fields[0].parse().unwrap();
+        let count: usize = fields[1].parse().unwrap();
+        assert_eq!(fields.len(), count + 3);
+        assert_eq!(count, if family == "nct" { 2 } else { 1 });
+        let parameters: Vec<f64> = fields[2..2 + count]
+            .iter()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        let scipy_nll: f64 = fields[2 + count].parse().unwrap();
+        assert!(scipy_nll.is_finite());
+        let sample_line = lines.next().expect("oracle observations");
+        let data: Vec<f64> = sample_line
+            .split_whitespace()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        assert_eq!(data.len(), 2000);
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let (fitted, nll, oracle_model_nll) = with_stats_runtime_mode(mode, || {
+                if family == "nct" {
+                    let fitted = NoncentralT::try_fit(&data).expect("noncentral t MLE");
+                    if index < 2 {
+                        assert!(
+                            fitted.df < 2.0,
+                            "heavy-tailed data must not be restricted to finite-variance models"
+                        );
+                    }
+                    (
+                        vec![fitted.df, fitted.nc],
+                        likelihood(&fitted, &data),
+                        likelihood(&NoncentralT::new(parameters[0], parameters[1]), &data),
+                    )
+                } else {
+                    let fitted = Pearson3::try_fit(&data).expect("Pearson III MLE");
+                    (
+                        vec![fitted.skew],
+                        likelihood(&fitted, &data),
+                        likelihood(&Pearson3::new(parameters[0]), &data),
+                    )
+                }
+            });
+            assert!(nll.is_finite() && oracle_model_nll.is_finite());
+            assert!(
+                (oracle_model_nll - scipy_nll).abs() <= 1.0e-8 * data.len() as f64,
+                "{family}[{index}] density at SciPy fit: Rust={oracle_model_nll}, SciPy={scipy_nll}"
+            );
+            eprintln!(
+                "{family}[{index}] {mode:?}: fitted={fitted:?}, scipy={parameters:?}, Rust NLL={nll}, SciPy NLL={scipy_nll}"
+            );
+            density_requests.push_str(
+                &fitted
+                    .iter()
+                    .map(|x| format!("{x:.17e}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            density_requests.push('\n');
+            density_requests.push_str(sample_line);
+            density_requests.push('\n');
+            comparisons.push((index, mode, nll, scipy_nll));
+        }
+    }
+    assert_eq!(comparisons.len(), 6, "every declared fit must be compared");
+
+    let script = r#"
+import sys
+import numpy as np
+from scipy import stats
+dist = getattr(stats, sys.argv[1])
+lines = iter(sys.stdin)
+for header in lines:
+    parameters = np.fromstring(header, sep=' ')
+    data = np.fromstring(next(lines), sep=' ')
+    assert len(data) == 2000
+    value = -np.sum(dist.logpdf(data, *parameters, loc=0., scale=1.))
+    assert np.isfinite(value)
+    print(format(value, '.17g'))
+"#;
+    let mut child = Command::new(&python)
+        .args(["-c", script, family])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(density_requests.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{family} fitted-density oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle: Vec<f64> = String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|field| field.parse().unwrap())
+        .collect();
+    assert_eq!(oracle.len(), comparisons.len());
+    for (&scipy_at_fitted, &(index, mode, nll, best_scipy)) in oracle.iter().zip(&comparisons) {
+        assert!(scipy_at_fitted.is_finite());
+        assert!(
+            (scipy_at_fitted - nll).abs() <= 2.0e-5,
+            "{family}[{index}] {mode:?}: density disagreement at Rust fit: Rust={nll}, SciPy={scipy_at_fitted}"
+        );
+        assert!(
+            scipy_at_fitted <= best_scipy + 1.0e-6 * best_scipy.abs().max(1.0),
+            "{family}[{index}] {mode:?}: Rust fit is worse under SciPy's density: {scipy_at_fitted} vs {best_scipy}"
+        );
+    }
+    eprintln!(
+        "{family} MLE compared cases = 6; samples per case = 2000; independent density checks = 12"
+    );
+}
+
+#[test]
+fn noncentral_t_mle_matches_live_scipy() {
+    remaining_shape_mle_matches_scipy("nct");
+}
+
+#[test]
+fn pearson3_mle_matches_live_scipy() {
+    remaining_shape_mle_matches_scipy("pearson3");
 }

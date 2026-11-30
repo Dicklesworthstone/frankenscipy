@@ -1776,7 +1776,12 @@ mod tests {
             .unwrap()
         }
         assert_eq!(
-            evaluate_sparse_jacobian(overflow, 0.0, &[1.0], RuntimeMode::Strict),
+            evaluate_sparse_jacobian(
+                &crate::SparseJacobian::new(overflow),
+                0.0,
+                &[1.0],
+                RuntimeMode::Strict,
+            ),
             Err(crate::IntegrateValidationError::NonFiniteJacobian)
         );
     }

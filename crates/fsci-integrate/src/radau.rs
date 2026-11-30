@@ -1214,7 +1214,13 @@ mod tests {
             )
             .unwrap()
         }
-        let jac = evaluate_sparse_jacobian(callback, 0.0, &[1.0; 3], RuntimeMode::Strict).unwrap();
+        let jac = evaluate_sparse_jacobian(
+            &crate::SparseJacobian::new(callback),
+            0.0,
+            &[1.0; 3],
+            RuntimeMode::Strict,
+        )
+        .unwrap();
         let dense = DMatrix::from_row_slice(3, 3, &[-4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0]);
         let mu_real = Tableau::scipy().mu_real;
         for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {

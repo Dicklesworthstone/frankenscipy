@@ -550,6 +550,370 @@ fn validate_shape_sample(
     crate::validate_finite_fit_data(data, minimum_sample, family)
 }
 
+/// The remainder in log Gamma(a) = (a-1/2)log(a)-a+log(2*pi)/2+R(a).
+/// Form the remainder directly only for small shapes; cancellation in the
+/// three large terms otherwise spoils likelihoods near a normal limit.
+fn log_gamma_stirling_error(a: f64) -> f64 {
+    if a < 16.0 {
+        return crate::ln_gamma(a) - (a - 0.5) * a.ln() + a - 0.5 * std::f64::consts::TAU.ln();
+    }
+    let inverse = a.recip();
+    let squared = inverse * inverse;
+    inverse
+        * (1.0 / 12.0
+            + squared
+                * (-1.0 / 360.0
+                    + squared
+                        * (1.0 / 1260.0
+                            + squared
+                                * (-1.0 / 1680.0
+                                    + squared * (1.0 / 1188.0 - squared * 691.0 / 360360.0)))))
+}
+
+/// The positive noncentral-t density integral, in log coordinates centered
+/// on its unique peak. With p=df+1 and c=nc*x/sqrt(df+x*x), substitute
+/// y=s*sqrt(df+x*x), then y=y_peak*exp(w). The log integrand relative to
+/// its peak is exactly
+///
+///     -p*(expm1(w)-w) - (y_peak*expm1(w))^2/2.
+///
+/// Both terms are nonpositive; this avoids cancellation in the peak and
+/// resolves the origin even for df<1 or enormous observations. The old
+/// fixed Simpson grid imposed s>=1e-12 and truncated those likelihoods.
+pub(crate) fn noncentral_t_log_density(df: f64, nc: f64, x: f64) -> f64 {
+    if !df.is_finite() || df <= 0.0 || !nc.is_finite() || x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return f64::NEG_INFINITY;
+    }
+    let central = crate::StudentT { df }.logpdf(x);
+    if nc == 0.0 || x == 0.0 {
+        return central - 0.5 * nc * nc;
+    }
+    let p = df + 1.0;
+    let root_p = p.sqrt();
+    let root_df = df.sqrt();
+    let denominator = root_df.hypot(x);
+    let c = nc * (x / denominator);
+    let discriminant = c.hypot(2.0 * root_p);
+    let peak = if c >= 0.0 {
+        0.5 * c + 0.5 * discriminant
+    } else {
+        p / (0.5 * discriminant - 0.5 * c)
+    };
+    let width = root_p.hypot(peak).recip();
+    if !peak.is_finite() || peak <= 0.0 || width <= 0.0 {
+        return f64::NAN;
+    }
+    let log_integrand = |z: f64| {
+        let w = z * width;
+        let delta = w.exp_m1();
+        let first = if w.abs() < 0.125 {
+            // (expm1(w)-w)/w^2. Multiplying sqrt(p)*w first also
+            // retains the normal limit when w*w would underflow.
+            let mut term = 0.5;
+            let mut remainder = term;
+            for order in 3..=18 {
+                term *= w / f64::from(order);
+                remainder += term;
+            }
+            (root_p * w).powi(2) * remainder
+        } else {
+            p * (delta - w)
+        };
+        -first - 0.5 * (peak * delta).powi(2)
+    };
+    let slope = |z: f64| {
+        let w = z * width;
+        let delta = w.exp_m1();
+        -(root_p * width) * (root_p * delta) - (peak * width) * (peak * delta) * w.exp()
+    };
+    // On the left L'(w)=(1-q)*(p+peak^2*q), q=exp(w), is a
+    // concave quadratic in q. Its minimum on [0,q_lower] occurs at
+    // an endpoint, so min(p,L'(w_lower)) is a rigorous slope bound.
+    // On the right L is concave and its tangent bounds the tail.
+    // Compare log bounds to avoid underflow before division by a
+    // small slope when nc is large.
+    let log_tail_bound = |z: f64| {
+        let slope_bound = if z < 0.0 {
+            ((root_p * width) * root_p).min(slope(z))
+        } else {
+            -slope(z)
+        };
+        if slope_bound > 0.0 {
+            log_integrand(z) - slope_bound.ln()
+        } else {
+            f64::INFINITY
+        }
+    };
+    let tail_tolerance = 1.0e-16_f64.ln();
+    let mut lower = -4.0;
+    let mut upper = 4.0;
+    while log_tail_bound(lower) > tail_tolerance && lower > -128.0 {
+        lower *= 2.0;
+    }
+    while log_tail_bound(upper) > tail_tolerance && upper < 128.0 {
+        upper *= 2.0;
+    }
+    if log_tail_bound(lower) > tail_tolerance || log_tail_bound(upper) > tail_tolerance {
+        return f64::NAN;
+    }
+    let integral = fsci_integrate::quad_full_output(
+        |z| log_integrand(z).exp(),
+        lower,
+        upper,
+        &[0.0],
+        fsci_integrate::QuadOptions {
+            epsabs: 2.0e-13,
+            epsrel: 2.0e-13,
+            limit: 64,
+        },
+    );
+    let Ok((integral, _)) = integral else {
+        return f64::NAN;
+    };
+    if !integral.converged
+        || !integral.integral.is_finite()
+        || integral.integral <= 0.0
+        || !integral.error.is_finite()
+        || integral.error > 2.0e-13 * integral.integral.max(1.0)
+    {
+        return f64::NAN;
+    }
+    let s_peak = peak / denominator;
+    if df >= 32.0 && (0.5..=2.0).contains(&s_peak) {
+        // Near s=1, combining a central-t log density with its noncentral
+        // correction would subtract enormous nearly equal terms when
+        // x and nc are large. Normalize the original positive integral
+        // directly around s=1 instead. Recover u=s_peak-1 from the
+        // deflated quadratic without rounding s_peak to exactly one.
+        let inverse_denominator = denominator.recip();
+        let offset = (x / denominator) * ((x - nc) / denominator)
+            - inverse_denominator * inverse_denominator;
+        let u = -2.0 * offset / (2.0 - c / denominator + discriminant / denominator);
+        let log_s = u.ln_1p();
+        let squared_offset = u * (2.0 + u);
+        let residual = x.mul_add(u, x - nc);
+        return (std::f64::consts::SQRT_2 * root_df * width).ln()
+            - std::f64::consts::TAU.ln()
+            - log_gamma_stirling_error(0.5 * df)
+            + integral.integral.ln()
+            + log_s
+            + 0.5 * df * fsci_special::log1pmx_scalar(squared_offset)
+            - 0.5 * residual * residual;
+    }
+    let log_peak_ratio = (c / (2.0 * root_p)).asinh();
+    let normal_component = nc * (root_df / denominator);
+    // c*peak - nc^2 = c*p/peak - (nc*sqrt(df)/sqrt(df+x^2))^2.
+    // The second form does not subtract two nearly equal large squares.
+    let peak_difference =
+        p * log_peak_ratio + 0.5 * c * (p / peak) - 0.5 * normal_component * normal_component;
+    let central_integral = 0.5 * std::f64::consts::TAU.ln() + log_gamma_stirling_error(0.5 * p);
+    central
+        + peak_difference
+        + (std::f64::consts::SQRT_2 * root_p * width).ln()
+        + integral.integral.ln()
+        - central_integral
+}
+
+/// Standardized noncentral-t MLE. Starts cover heavy tails and ordinary
+/// shapes, but they never bound the admissible positive degrees of freedom.
+pub(crate) fn noncentral_t_mle(data: &[f64]) -> Result<crate::NoncentralT, FitError> {
+    validate_shape_sample(data, 2, "NoncentralT")?;
+    if data.iter().all(|&x| x == data[0]) {
+        return Err(FitError::NonConvergent(
+            "NoncentralT MLE requires a nonconstant sample".into(),
+        ));
+    }
+    let location_start = crate::median(data);
+    let mut best: Option<MleResult<crate::NoncentralT>> = None;
+    for initial_df in [0.5, 2.0, 10.0] {
+        let fitted = fit_mle(
+            data,
+            &[
+                MleParameter::Positive(initial_df),
+                MleParameter::Free(location_start),
+            ],
+            |parameters| {
+                Some(crate::NoncentralT {
+                    df: parameters[0],
+                    nc: parameters[1],
+                })
+            },
+            MleOptions::default(),
+        );
+        if let Ok(fitted) = fitted
+            && best.as_ref().is_none_or(|current| {
+                fitted.negative_log_likelihood < current.negative_log_likelihood
+            })
+        {
+            best = Some(fitted);
+        }
+    }
+    let fitted = best.ok_or_else(|| {
+        FitError::NonConvergent("NoncentralT likelihood did not converge to a finite fit".into())
+    })?;
+    // At df=infinity the family becomes N(nc, 1); its optimum nc is
+    // the sample mean. A rounded Gaussian plateau is not a finite MLE.
+    let mean = compensated_mean(data.iter().copied(), data.len());
+    let normal_nll = -compensated_mean(
+        data.iter().map(|&x| {
+            crate::Normal {
+                loc: mean,
+                scale: 1.0,
+            }
+            .logpdf(x)
+        }),
+        data.len(),
+    );
+    let fitted_nll = fitted.negative_log_likelihood / data.len() as f64;
+    let margin = 64.0 * f64::EPSILON * (1.0 + normal_nll.abs());
+    if normal_nll.is_finite() && fitted_nll >= normal_nll - margin {
+        return Err(FitError::NonConvergent(
+            "NoncentralT likelihood has no identifiable finite maximum above its Gaussian limit"
+                .into(),
+        ));
+    }
+    Ok(fitted.distribution)
+}
+
+/// Pearson III in standardized coordinates. The large-alpha branch keeps
+/// its normal limit without subtracting O(alpha*log(alpha)) terms.
+pub(crate) fn pearson3_log_density(skew: f64, x: f64) -> f64 {
+    if !skew.is_finite() || x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return f64::NEG_INFINITY;
+    }
+    if skew.abs() < 1.6e-5 {
+        return -0.5 * x * x - 0.5 * std::f64::consts::TAU.ln();
+    }
+    let beta = 2.0 / skew;
+    let alpha = beta * beta;
+    let transformed = beta * (x + beta);
+    if transformed < 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if transformed == 0.0 {
+        return if alpha < 1.0 {
+            f64::INFINITY
+        } else if alpha == 1.0 {
+            beta.abs().ln()
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if alpha >= 16.0 {
+        let relative = x / beta;
+        // Close to the finite endpoint, x+beta retains the representable
+        // support distance while 1+x/beta may round to zero or to a
+        // different distance. In the interior log1pmx avoids cancellation.
+        let (log_ratio, log_remainder) = if relative < -0.5 {
+            let log_ratio = ((x + beta) / beta).ln();
+            (log_ratio, log_ratio - relative)
+        } else {
+            (relative.ln_1p(), fsci_special::log1pmx_scalar(relative))
+        };
+        -0.5 * std::f64::consts::TAU.ln() - log_gamma_stirling_error(alpha) + alpha * log_remainder
+            - log_ratio
+    } else {
+        beta.abs().ln() + (alpha - 1.0) * transformed.ln() - transformed - crate::ln_gamma(alpha)
+    }
+}
+
+/// Maximize the fixed-location, unit-scale Pearson III likelihood over both
+/// skew signs and the normal limit. The extrema of the sample define the
+/// admissible support interval; a singular endpoint supremum is reported.
+pub(crate) fn pearson3_mle(data: &[f64]) -> Result<crate::Pearson3, FitError> {
+    validate_shape_sample(data, 3, "Pearson3")?;
+    let minimum = data.iter().copied().fold(f64::INFINITY, f64::min);
+    let maximum = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if minimum == maximum {
+        return Err(FitError::NonConvergent(
+            "Pearson3 MLE requires a nonconstant sample".into(),
+        ));
+    }
+    if (minimum > -1.0 && minimum < 0.0) || (maximum > 0.0 && maximum < 1.0) {
+        return Err(FitError::NonConvergent(
+            "Pearson3 likelihood is unbounded at a singular sample endpoint".into(),
+        ));
+    }
+    let lower = if maximum > 0.0 {
+        -2.0 / maximum
+    } else {
+        f64::NEG_INFINITY
+    };
+    let upper = if minimum < 0.0 {
+        -2.0 / minimum
+    } else {
+        f64::INFINITY
+    };
+    let normal_nll = -compensated_mean(
+        data.iter().map(|&x| pearson3_log_density(0.0, x)),
+        data.len(),
+    ) * data.len() as f64;
+    let mut best = (
+        if normal_nll.is_finite() {
+            normal_nll
+        } else {
+            f64::INFINITY
+        },
+        crate::Pearson3 { skew: 0.0 },
+    );
+    let mut solved = false;
+    let negative_start = if lower.is_finite() {
+        0.75 * lower
+    } else {
+        -2.0
+    };
+    let positive_start = if upper.is_finite() { 0.75 * upper } else { 2.0 };
+    for initial in [negative_start, 0.0, positive_start] {
+        let fitted = fit_mle(
+            data,
+            &[MleParameter::Bounded {
+                initial,
+                lower,
+                upper,
+            }],
+            |parameters| {
+                Some(crate::Pearson3 {
+                    skew: parameters[0],
+                })
+            },
+            MleOptions::default(),
+        );
+        if let Ok(fitted) = fitted {
+            solved = true;
+            if fitted.negative_log_likelihood < best.0 {
+                best = (fitted.negative_log_likelihood, fitted.distribution);
+            }
+        }
+    }
+    // Exactly exponential boundary shapes have finite density at their
+    // support endpoint. They are genuine candidates, not singular fits.
+    for skew in [lower, upper] {
+        if skew.abs() == 2.0 {
+            let nll = -compensated_mean(
+                data.iter().map(|&x| pearson3_log_density(skew, x)),
+                data.len(),
+            ) * data.len() as f64;
+            if nll.is_finite() && nll <= best.0 {
+                best = (nll, crate::Pearson3 { skew });
+                solved = true;
+            }
+        }
+    }
+    if solved && best.0.is_finite() {
+        Ok(best.1)
+    } else {
+        Err(FitError::NonConvergent(
+            "Pearson3 likelihood has no finite representable fit".into(),
+        ))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StudentTObservation {
     square: f64,
@@ -3679,6 +4043,184 @@ where
         FitError::NonConvergent("MLE parameters are not finite or are outside their domains".into())
     })?;
     finish(values, result.nit, result.nfev)
+}
+
+#[cfg(test)]
+mod noncentral_t_pearson3_tests {
+    use super::{noncentral_t_log_density, pearson3_log_density};
+    use crate::{ContinuousDistribution, FitError, NoncentralT, Pearson3, StudentT};
+
+    #[test]
+    fn noncentral_t_density_matches_scipy_across_heavy_tails_and_normal_limit() {
+        // scipy.stats.nct.logpdf, SciPy 1.17.1; fixed location and unit scale.
+        for (df, nc, x, expected) in [
+            (0.2, 1.3, -100.0, -9.874_971_608_632_3),
+            (0.2, 1.3, 0.2, -2.037_458_193_088_332),
+            (0.8, 1.3, 10_000.0, -16.860_784_226_058_602),
+            (1.5, -0.9, -5.0, -3.629_651_116_391_840_6),
+            (7.0, 2.0, 1.0, -1.423_811_295_467_756_4),
+            (7.0, 2.0, 10.0, -7.548_720_762_013_509),
+            (50.0, 3.0, -2.0, -13.026_231_569_693_28),
+            (100_000.0, 2.0, 3.0, -1.418_948_533_182_094),
+        ] {
+            let actual = noncentral_t_log_density(df, nc, x);
+            assert!(
+                (actual - expected).abs() < 2.0e-10,
+                "nct(df={df}, nc={nc}).logpdf({x})={actual}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn noncentral_t_density_preserves_symmetry_and_representable_extreme_logs() {
+        for df in [0.2, 0.8, 7.0, 100_000.0] {
+            for x in [-1.0e200, -2.0, 0.0, 1.0, 1.0e200] {
+                let central = StudentT::new(df).logpdf(x);
+                assert_eq!(noncentral_t_log_density(df, 0.0, x), central);
+                assert_eq!(
+                    noncentral_t_log_density(df, 1.3, x),
+                    noncentral_t_log_density(df, -1.3, -x)
+                );
+            }
+            assert_eq!(
+                noncentral_t_log_density(df, 1.3, 0.0),
+                StudentT::new(df).logpdf(0.0) - 0.5 * 1.3 * 1.3
+            );
+        }
+        let distribution = NoncentralT::new(0.8, 1.3);
+        assert!(distribution.logpdf(1.0e200).is_finite());
+        assert_eq!(distribution.pdf(1.0e200), 0.0);
+        assert_eq!(distribution.logpdf(f64::INFINITY), f64::NEG_INFINITY);
+        assert!(distribution.logpdf(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn noncentral_t_density_avoids_large_peak_cancellation() {
+        // At nc=x=sqrt(df), the limiting variance is 1+nc^2/(2*df)=1.5.
+        // These finite-df corrections are far below floating-point precision.
+        let expected = -0.5 * (3.0 * std::f64::consts::PI).ln();
+        for (df, nc) in [(1.0e20, 1.0e10), (1.0e24, 1.0e12)] {
+            let actual = noncentral_t_log_density(df, nc, nc);
+            assert!(
+                (actual - expected).abs() < 2.0e-12,
+                "df={df}, nc={nc}: {actual}"
+            );
+        }
+        // A large noncentrality also requires a rigorous tail bound that
+        // remains meaningful when the unscaled slope is extremely small.
+        let nc = 1.0e100_f64;
+        let expected = -nc.ln() + 0.5 * (2.0 / std::f64::consts::PI).ln() - 0.5;
+        let actual = noncentral_t_log_density(1.0, nc, nc);
+        assert!((actual - expected).abs() < 2.0e-12, "large nc: {actual}");
+    }
+
+    #[test]
+    fn pearson3_density_matches_scipy_and_resolves_small_skew() {
+        // scipy.stats.pearson3.logpdf, SciPy 1.17.1.
+        for (skew, x, expected) in [
+            (0.02, -0.4, -0.995_152_820_537_194_7),
+            (0.02, 0.0, -0.918_946_866_523_336_7),
+            (0.02, 5.0, -13.066_095_336_393_781),
+            (0.5, -0.4, -0.904_553_923_991_678),
+            (0.5, 1.0, -1.576_992_919_411_14),
+            (1.0, 0.0, -0.939_729_205_308_438_2),
+            (1.0, 5.0, -7.181_440_299_822_334),
+            (-1.5, -0.4, -1.294_628_416_635_984_3),
+            (-1.5, 1.0, -0.710_251_792_092_836_6),
+        ] {
+            let actual = pearson3_log_density(skew, x);
+            assert!(
+                (actual - expected).abs() < 2.0e-10,
+                "pearson3(skew={skew}).logpdf({x})={actual}, expected {expected}"
+            );
+        }
+        // At zero, logpdf=-log(2*pi)/2-R(4/skew^2). The leading
+        // Stirling remainder is skew^2/48; higher terms are below one ulp.
+        let skew = 1.0e-4;
+        let expected = -0.5 * std::f64::consts::TAU.ln() - skew * skew / 48.0;
+        assert!((pearson3_log_density(skew, 0.0) - expected).abs() < 3.0e-16);
+        assert!(Pearson3::new(0.02).pdf(0.0).is_finite());
+    }
+
+    #[test]
+    fn pearson3_density_respects_oriented_support_and_boundary_shapes() {
+        for skew in [0.5, 1.0, 2.0, 3.0] {
+            let endpoint = -2.0 / skew;
+            for x in [endpoint - 1.0, endpoint, 0.0, 10.0] {
+                assert_eq!(
+                    pearson3_log_density(skew, x),
+                    pearson3_log_density(-skew, -x)
+                );
+            }
+            assert_eq!(
+                pearson3_log_density(skew, endpoint - 1.0),
+                f64::NEG_INFINITY
+            );
+        }
+        assert_eq!(pearson3_log_density(2.0, -1.0), 0.0);
+        assert_eq!(pearson3_log_density(-2.0, 1.0), 0.0);
+        assert_eq!(pearson3_log_density(3.0, -2.0 / 3.0), f64::INFINITY);
+        assert_eq!(pearson3_log_density(1.0, -2.0), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn pearson3_density_resolves_adjacent_support_distances() {
+        let endpoint = -100.0_f64;
+        let first = f64::from_bits(endpoint.to_bits() - 1);
+        let second = f64::from_bits(endpoint.to_bits() - 2);
+        let first_log = pearson3_log_density(0.02, first);
+        let second_log = pearson3_log_density(0.02, second);
+        assert!(first_log.is_finite() && second_log.is_finite());
+        // The transformed gamma coordinates differ by exactly a factor
+        // of two. Their density ratio removes the gamma normalization.
+        let expected = 9_999.0 * std::f64::consts::LN_2 - 100.0 * (second - first);
+        assert!((second_log - first_log - expected).abs() < 1.0e-9);
+        assert_eq!(first_log, pearson3_log_density(-0.02, -first));
+        assert_eq!(second_log, pearson3_log_density(-0.02, -second));
+    }
+
+    #[test]
+    fn noncentral_t_fit_supports_two_observation_likelihoods() {
+        let sample = [-10.0, 10.0];
+        let fitted = NoncentralT::try_fit(&sample).expect("two distinct observations admit an MLE");
+        assert!(fitted.df > 0.0 && fitted.df < 2.0);
+        let likelihood = |df, nc| {
+            let candidate = NoncentralT::new(df, nc);
+            sample.iter().map(|&x| candidate.logpdf(x)).sum::<f64>()
+        };
+        let best = likelihood(fitted.df, fitted.nc);
+        assert!(best > likelihood(fitted.df * 0.95, fitted.nc));
+        assert!(best > likelihood(fitted.df * 1.05, fitted.nc));
+        assert!(best > likelihood(fitted.df, fitted.nc - 0.05));
+        assert!(best > likelihood(fitted.df, fitted.nc + 0.05));
+        assert!(matches!(
+            NoncentralT::try_fit(&[1.0]),
+            Err(FitError::InsufficientData { .. })
+        ));
+    }
+
+    #[test]
+    fn new_shape_fits_reject_invalid_or_unbounded_likelihoods() {
+        fn check_invalid_sample<T>(fit: impl Fn(&[f64]) -> Result<T, FitError>) {
+            assert!(matches!(fit(&[]), Err(FitError::InsufficientData { .. })));
+            assert!(matches!(
+                fit(&[0.0, f64::NAN, 1.0]),
+                Err(FitError::UnsupportedData(_))
+            ));
+            assert!(matches!(
+                fit(&[2.0, 2.0, 2.0]),
+                Err(FitError::NonConvergent(_))
+            ));
+        }
+        check_invalid_sample(NoncentralT::try_fit);
+        check_invalid_sample(Pearson3::try_fit);
+        for sample in [[-0.5, 0.0, 2.0], [-2.0, 0.0, 0.5]] {
+            assert!(matches!(
+                Pearson3::try_fit(&sample),
+                Err(FitError::NonConvergent(_))
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

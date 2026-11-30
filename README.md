@@ -1361,7 +1361,7 @@ A condensed list of every distribution in `fsci-stats` with its parameter conven
 | `IrwinHall` | `n` | sum of `n` Uniform(0,1) |
 | `JohnsonSU` / `JohnsonSB` | `a`, `b`, `loc`, `scale` | |
 | `RDist` | `c` | symmetric beta |
-| `Pearson3` | `skew`, `loc`, `scale` | |
+| `Pearson3` | `skew` | standardized at location zero and scale one; use `LocationScale` for an affine model |
 | `ExponNorm` | `K`, `loc`, `scale` | normal + exponential convolution |
 | `ExponWeibull` / `ExponPow` | `a`, `c`, `loc`, `scale` | |
 | `FatigueLife` (Birnbaum-Saunders) | `c`, `loc`, `scale` | |
@@ -1410,6 +1410,15 @@ an inherent method, and several bounded-support types add a `support() ->
 &[f64]` accessor.
 
 `Cauchy::try_fit` estimates location and scale by maximum likelihood.
+`NoncentralT::try_fit` estimates positive degrees of freedom and noncentrality
+by likelihood with location fixed at zero and scale fixed at one; heavy-tailed
+fits with degrees of freedom below two are supported. `Pearson3::try_fit`
+estimates skewness under the same fixed location and scale, respecting the
+sample-dependent support and considering both skew signs and the normal limit.
+These fits report `FitError::NonConvergent` for an unbounded likelihood or an
+unattained boundary maximum instead of returning a moment estimate. Both use
+stable log densities, including near-normal shapes and tail observations.
+
 `ExponNorm::try_fit` estimates its positive shape with location fixed at zero
 and scale fixed at one, comparing multiple likelihood basins with the normal
 boundary. An unbounded likelihood or a maximum that exists only at an excluded

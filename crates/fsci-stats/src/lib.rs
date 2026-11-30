@@ -2536,23 +2536,6 @@ impl NoncentralT {
         Self { df, nc }
     }
 
-    /// Upper integration limit S_max for the chi-scaled variable
-    /// S = sqrt(W/ν) so that P(S > S_max) is below ~1e-19 for the
-    /// supported range of ν. Uses the Cornish-Fisher tail expansion
-    /// for χ²(ν) at z = 10 standard deviations beyond the mean.
-    fn cdf_pdf_s_max(nu: f64) -> f64 {
-        let z_max: f64 = 10.0;
-        let w_max = nu + z_max * (2.0 * nu).sqrt() + (z_max * z_max - 1.0) * (2.0 / 3.0);
-        (w_max / nu).sqrt()
-    }
-
-    /// log of the density of S = sqrt(W/ν) for W ~ χ²(ν).
-    fn log_pdf_s(nu: f64, s: f64) -> f64 {
-        // pdf_S(s) = ν^(ν/2) · s^(ν-1) · exp(-ν s² / 2) / (2^(ν/2 - 1) · Γ(ν/2))
-        let log_norm = (nu / 2.0) * nu.ln() - (nu / 2.0 - 1.0) * 2.0_f64.ln() - ln_gamma(nu / 2.0);
-        log_norm + (nu - 1.0) * s.ln() - 0.5 * nu * s * s
-    }
-
     /// CDF via numerical integration over the chi-scaled distribution.
     ///
     /// F_nct(t; ν, μ) = E_W[Φ(t·sqrt(W/ν) - μ)] for W ~ χ²(ν), which after
@@ -2610,118 +2593,6 @@ impl NoncentralT {
             q *= half / (jf2 + 0.5);
         }
         (phi_neg_delta + 0.5 * series).clamp(0.0, 1.0)
-    }
-
-    /// PDF via the same chi-scaled quadrature.
-    ///
-    /// pdf_T_nc(x; ν, μ) = ∂/∂x F_nct(x; ν, μ)
-    ///                   = ∫_0^∞ s · φ(x·s - μ) · pdf_S(s) ds
-    /// where φ is the standard normal pdf.
-    fn nct_pdf_integrate(&self, x: f64) -> f64 {
-        if x.is_nan() || self.nc.is_nan() || self.df.is_nan() {
-            return f64::NAN;
-        }
-        if !x.is_finite() {
-            return 0.0;
-        }
-        if self.nc.abs() < 1e-10 {
-            return StudentT::new(self.df).pdf(x);
-        }
-
-        let nu = self.df;
-        let mu = self.nc;
-
-        let s_max = Self::cdf_pdf_s_max(nu);
-        let steps = 2000usize;
-        let h = s_max / steps as f64;
-
-        let log_phi_const = -0.5 * (2.0 * PI).ln();
-
-        let integrand = |s: f64| -> f64 {
-            if s <= 0.0 {
-                return 0.0;
-            }
-            let arg = x * s - mu;
-            let log_total = Self::log_pdf_s(nu, s) + log_phi_const - 0.5 * arg * arg + s.ln();
-            if log_total < -700.0 {
-                return 0.0;
-            }
-            log_total.exp()
-        };
-
-        let mut sum = integrand(0.0) + integrand(s_max);
-        for i in 1..steps {
-            let s = i as f64 * h;
-            let coef = if i % 2 == 0 { 2.0 } else { 4.0 };
-            sum += coef * integrand(s);
-        }
-        (sum * h / 3.0).max(0.0)
-    }
-
-    /// log-PDF via a peak-centered (Laplace) Simpson quadrature in log-space.
-    ///
-    /// The log-integrand `g(s) = log_pdf_S(ν,s) + ln s − ½(x·s−μ)² − ½ln(2π)`
-    /// is strictly concave; its peak is the positive root of
-    /// `(ν+x²)s² − xμ·s − ν = 0`. For large |x| the peak sits at `s* ∝ 1/x`,
-    /// which the fixed `[0, s_max]` grid in `nct_pdf_integrate` cannot resolve
-    /// (so the pdf collapses to 0). Centering the grid on `s*` with width set by
-    /// the local curvature resolves the peak for any x, and the log-space
-    /// (logsumexp) accumulation stays finite where the linear integral
-    /// underflows. frankenscipy-7m3xk
-    fn nct_logpdf_integrate(&self, x: f64) -> f64 {
-        if x.is_nan() || self.nc.is_nan() || self.df.is_nan() {
-            return f64::NAN;
-        }
-        if !x.is_finite() {
-            return f64::NEG_INFINITY;
-        }
-        if self.nc.abs() < 1e-10 {
-            return StudentT::new(self.df).logpdf(x);
-        }
-        let nu = self.df;
-        let mu = self.nc;
-        // Peak s* = root of (ν+x²)s² − xμ·s − ν = 0 (the +√ root is positive).
-        let aa = nu + x * x;
-        let disc = (x * mu * x * mu + 4.0 * aa * nu).sqrt();
-        let s_star = (x * mu + disc) / (2.0 * aa);
-        // −g''(s*) = ν/s*² + ν + x²; width is one curvature std.
-        let width = 1.0 / (nu / (s_star * s_star) + nu + x * x).sqrt();
-        let lo = (s_star - 10.0 * width).max(1.0e-12);
-        let hi = s_star + 10.0 * width;
-        let steps = 1024usize;
-        let h = (hi - lo) / steps as f64;
-        let log_phi_const = -0.5 * (2.0 * PI).ln();
-        let g = |s: f64| -> f64 {
-            if s <= 0.0 {
-                return f64::NEG_INFINITY;
-            }
-            let arg = x * s - mu;
-            Self::log_pdf_s(nu, s) + s.ln() + log_phi_const - 0.5 * arg * arg
-        };
-        let mut max = f64::NEG_INFINITY;
-        let mut terms: Vec<f64> = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let s = lo + i as f64 * h;
-            let coef: f64 = if i == 0 || i == steps {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            let t = coef.ln() + g(s);
-            if t.is_finite() {
-                if t > max {
-                    max = t;
-                }
-                terms.push(t);
-            }
-        }
-        if !max.is_finite() {
-            return f64::NEG_INFINITY;
-        }
-        let lse = max + terms.iter().map(|&t| (t - max).exp()).sum::<f64>().ln();
-        (h / 3.0).ln() + lse
     }
 
     /// Survival function via the complementary Lenth (1989) series.
@@ -2783,11 +2654,11 @@ impl NoncentralT {
 
 impl ContinuousDistribution for NoncentralT {
     fn pdf(&self, x: f64) -> f64 {
-        self.nct_pdf_integrate(x)
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        self.nct_logpdf_integrate(x)
+        mle::noncentral_t_log_density(self.df, self.nc, x)
     }
 
     fn cdf(&self, x: f64) -> f64 {
@@ -2918,43 +2789,11 @@ impl ContinuousDistribution for NoncentralT {
         }
     }
 
+    /// Fit df and noncentrality by likelihood with location zero and scale
+    /// one. Degrees of freedom below two are supported; a Gaussian-boundary
+    /// supremum or exhausted optimizer is a typed error, not a moment fit.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        validate_finite_fit_data(data, 3, "NoncentralT")?;
-        let mean = sample_mean(data);
-        let var = sample_population_variance(data);
-        if !var.is_finite() || var <= 0.0 {
-            return Err(FitError::NonConvergent(
-                "NoncentralT fit needs positive sample variance".to_owned(),
-            ));
-        }
-
-        let mut best = None::<(f64, f64, f64)>;
-        for step in 0..=1980 {
-            let df = 2.05 + 0.1 * step as f64;
-            let log_a = 0.5 * (df / 2.0).ln() + ln_gamma((df - 1.0) / 2.0) - ln_gamma(df / 2.0);
-            let a = log_a.exp();
-            if !a.is_finite() || a <= 0.0 {
-                continue;
-            }
-            let nc = mean / a;
-            let candidate = Self { df, nc };
-            let model_var = candidate.var();
-            if !model_var.is_finite() || model_var <= 0.0 {
-                continue;
-            }
-            let error = ((model_var / var).ln()).abs();
-            if best.is_none_or(|(_, _, best_error)| error < best_error) {
-                best = Some((df, nc, error));
-            }
-        }
-
-        if let Some((df, nc, _)) = best {
-            Ok(Self { df, nc })
-        } else {
-            Err(FitError::NonConvergent(
-                "NoncentralT moment fit did not find finite df/nc".to_owned(),
-            ))
-        }
+        mle::noncentral_t_mle(data)
     }
 
     fn skewness(&self) -> f64 {
@@ -17504,14 +17343,6 @@ fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
     unwrap_special_scalar(fsci_special::betainc_scalar(a, b, x, active_stats_mode()))
 }
 
-fn modified_bessel_i(order: f64, x: f64) -> f64 {
-    unwrap_special_tensor(fsci_special::iv(
-        &fsci_special::SpecialTensor::RealScalar(order),
-        &fsci_special::SpecialTensor::RealScalar(x),
-        active_stats_mode(),
-    ))
-}
-
 fn modified_bessel_k(order: f64, x: f64) -> f64 {
     unwrap_special_tensor(fsci_special::kv(
         &fsci_special::SpecialTensor::RealScalar(order),
@@ -19216,51 +19047,11 @@ impl ContinuousDistribution for Pearson3 {
     }
 
     fn pdf(&self, x: f64) -> f64 {
-        const NORMAL_TRANSITION: f64 = 1.6e-5;
-        let skew = self.skew;
-        if skew.abs() < NORMAL_TRANSITION {
-            return standard_normal_pdf(x);
-        }
-
-        let beta = 2.0 / skew;
-        let alpha = beta * beta;
-        let zeta = -beta;
-        let transx = beta * (x - zeta);
-        if transx < 0.0 {
-            return 0.0;
-        }
-
-        beta.abs() * transx.powf(alpha - 1.0) * (-transx).exp() / ln_gamma(alpha).exp()
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        const NORMAL_TRANSITION: f64 = 1.6e-5;
-        let skew = self.skew;
-        if skew.abs() < NORMAL_TRANSITION {
-            // Standard normal: ln pdf = -x^2/2 - ln(sqrt(2pi)).
-            return -0.5 * x * x - 0.5 * (2.0 * PI).ln();
-        }
-        let beta = 2.0 / skew;
-        let alpha = beta * beta;
-        let zeta = -beta;
-        let transx = beta * (x - zeta);
-        if transx < 0.0 {
-            return f64::NEG_INFINITY;
-        }
-        if transx == 0.0 {
-            return if alpha < 1.0 {
-                f64::INFINITY
-            } else if alpha == 1.0 {
-                beta.abs().ln()
-            } else {
-                f64::NEG_INFINITY
-            };
-        }
-        // pdf = |beta|*transx^(alpha-1)*exp(-transx)/gamma(alpha). The default
-        // logpdf = ln(pdf) returns -inf once pdf underflows to 0 in the tail
-        // (e.g. pearson3(0.5).pdf(1000)=0 but scipy logpdf=-3918). Evaluate the
-        // log directly so it stays finite.
-        beta.abs().ln() + (alpha - 1.0) * transx.ln() - transx - ln_gamma(alpha)
+        mle::pearson3_log_density(self.skew, x)
     }
 
     fn cdf(&self, x: f64) -> f64 {
@@ -19425,48 +19216,11 @@ impl ContinuousDistribution for Pearson3 {
         alpha + ln_gamma(alpha) + (1.0 - alpha) * fsci_special::digamma_scalar(alpha) + scale.ln()
     }
 
+    /// Fit the standardized family's shape by likelihood. Location and
+    /// scale stay fixed; the estimator therefore need not equal sample
+    /// skewness or remain invariant under a rescaling of the observations.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        if data.len() < 3 {
-            return Err(FitError::InsufficientData {
-                required: 3,
-                actual: data.len(),
-            });
-        }
-        for &x in data {
-            if !x.is_finite() {
-                return Err(FitError::UnsupportedData(format!(
-                    "Pearson3 data contains non-finite value: {x}"
-                )));
-            }
-        }
-        // Method-of-moments skewness estimator g₁ = m₃ / m₂^1.5,
-        // where m_k is the k-th central moment. Pearson3 in this crate
-        // is the standardized form (loc=0, scale=1), so its single shape
-        // parameter is the skewness — and the natural estimator is
-        // exactly the sample skewness.
-        let n = data.len() as f64;
-        let mean: f64 = data.iter().sum::<f64>() / n;
-        let mut m2 = 0.0_f64;
-        let mut m3 = 0.0_f64;
-        for &x in data {
-            let d = x - mean;
-            m2 += d * d;
-            m3 += d * d * d;
-        }
-        m2 /= n;
-        m3 /= n;
-        if !m2.is_finite() || m2 <= 0.0 {
-            return Err(FitError::NonConvergent(format!(
-                "Pearson3 fit: sample variance {m2} is non-positive"
-            )));
-        }
-        let skew = m3 / m2.powf(1.5);
-        if !skew.is_finite() {
-            return Err(FitError::NonConvergent(format!(
-                "Pearson3 fit: skew estimate {skew} is non-finite"
-            )));
-        }
-        Ok(Self { skew })
+        mle::pearson3_mle(data)
     }
 }
 
@@ -103654,47 +103408,54 @@ mod tests {
     }
 
     #[test]
-    fn pearson3_fit_zero_skew_for_symmetric_data() {
-        // Symmetric data around 0 must have zero sample skewness.
+    fn pearson3_fit_compares_normal_and_finite_support_boundaries() {
+        // The standardized family keeps scale fixed. Even though this
+        // sample has zero sample skewness, its MLE is an exponential
+        // boundary shape, with either sign attaining the same likelihood.
         let data: Vec<f64> = (-100..=100).map(|i| i as f64 * 0.01).collect();
         let fitted = Pearson3::try_fit(&data).expect("fit");
-        assert!(
-            fitted.skew.abs() < 1e-12,
-            "symmetric data should yield zero skew, got {}",
-            fitted.skew
-        );
+        assert_eq!(fitted.skew.abs(), 2.0);
+        let likelihood: f64 = data.iter().map(|&x| fitted.logpdf(x)).sum();
+        let normal: f64 = data.iter().map(|&x| Normal::standard().logpdf(x)).sum();
+        assert!(likelihood > normal + 17.0);
+        assert!((likelihood + 201.0).abs() < 1.0e-10);
     }
 
     #[test]
     fn pearson3_fit_metamorphic_sign_invariance_under_negation() {
         // skew(-x) = -skew(x).
-        let data: Vec<f64> = (1..=200).map(|i| (i as f64 / 50.0).powi(2)).collect();
+        let data = [-1.5, -0.5, 0.0, 0.2, 0.4, 0.8, 8.0];
         let pos = Pearson3::try_fit(&data).unwrap();
         let neg_data: Vec<f64> = data.iter().map(|x| -x).collect();
         let neg = Pearson3::try_fit(&neg_data).unwrap();
         assert!(
-            (pos.skew + neg.skew).abs() < 1e-10,
+            (pos.skew + neg.skew).abs() < 1e-6,
             "negation flips skew: pos={}, neg={}",
             pos.skew,
             neg.skew
         );
+        // Independent simplex searches need not return identical rounded
+        // parameters; the reflected optimized likelihood must agree tightly.
+        let positive_likelihood: f64 = data.iter().map(|&x| pos.logpdf(x)).sum();
+        let negative_likelihood: f64 = neg_data.iter().map(|&x| neg.logpdf(x)).sum();
+        assert!((positive_likelihood - negative_likelihood).abs() < 1e-12);
     }
 
     #[test]
-    fn pearson3_fit_metamorphic_scale_invariance() {
-        // Skewness is scale-invariant: skew(α x) = skew(x) for α > 0.
-        let data: Vec<f64> = (1..=500)
-            .map(|i| (i as f64 / 100.0).powi(2) - 5.0)
-            .collect();
-        let a = Pearson3::try_fit(&data).unwrap();
-        let scaled: Vec<f64> = data.iter().map(|x| 7.5 * x).collect();
-        let b = Pearson3::try_fit(&scaled).unwrap();
-        assert!(
-            (a.skew - b.skew).abs() < 1e-10,
-            "scale invariance violated: {} vs {}",
-            a.skew,
-            b.skew
-        );
+    fn pearson3_fit_preserves_sample_support_and_maximizes_likelihood() {
+        let data = [-1.5, -0.5, 0.0, 0.2, 0.4, 0.8, 8.0];
+        let fitted = Pearson3::try_fit(&data).unwrap();
+        assert!(data.iter().all(|&x| fitted.logpdf(x).is_finite()));
+        let likelihood = |skew| {
+            let distribution = Pearson3::new(skew);
+            data.iter().map(|&x| distribution.logpdf(x)).sum::<f64>()
+        };
+        // The previous sample-skewness estimate excludes the first datum.
+        assert_eq!(likelihood(1.798_140_701_273_735_4), f64::NEG_INFINITY);
+        // scipy.stats.pearson3.fit(data, floc=0, fscale=1), SciPy 1.17.1.
+        assert!(likelihood(fitted.skew) >= -19.286_512_386_427_14 - 1.0e-9);
+        assert!(likelihood(fitted.skew) > likelihood(fitted.skew - 0.01));
+        assert!(likelihood(fitted.skew) > likelihood(fitted.skew + 0.01));
     }
 
     #[test]
@@ -105390,22 +105151,30 @@ mod tests {
         let fitted = TukeyLambda::try_fit(&[-tukey_std, tukey_std]).expect("TukeyLambda fit");
         assert_close(fitted.lam, 1.0, 1e-6, "TukeyLambda variance inversion");
 
-        let true_nct = NoncentralT::new(8.05, 1.1);
-        let nct_mean = true_nct.mean();
-        let nct_std = true_nct.var().sqrt();
-        let fitted = NoncentralT::try_fit(&[
-            nct_mean - nct_std,
-            nct_mean + nct_std,
-            nct_mean - nct_std,
-            nct_mean + nct_std,
-        ])
-        .expect("NoncentralT fit");
+        let heavy_tails = [-10.0, -3.0, -0.5, 0.0, 1.0, 2.0, 4.0, 8.0, 32.0, 100.0];
+        let fitted = NoncentralT::try_fit(&heavy_tails).expect("NoncentralT fit");
         assert!(
-            (fitted.df - true_nct.df).abs() <= 0.11 && (fitted.nc - true_nct.nc).abs() <= 0.03,
+            fitted.df > 0.0 && fitted.df < 2.0 && fitted.nc.is_finite(),
             "NoncentralT fit got df={}, nc={}",
             fitted.df,
             fitted.nc
         );
+        let likelihood = |df, nc| {
+            let distribution = NoncentralT::new(df, nc);
+            heavy_tails
+                .iter()
+                .map(|&x| distribution.logpdf(x))
+                .sum::<f64>()
+        };
+        let best = likelihood(fitted.df, fitted.nc);
+        for (df, nc) in [
+            (0.95 * fitted.df, fitted.nc),
+            (1.05 * fitted.df, fitted.nc),
+            (fitted.df, fitted.nc - 0.05),
+            (fitted.df, fitted.nc + 0.05),
+        ] {
+            assert!(best > likelihood(df, nc));
+        }
 
         let skewed = [-0.3_f64, 0.0, 0.5, 1.2, 2.0];
         let fitted = SkewNorm::try_fit(&skewed).expect("SkewNorm fit");
