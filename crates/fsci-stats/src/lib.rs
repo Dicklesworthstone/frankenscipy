@@ -11729,6 +11729,67 @@ fn von_mises_bessel_i0_ratios(kappa: f64, k_max: usize) -> Vec<f64> {
     r
 }
 
+const VON_MISES_QUADRATURE_KAPPA: f64 = 64.0;
+
+/// Integrate the exact density in t = sqrt(kappa) * theta, optionally weighted
+/// by t^power, from the physical angle lower_angle. Concentration changes the
+/// coordinates, not the distribution. Since sin(theta/2) >= theta/pi on
+/// [0, pi], normalized mass beyond t=64 is below exp(-833), less than the
+/// smallest f64 subnormal. Smaller supports are integrated in full. At most
+/// 64 panels keep work bounded for every finite concentration.
+fn von_mises_scaled_integral(kappa: f64, lower_angle: f64, power: i32) -> f64 {
+    if !kappa.is_finite() || !lower_angle.is_finite() {
+        return f64::NAN;
+    }
+    let scale = kappa.sqrt();
+    let lower = lower_angle * scale;
+    // Form the physical distance first: lower_angle*scale can round to
+    // PI*scale even for the representable angle immediately below PI.
+    let remaining = (64.0 - lower).min((PI - lower_angle) * scale);
+    if remaining <= 0.0 {
+        return 0.0;
+    }
+    let panels = remaining.ceil() as usize;
+    let width = remaining / panels as f64;
+    let mut integral = 0.0;
+    let mut compensation = 0.0;
+    for panel in 0..panels {
+        let a = panel as f64 * width;
+        let b = if panel + 1 == panels {
+            remaining
+        } else {
+            (panel + 1) as f64 * width
+        };
+        let value = fsci_integrate::gauss_legendre(
+            |offset| {
+                // Exact E(lower+offset)-E(lower), preserving a tiny offset.
+                let half_angle_offset = (0.5 * offset) / scale;
+                let sum_sine = scale * (lower_angle + half_angle_offset).sin();
+                let difference_sine = scale * half_angle_offset.sin();
+                let t = lower + offset;
+                t.powi(power) * (-2.0 * sum_sine * difference_sine).exp()
+            },
+            a,
+            b,
+            32,
+        );
+        let corrected = value - compensation;
+        let next = integral + corrected;
+        compensation = (next - integral) - corrected;
+        integral = next;
+    }
+    // Multiply the scaled Bessel value before sqrt(kappa), avoiding overflow.
+    let normalizer = (2.0 * PI * fsci_special::i0e_scalar(kappa)) * scale;
+    if lower_angle == 0.0 {
+        integral / normalizer
+    } else {
+        let half_sine = scale * (0.5 * lower_angle).sin();
+        let energy = 2.0 * half_sine * half_sine;
+        // Apply the tail amplitude once, preserving subnormal probabilities.
+        (integral.ln() - normalizer.ln() - energy).exp()
+    }
+}
+
 /// Number of significant Bessel-Fourier terms for VonMises at concentration κ
 /// (ratios decay super-exponentially past k ≈ κ).
 fn von_mises_k_max(kappa: f64) -> usize {
@@ -11789,6 +11850,14 @@ impl VonMises {
             // κ = 0 is the circular uniform.
             return ((z + PI) / (2.0 * PI)).clamp(0.0, 1.0);
         }
+        if kappa >= VON_MISES_QUADRATURE_KAPPA {
+            if z == 0.0 {
+                return 0.5;
+            }
+            // Integrate the smaller tail directly, retaining tiny probabilities.
+            let tail = von_mises_scaled_integral(kappa, z.abs(), 0).clamp(0.0, 0.5);
+            return if z < 0.0 { tail } else { 1.0 - tail };
+        }
         // F(z) = (z+π)/2π + (1/π) Σ_k (I_k(κ)/I_0(κ))/k sin(kz). Stream all ratios
         // via one Miller recurrence (O(κ)) — see `von_mises_bessel_i0_ratios`.
         let k_max = von_mises_k_max(kappa);
@@ -11804,9 +11873,10 @@ impl VonMises {
         ((z + PI) / (2.0 * PI) + sum / PI).clamp(0.0, 1.0)
     }
 
+    /// Circular variance 1 - I_1(kappa)/I_0(kappa), in [0, 1].
     #[must_use]
     pub fn circular_variance(&self) -> f64 {
-        self.var()
+        mle::von_mises_ratio_complement(self.kappa)
     }
 }
 
@@ -11825,6 +11895,15 @@ impl ContinuousDistribution for VonMises {
         let period = 2.0 * PI;
         let cycles = ((x - start) / period).floor();
         let reduced = x - cycles * period;
+        if self.kappa >= VON_MISES_QUADRATURE_KAPPA
+            && reduced > self.loc
+            && reduced < start + period
+        {
+            let tail = von_mises_scaled_integral(self.kappa, reduced - self.loc, 0)
+                .clamp(0.0, 0.5);
+            // Add the period first: cycles=-1 must retain a tiny negative CDF.
+            return (cycles + 1.0) - tail;
+        }
         cycles + self.base_cdf(reduced)
     }
 
@@ -11840,6 +11919,9 @@ impl ContinuousDistribution for VonMises {
         // frankenscipy.
         if self.kappa <= 0.0 {
             return PI * PI / 3.0; // circular uniform on [−π, π]
+        }
+        if self.kappa >= VON_MISES_QUADRATURE_KAPPA {
+            return 2.0 * von_mises_scaled_integral(self.kappa, 0.0, 2) / self.kappa;
         }
         // var = π²/3 + 4 Σ_{k≥1} (−1)^k (I_k/I_0)/k². Stream I_k/I_0 (O(κ), and no
         // 256-term truncation for large κ — see `von_mises_bessel_i0_ratios`).
@@ -11879,6 +11961,13 @@ impl ContinuousDistribution for VonMises {
         //   kurt = μ₄/var² − 3. frankenscipy.
         if self.kappa <= 0.0 {
             return -6.0 / 5.0; // excess kurtosis of the uniform on [−π, π]
+        }
+        if self.kappa >= VON_MISES_QUADRATURE_KAPPA {
+            // Form the ratio before rescaling; the unscaled fourth moment can
+            // underflow even when the variance and excess kurtosis are finite.
+            let m2 = 2.0 * von_mises_scaled_integral(self.kappa, 0.0, 2);
+            let m4 = 2.0 * von_mises_scaled_integral(self.kappa, 0.0, 4);
+            return m4 / (m2 * m2) - 3.0;
         }
         // μ₄ = π⁴/5 + 8 Σ_{k≥1} (−1)^k (π²/k² − 6/k⁴)(I_k/I_0). Stream I_k/I_0 (O(κ)).
         let k_max = von_mises_k_max(self.kappa);
