@@ -2465,13 +2465,87 @@ impl DiaMatrix {
     }
 
     pub fn to_csr(&self) -> SparseResult<CsrMatrix> {
-        use crate::ops::FormatConvertible;
-        self.to_coo()?.to_csr()
+        let (data, indices, indptr) = self.compressed_diagonals(false)?;
+        Ok(CsrMatrix::from_components_trusted_canonical(
+            self.shape, data, indices, indptr,
+        ))
     }
 
     pub fn to_csc(&self) -> SparseResult<CscMatrix> {
-        use crate::ops::FormatConvertible;
-        self.to_coo()?.to_csc()
+        let (data, indices, indptr) = self.compressed_diagonals(true)?;
+        Ok(CscMatrix {
+            shape: self.shape,
+            data,
+            indices,
+            indptr,
+            canonical: CanonicalMeta {
+                sorted_indices: true,
+                deduplicated: true,
+            },
+        })
+    }
+
+    /// Count nonzeros per row (or column), then scatter whole diagonals in
+    /// increasing minor-index order. Unique offsets guarantee unique indices.
+    /// Only the offset list needs sorting, even when raw DIA storage is unordered.
+    fn compressed_diagonals(
+        &self,
+        by_column: bool,
+    ) -> SparseResult<(Vec<f64>, Vec<usize>, Vec<usize>)> {
+        let major_len = if by_column {
+            self.shape.cols
+        } else {
+            self.shape.rows
+        };
+        let overflow = || SparseError::IndexOverflow {
+            message: "DIA compressed pointer array exceeds addressable memory".to_string(),
+        };
+        let pointer_len = major_len.checked_add(1).ok_or_else(overflow)?;
+        let mut indptr = Vec::new();
+        indptr
+            .try_reserve_exact(pointer_len)
+            .map_err(|_| overflow())?;
+        indptr.resize(pointer_len, 0usize);
+
+        let mut diagonals: Vec<_> = self.offsets.iter().copied().zip(&self.data).collect();
+        diagonals.sort_unstable_by_key(|&(offset, _)| offset);
+        if by_column {
+            // At fixed column c, the row is c - offset.
+            diagonals.reverse();
+        }
+        let starts = |offset: isize| {
+            let row = offset.min(0).unsigned_abs();
+            let col = offset.max(0) as usize;
+            if by_column { (col, row) } else { (row, col) }
+        };
+        for &(offset, diagonal) in &diagonals {
+            let (major, _) = starts(offset);
+            for (i, &value) in diagonal.iter().enumerate() {
+                indptr[major + i + 1] += usize::from(value != 0.0);
+            }
+        }
+        for major in 0..major_len {
+            indptr[major + 1] += indptr[major];
+        }
+
+        let nnz = indptr[major_len];
+        let mut data = vec![0.0; nnz];
+        let mut indices = vec![0; nnz];
+        for (offset, diagonal) in diagonals {
+            let (major, minor) = starts(offset);
+            for (i, &value) in diagonal.iter().enumerate() {
+                if value != 0.0 {
+                    let cursor = &mut indptr[major + i];
+                    data[*cursor] = value;
+                    indices[*cursor] = minor + i;
+                    *cursor += 1;
+                }
+            }
+        }
+        // The fill advanced each start pointer to the end of its segment.
+        indptr.rotate_right(1);
+        indptr[0] = 0;
+        Ok((data, indices, indptr))
     }
 }
 

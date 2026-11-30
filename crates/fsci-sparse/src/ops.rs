@@ -178,11 +178,11 @@ impl FormatConvertible for CscMatrix {
 
 impl FormatConvertible for DiaMatrix {
     fn to_csr(&self) -> SparseResult<CsrMatrix> {
-        self.to_coo()?.to_csr()
+        DiaMatrix::to_csr(self)
     }
 
     fn to_csc(&self) -> SparseResult<CscMatrix> {
-        self.to_coo()?.to_csc()
+        DiaMatrix::to_csc(self)
     }
 
     fn to_coo(&self) -> SparseResult<CooMatrix> {

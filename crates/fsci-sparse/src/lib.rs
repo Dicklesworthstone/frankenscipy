@@ -1613,6 +1613,22 @@ mod tests {
     }
 
     #[test]
+    fn dia_rejects_unrepresentable_compressed_pointer_length() {
+        let tall = DiaMatrix::new(Shape2D::new(usize::MAX, 0), vec![], vec![]).unwrap();
+        assert!(matches!(
+            tall.to_csr(),
+            Err(SparseError::IndexOverflow { .. })
+        ));
+        assert_eq!(tall.to_csc().unwrap().indptr(), &[0]);
+        let wide = DiaMatrix::new(Shape2D::new(0, usize::MAX), vec![], vec![]).unwrap();
+        assert!(matches!(
+            wide.to_csc(),
+            Err(SparseError::IndexOverflow { .. })
+        ));
+        assert_eq!(wide.to_csr().unwrap().indptr(), &[0]);
+    }
+
+    #[test]
     fn dia_to_coo_preserves_dense_semantics() {
         let dia = DiaMatrix::from_diagonals(
             Shape2D::new(3, 4),
@@ -2305,6 +2321,46 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(PROPTEST_CASES))]
+
+        #[test]
+        fn prop_dia_compressed_matches_coo(
+            rows in 0..20usize,
+            cols in 0..20usize,
+            width in 0..25usize,
+            diagonals in proptest::collection::vec((-22isize..23, any::<usize>()), 0..24),
+        ) {
+            let values = [
+                0.0, -0.0, f64::from_bits(1), -3.25, f64::INFINITY,
+                f64::from_bits(0x7ff8_0000_0000_0042),
+            ];
+            let mut offsets = Vec::new();
+            let mut data = Vec::new();
+            for (offset, seed) in diagonals {
+                if !offsets.contains(&offset) {
+                    offsets.push(offset);
+                    let start = seed % values.len();
+                    data.push((0..width).map(|i| values[(start + i) % values.len()]).collect());
+                }
+            }
+            let dia = DiaMatrix::new(Shape2D::new(rows, cols), data, offsets).unwrap();
+            let coo = dia.to_coo().unwrap();
+            let view: &dyn FormatConvertible = &dia;
+            let csr = view.to_csr().unwrap();
+            let csc = view.to_csc().unwrap();
+            let expected_csr = coo.to_csr().unwrap();
+            let expected_csc = coo.to_csc().unwrap();
+            let bits = |xs: &[f64]| xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(csr.shape(), expected_csr.shape());
+            prop_assert_eq!(csr.canonical_meta(), expected_csr.canonical_meta());
+            prop_assert_eq!(csr.indptr(), expected_csr.indptr());
+            prop_assert_eq!(csr.indices(), expected_csr.indices());
+            prop_assert_eq!(bits(csr.data()), bits(expected_csr.data()));
+            prop_assert_eq!(csc.shape(), expected_csc.shape());
+            prop_assert_eq!(csc.canonical_meta(), expected_csc.canonical_meta());
+            prop_assert_eq!(csc.indptr(), expected_csc.indptr());
+            prop_assert_eq!(csc.indices(), expected_csc.indices());
+            prop_assert_eq!(bits(csc.data()), bits(expected_csc.data()));
+        }
 
         #[test]
         fn prop_roundtrip_csr_csc_csr_preserves_values(case in sparse_case_strategy()) {
