@@ -25,17 +25,17 @@ fn yulesimon_mle_covers_infinite_mean_and_extreme_counts() {
     // At [1, 1, 1, 2], the score vanishes at α² − 3α − 8 = 0.
     let simple = YuleSimon::fit(&[1, 1, 1, 2]).unwrap();
     assert!((simple.alpha - (3.0 + 41.0_f64.sqrt()) * 0.5).abs() < 1e-13);
-    // scipy.optimize.minimize_scalar on -sum(scipy.stats.yulesimon.logpmf).
+    // Shapes solve the digamma likelihood score. NLLs use SciPy logpmf.
     for (data, alpha, nll) in [
-        (vec![1, 2, 4, 15, 110, 500], 0.3391938513, 28.54781697686818),
+        (vec![1, 2, 4, 15, 110, 500], 0.33919386470186, 28.54781697686818),
         (
             vec![1, i64::MAX, i64::MAX],
-            0.03357557486,
+            0.03357557633896,
             100.5207489060673,
         ),
     ] {
         let fitted = YuleSimon::try_fit(&data).unwrap();
-        assert!((fitted.alpha - alpha).abs() < 1e-8);
+        assert!((fitted.alpha - alpha).abs() < 3e-13);
         let actual = -data.iter().map(|&k| fitted.logpmf(k)).sum::<f64>();
         assert!((actual - nll).abs() < 1e-10);
     }
