@@ -7,6 +7,8 @@ repository.workspace = true
 description = "Probability distributions and statistical tests for FrankenSciPy"
 
 [features]
+# Arbitrary-precision Pearson statistics for integer counts and rational expectations.
+exact-counts = ["dep:num-rational"]
 # Perf-only provenance support for live-incumbent harnesses. Off by default so
 # the library itself does not acquire a production hashing dependency.
 stats-incumbent-bench = ["dep:sha2", "fsci-runtime/bench-harness"]
@@ -19,6 +21,7 @@ fsci-opt = { workspace = true }
 fsci-integrate = { workspace = true }
 fsci-fft = { workspace = true }
 rand = { workspace = true }
+num-rational = { version = "0.4.2", optional = true }
 sha2 = { version = "0.10.9", optional = true }
 
 [dev-dependencies]

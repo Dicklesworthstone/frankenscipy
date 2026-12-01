@@ -15,6 +15,8 @@ pub mod audit;
 pub mod censored;
 pub mod covariance;
 mod custom;
+#[cfg(feature = "exact-counts")]
+mod exact_counts;
 mod kde;
 mod landau;
 mod levy_stable;
@@ -23,6 +25,8 @@ mod permutation;
 pub mod qmc;
 
 pub use custom::{ContinuousDistributionSpec, CustomDistribution, make_distribution};
+#[cfg(feature = "exact-counts")]
+pub use exact_counts::{BigRational, chisquare_exact, expected_counts_exact};
 pub use kde::KdeBandwidth;
 
 pub use audit::{

@@ -1125,6 +1125,7 @@ dependencies = [
  "fsci-opt",
  "fsci-runtime",
  "fsci-special",
+ "num-rational",
  "proptest",
  "rand 0.10.4",
  "sha2 0.10.9",
