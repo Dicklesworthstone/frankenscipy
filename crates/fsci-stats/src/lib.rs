@@ -27767,8 +27767,8 @@ impl LevyStable {
     /// SciPy's `levy_stable._fitstart(data)` in S1: McCulloch's (1986) quantile estimates
     /// `(alpha, beta, loc, scale)` from the 5th, 25th, 50th, 75th and 95th percentiles
     /// (numpy's linear method), interpolated bilinearly in his tables as SciPy's
-    /// `RectBivariateSpline(kx=1, ky=1)` does. It is the start of SciPy's MLE `fit`, which is
-    /// not ported. All NaN for empty data, where SciPy raises.
+    /// `RectBivariateSpline(kx=1, ky=1)` does. This initializes the likelihood
+    /// optimization in [`Self::try_fit`]. All NaN for empty data, where SciPy raises.
     #[must_use]
     pub fn fitstart(data: &[f64]) -> (f64, f64, f64, f64) {
         levy_stable::fitstart_s1(data)
@@ -27845,6 +27845,14 @@ impl LevyStable {
 }
 
 impl ContinuousDistribution for LevyStable {
+    /// Fit alpha, beta, location and scale by local maximum likelihood and return
+    /// the law in SciPy's default S1 parameterization. Each trial may require a
+    /// numerical density integral per observation. A degenerate quantile start
+    /// or exhausted optimization returns a typed error.
+    fn try_fit(data: &[f64]) -> Result<Self, FitError> {
+        levy_stable::fit(data)
+    }
+
     fn pdf(&self, x: f64) -> f64 {
         let z = (x - self.effective_loc()) / self.scale;
         if z.is_nan() {
@@ -27941,6 +27949,52 @@ mod levy_stable_matches_scipy {
     use std::f64::consts::{FRAC_1_PI, FRAC_2_PI};
 
     const S0: LevyStableParameterization = LevyStableParameterization::S0;
+
+    #[test]
+    fn levy_stable_fit_skewed_sample_matches_scipy_likelihood() {
+        // scipy.stats.levy_stable.fit (SciPy 1.17.1, S1), followed by
+        // sum(levy_stable.logpdf(data, alpha, beta, loc=loc, scale=scale)).
+        let data = [
+            -3.0, -1.4, -0.8, -0.2, 0.3, 0.5, 0.8, 1.3, 2.3, 3.7, 7.0, 19.0,
+        ];
+        let reference_ll = -32.161_307_018_450_16;
+        let fit = LevyStable::try_fit(&data).unwrap();
+        let ll: f64 = data.iter().map(|&x| fit.logpdf(x)).sum();
+        assert_eq!(fit.parameterization, LevyStableParameterization::S1);
+        assert!(
+            ll.is_finite() && ll >= reference_ll - 3.3e-5,
+            "{fit:?}, LL={ll}"
+        );
+        assert!(fit.alpha < 1.9 && fit.beta > 0.5);
+    }
+
+    #[test]
+    fn levy_stable_fit_attains_gaussian_boundary_likelihood() {
+        let data = [-2.0, -1.5, -1.0, -0.6, -0.3, 0.0, 0.3, 0.6, 1.0, 1.5, 2.0];
+        let fit = LevyStable::try_fit(&data).unwrap();
+        let ll: f64 = data.iter().map(|&x| fit.logpdf(x)).sum();
+        // SciPy 1.17.1 approaches the Gaussian boundary from below.
+        assert!(ll.is_finite() && ll >= -17.458_975_752_220_23 - 1.8e-5);
+        assert!(fit.alpha > 1.99);
+    }
+
+    #[test]
+    fn levy_stable_fit_rejects_invalid_or_degenerate_samples() {
+        use super::FitError;
+
+        assert!(matches!(
+            LevyStable::try_fit(&[]),
+            Err(FitError::InsufficientData { .. })
+        ));
+        assert!(matches!(
+            LevyStable::try_fit(&[1.0, f64::NAN]),
+            Err(FitError::UnsupportedData(_))
+        ));
+        assert!(matches!(
+            LevyStable::try_fit(&[4.0; 8]),
+            Err(FitError::NonConvergent(_))
+        ));
+    }
 
     /// Relative agreement with SciPy 1.17.1: none needed. Every pinned pdf, cdf, ppf, isf and
     /// fitstart value below is reproduced bit for bit (observed on worker vmi1227854 against

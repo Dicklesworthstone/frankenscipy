@@ -13,7 +13,7 @@
 //! - `_fitstart_S1` / `_fitstart_S0`, McCulloch's (1986) quantile estimator.
 //!
 //! Not ported: the `dni` and `fft-simpson` methods, which SciPy runs only when
-//! `pdf_default_method` / `cdf_default_method` are changed, and the MLE `fit`.
+//! `pdf_default_method` / `cdf_default_method` are changed.
 
 use std::f64::consts::{FRAC_1_PI, FRAC_1_SQRT_2, FRAC_2_PI, FRAC_PI_2, PI, SQRT_2};
 
@@ -649,4 +649,73 @@ pub(crate) fn fitstart_s0(data: &[f64]) -> (f64, f64, f64, f64) {
         delta1 + beta * gamma * (PI * alpha / 2.0).tan()
     };
     (alpha, beta, delta0, gamma)
+}
+
+/// Four-parameter local maximum likelihood fit. Search in S0 coordinates to keep
+/// the location continuous near alpha=1, but evaluate the returned S1 law itself.
+pub(crate) fn fit(data: &[f64]) -> Result<crate::LevyStable, crate::FitError> {
+    use crate::{ContinuousDistribution, FitError, LevyStable, MleOptions, MleParameter};
+
+    if crate::active_stats_mode() == crate::RuntimeMode::Hardened
+        && data.len() > crate::hardened_max_sample_len()
+    {
+        return Err(FitError::ResourceExhausted {
+            detail: "Hardened mode fit sample length exceeds HARDENED_MAX_SAMPLE_LEN",
+        });
+    }
+    crate::validate_finite_fit_data(data, 2, "LevyStable")?;
+    let (alpha, beta, origin, unit) = fitstart_s0(data);
+    if !origin.is_finite() || !unit.is_finite() || unit <= 0.0 {
+        return Err(FitError::NonConvergent(
+            "LevyStable quantile start needs a finite, positive interquartile range".into(),
+        ));
+    }
+    let result = crate::fit_mle(
+        data,
+        &[
+            MleParameter::Bounded {
+                initial: alpha,
+                lower: 0.0,
+                upper: 2.0,
+            },
+            MleParameter::Bounded {
+                initial: beta,
+                lower: -1.0,
+                upper: 1.0,
+            },
+            MleParameter::Free(0.0),
+            MleParameter::Positive(1.0),
+        ],
+        |p| {
+            let alpha = p[0];
+            let beta = if alpha == 2.0 { 0.0 } else { p[1] };
+            let scale = unit * p[3];
+            if alpha <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+                return None;
+            }
+            let loc0 = unit.mul_add(p[2], origin);
+            let shift = if alpha == 1.0 {
+                FRAC_2_PI * scale.ln()
+            } else {
+                (FRAC_PI_2 * alpha).tan()
+            };
+            let loc = (-beta * shift).mul_add(scale, loc0);
+            loc.is_finite()
+                .then(|| LevyStable::new(alpha, beta, loc, scale))
+        },
+        MleOptions::default(),
+    )?;
+
+    // At alpha=2 the likelihood is Gaussian and independent of beta. Include
+    // its exact location/scale optimum even when the simplex stops just inside.
+    let normal = crate::mle::normal_fit_moments(data, 0);
+    let scale = normal.scale * FRAC_1_SQRT_2;
+    if normal.loc.is_finite() && scale > 0.0 && scale.is_finite() {
+        let gaussian = LevyStable::new(2.0, 0.0, normal.loc, scale);
+        let nll = -data.iter().map(|&x| gaussian.logpdf(x)).sum::<f64>();
+        if nll <= result.negative_log_likelihood {
+            return Ok(gaussian);
+        }
+    }
+    Ok(result.distribution)
 }
