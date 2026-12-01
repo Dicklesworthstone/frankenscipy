@@ -532,6 +532,59 @@ mod tests {
     }
 
     #[test]
+    fn odeint_handles_short_time_units_without_extrapolating() {
+        let unit = 1e-170;
+        for sign in [1.0, -1.0] {
+            let times = [0.0, sign * 0.2 * unit, sign * 0.7 * unit, sign * unit];
+            let barriers = [sign * 0.375 * unit, sign * unit];
+            for tcrit in [&[][..], &barriers[..]] {
+                for h0 in [0.0, sign * unit / 128.0] {
+                    let options = OdeintOptions {
+                        tcrit,
+                        h0,
+                        ..Default::default()
+                    };
+                    let mut samples = Vec::new();
+                    let rows = odeint_with_options(
+                        &mut |y, ti| {
+                            samples.push(sign * ti / unit);
+                            vec![0.25 * y[0] * y[0] / unit]
+                        },
+                        &[1.0],
+                        &times,
+                        &options,
+                    )
+                    .unwrap();
+                    for (row, ti) in rows.iter().zip(times) {
+                        let exact = 1.0 / (1.0 - 0.25 * ti / unit);
+                        assert!(
+                            (row[0] - exact).abs() < 5e-7,
+                            "got {}, expected {exact}", row[0]
+                        );
+                    }
+                    if !tcrit.is_empty() {
+                        assert!(samples.iter().any(|&u| (u - 0.375).abs() < 2e-13));
+                        assert!(samples.iter().all(|&u| u <= 1.0));
+                    }
+                }
+            }
+            let wrong_direction = OdeintOptions {
+                h0: -sign * unit,
+                ..Default::default()
+            };
+            let err = odeint_with_options(
+                &mut |_, _| panic!("initial step has the wrong sign"),
+                &[1.0],
+                &times,
+                &wrong_direction,
+            )
+            .unwrap_err();
+            assert!(matches!(err, IntegrateValidationError::IntegrationFailed { message }
+                if message.contains("h0 points away")));
+        }
+    }
+
+    #[test]
     fn odeint_keeps_one_step_budget_between_requested_times() {
         let options = OdeintOptions {
             tcrit: &[0.25, 0.5, 1.0],

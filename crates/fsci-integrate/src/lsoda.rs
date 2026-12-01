@@ -792,7 +792,7 @@ impl<'a> Lsoda<'a> {
         let mut refresh_weights = if self.started {
             // Block D: stop tests before taking a step.
             self.nslast = self.nst;
-            if task != Task::OneStepToTcrit && (self.tn - tout) * self.h >= 0.0 {
+            if task != Task::OneStepToTcrit && self.reached_output(tout) {
                 return self.interpolated_output(tout, t, y);
             }
             if task != Task::Interpolate && self.limit_step_to_tcrit(tcrit)? {
@@ -860,7 +860,7 @@ impl<'a> Lsoda<'a> {
                 };
                 self.jstart = -1;
             }
-            if task != Task::OneStepToTcrit && (self.tn - tout) * self.h >= 0.0 {
+            if task != Task::OneStepToTcrit && self.reached_output(tout) {
                 return self.interpolated_output(tout, t, y);
             }
             if task == Task::OneStepToTcrit {
@@ -875,6 +875,16 @@ impl<'a> Lsoda<'a> {
                 *t = tout;
                 return Ok(());
             }
+        }
+    }
+
+    // Multiplying two short signed time intervals can underflow to -0.0,
+    // making an unvisited output appear reachable by interpolation.
+    fn reached_output(&self, tout: f64) -> bool {
+        if self.h > 0.0 {
+            self.tn >= tout
+        } else {
+            self.tn <= tout
         }
     }
 
@@ -939,7 +949,7 @@ impl<'a> Lsoda<'a> {
             return Err(LsodaFailure::IllegalInput("neq < 1"));
         }
         let mut h0 = self.h0;
-        if (tout - t) * h0 < 0.0 {
+        if (h0 > 0.0 && tout < t) || (h0 < 0.0 && tout > t) {
             return Err(LsodaFailure::IllegalInput("h0 points away from tout"));
         }
         if (0..n).any(|i| self.rtol_at(i) < 0.0 || self.atol_at(i) < 0.0) {
@@ -951,7 +961,7 @@ impl<'a> Lsoda<'a> {
         self.tsw = t;
         self.maxord = self.mxordn;
         if task != Task::Interpolate {
-            if (tcrit - tout) * (tout - t) < 0.0 {
+            if (tout > t && tcrit < tout) || (tout < t && tcrit > tout) {
                 return Err(LsodaFailure::IllegalInput("tcrit before tout"));
             }
             if (h0 > 0.0 && t + h0 > tcrit) || (h0 < 0.0 && t + h0 < tcrit) {
@@ -1007,9 +1017,21 @@ impl<'a> Lsoda<'a> {
             }
             tol = tol.max(100.0 * self.uround);
             tol = tol.min(0.001);
-            let mut sum = vmnorm(&self.yh[n..2 * n], &self.ewt);
-            sum = 1.0 / (tol * w0 * w0) + tol * sum * sum;
+            let norm = vmnorm(&self.yh[n..2 * n], &self.ewt);
+            let sum = 1.0 / (tol * w0 * w0) + tol * norm * norm;
             h0 = 1.0 / sum.sqrt();
+            if h0 == 0.0 || !h0.is_finite() {
+                // The reciprocal sum of squares can overflow or underflow
+                // even with a representable step. Scale by the shorter of
+                // the time and state estimates, retaining ODEPACK's original
+                // arithmetic whenever it produces a finite positive step.
+                let root_tol = tol.sqrt();
+                let time_step = w0 * root_tol;
+                let state_step = 1.0 / (norm * root_tol);
+                let shorter = time_step.min(state_step);
+                let longer = time_step.max(state_step);
+                h0 = shorter / 1.0_f64.hypot(shorter / longer);
+            }
             h0 = h0.min(tdist);
             h0 = h0.copysign(tout - t);
         }
@@ -1039,7 +1061,7 @@ impl<'a> Lsoda<'a> {
     fn intdy(&self, t: f64, dky: &mut [f64]) -> bool {
         let n = self.n;
         let tp = self.tn - self.hu - 100.0 * self.uround * (self.tn + self.hu);
-        if (t - tp) * (t - self.tn) > 0.0 {
+        if t < tp.min(self.tn) || t > tp.max(self.tn) {
             return false;
         }
         let s = (t - self.tn) / self.h;
@@ -1791,6 +1813,36 @@ impl<'a> Lsoda<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intdy_checks_tiny_step_bounds_in_both_directions() {
+        let unit = 1e-170;
+        let mut core = Lsoda::new(
+            1,
+            LsodaSetup {
+                rtol: vec![1e-8],
+                atol: vec![1e-8],
+                h0: 0.0,
+                hmax: 0.0,
+                mxstep: 500,
+                jac: None,
+                bandwidth: None,
+            },
+        );
+        core.uround = f64::EPSILON;
+        core.l = 2;
+        core.nq = 1;
+        let mut y = [0.0];
+        for sign in [1.0, -1.0] {
+            core.tn = sign * 2.0 * unit;
+            core.hu = sign * unit;
+            core.h = core.hu;
+            assert!(core.intdy(sign * 1.5 * unit, &mut y));
+            assert!(core.intdy(sign * unit * (1.0 - 8.0 * f64::EPSILON), &mut y));
+            assert!(!core.intdy(sign * 0.9 * unit, &mut y));
+            assert!(!core.intdy(sign * 2.1 * unit, &mut y));
+        }
+    }
 
     /// DCFODE against the closed forms it tabulates: BDF order 1 is backward Euler
     /// (el = [1, 1]), BDF order 2 has l(x) = (x+1)(x+2)/3 (el = [2/3, 1, 1/3]), Adams order 1
