@@ -19,8 +19,9 @@ use fsci_stats::{
     with_stats_runtime_mode,
 };
 use fsci_stats::{
-    Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenGamma, GenHalfLogistic,
-    GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, NoncentralT, Pearson3, SkewNorm,
+    Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenExtreme, GenGamma,
+    GenHalfLogistic, GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, NoncentralT,
+    Pearson3, SkewNorm,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -115,6 +116,99 @@ fn likelihood<D: ContinuousDistribution>(distribution: &D, data: &[f64]) -> f64 
 
 fn discrete_likelihood<D: DiscreteDistribution>(distribution: &D, data: &[i64]) -> f64 {
     -data.iter().map(|&x| distribution.logpmf(x)).sum::<f64>()
+}
+
+#[test]
+fn genextreme_mle_uses_every_observation_and_has_no_shape_grid_cap() {
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            let original = GenExtreme::new(-0.5);
+            let mut data: Vec<_> = (0..101)
+                .map(|i| original.ppf((f64::from(i) + 0.5) / 101.0))
+                .collect();
+            data[100] = 20.0;
+            // The former quartile fit chooses approximately xi=-0.51,
+            // excluding the final observation and giving zero likelihood.
+            let excluded = GenExtreme::new(-0.51);
+            assert_eq!(likelihood(&excluded, &data), f64::INFINITY);
+            let fitted = GenExtreme::try_fit(&data).expect("support-aware finite GEV MLE");
+            let nll = likelihood(&fitted, &data);
+            assert!(data.iter().all(|&x| fitted.logpdf(x).is_finite()));
+            assert!((fitted.c - 0.022_649_923_653_189_72).abs() < 1.0e-7);
+            // SciPy 1.17.1 scalar optimization of the same unpenalized
+            // likelihood, with loc=0/scale=1, independently gives this NLL.
+            assert!((nll - 171.845_441_824_263_42).abs() < 1.0e-9);
+            for delta in [-0.001, 0.001] {
+                assert!(nll < likelihood(&GenExtreme::new(fitted.c + delta), &data));
+            }
+
+            let original = GenExtreme::new(3.0);
+            let data: Vec<_> = (0..401)
+                .map(|i| original.ppf((f64::from(i) + 0.5) / 401.0))
+                .collect();
+            let fitted = GenExtreme::try_fit(&data).expect("shape above the former cap");
+            assert!(fitted.c > 2.5 && fitted.c < 3.5, "xi={}", fitted.c);
+            assert!(likelihood(&fitted, &data) <= likelihood(&original, &data));
+
+            let boundary = GenExtreme::try_fit(&[-2.0, -1.0, 0.0, 0.5, 1.0])
+                .expect("attained reversed-exponential boundary");
+            assert_eq!(boundary.c, -1.0);
+            assert_eq!(likelihood(&boundary, &[-2.0, -1.0, 0.0, 0.5, 1.0]), 6.5);
+            for data in [[-1.0, 0.0, 0.5], [0.0, 0.0, 0.0]] {
+                assert!(matches!(
+                    GenExtreme::try_fit(&data),
+                    Err(FitError::NonConvergent(_))
+                ));
+            }
+            assert!(matches!(
+                GenExtreme::try_fit(&[0.0, 1.0, f64::NAN]),
+                Err(FitError::UnsupportedData(_))
+            ));
+            assert!(matches!(
+                GenExtreme::try_fit(&[]),
+                Err(FitError::InsufficientData { .. })
+            ));
+        });
+    }
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(2, 2, || {
+            assert!(matches!(
+                GenExtreme::try_fit(&[-1.0, 0.0, 1.0]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+        });
+    });
+}
+
+#[test]
+fn genextreme_density_retains_gumbel_limit_tails_and_endpoint_values() {
+    let gumbel = GenExtreme::new(0.0);
+    for c in [f64::from_bits(1), -1.0e-300, 1.0e-300, -1.0e-12, 1.0e-12] {
+        let distribution = GenExtreme::new(c);
+        assert!((distribution.mode() / -c - 1.0).abs() < 1.0e-12);
+        for x in [-5.0, -1.0, 0.0, 1.0, 5.0] {
+            assert!((distribution.logpdf(x) - gumbel.logpdf(x)).abs() < 2.0e-8);
+            assert!((distribution.cdf(x) - gumbel.cdf(x)).abs() < 2.0e-12);
+            assert!((distribution.sf(x) + distribution.cdf(x) - 1.0).abs() < 1.0e-15);
+        }
+        for q in [1.0e-12, 0.1, 0.5, 0.9, 1.0 - 1.0e-12] {
+            let quantile = distribution.ppf(q);
+            assert!((distribution.cdf(quantile) / q - 1.0).abs() < 2.0e-13);
+        }
+    }
+    assert_eq!(gumbel.pdf(f64::NEG_INFINITY), 0.0);
+    assert_eq!(gumbel.pdf(f64::INFINITY), 0.0);
+    assert_eq!(gumbel.logsf(1000.0), -1000.0);
+    assert_eq!(GenExtreme::new(-1.0).pdf(1.0), 1.0);
+    assert_eq!(GenExtreme::new(-2.0).pdf(0.5), f64::INFINITY);
+    assert_eq!(GenExtreme::new(-0.5).pdf(2.0), 0.0);
+    for c in [-2.0, -1.0] {
+        let law = GenExtreme::new(c);
+        assert_eq!(law.mode(), -1.0 / c);
+        assert!(law.pdf(law.mode()) > law.pdf(law.mode() - 0.01));
+    }
+    assert!(GenExtreme::new(f64::INFINITY).pdf(0.0).is_nan());
+    assert!(gumbel.cdf(f64::NAN).is_nan());
 }
 
 #[test]
@@ -5899,6 +5993,7 @@ name = sys.argv[1]
 dist = getattr(stats, name)
 shapes = {'nct': [(0.8, 1.3), (1.5, -0.9), (7.0, 2.0)],
           'pearson3': [(-1.5,), (0.5,), (1.0,)],
+          'genextreme': [(0.5,), (0.0,), (-3.0,)],
           'kappa4': [(-1., 0.2), (0., -0.2), (0.5, 0.3)]}[name]
 for index, shape in enumerate(shapes):
     data = dist.rvs(*shape, size=2000, random_state=np.random.default_rng(20261129 + index))
@@ -5936,7 +6031,14 @@ for index, shape in enumerate(shapes):
         let index: usize = fields[0].parse().unwrap();
         let count: usize = fields[1].parse().unwrap();
         assert_eq!(fields.len(), count + 3);
-        assert_eq!(count, if family == "pearson3" { 1 } else { 2 });
+        assert_eq!(
+            count,
+            if matches!(family, "pearson3" | "genextreme") {
+                1
+            } else {
+                2
+            }
+        );
         let parameters: Vec<f64> = fields[2..2 + count]
             .iter()
             .map(|field| field.parse().unwrap())
@@ -5970,6 +6072,21 @@ for index, shape in enumerate(shapes):
                         vec![fitted.h, fitted.k],
                         likelihood(&fitted, &data),
                         likelihood(&Kappa4::new(parameters[0], parameters[1]), &data),
+                    )
+                } else if family == "genextreme" {
+                    let fitted = GenExtreme::try_fit(&data).expect("support-aware GEV MLE");
+                    if index == 2 {
+                        assert!(
+                            fitted.c > 2.0,
+                            "heavy shape must not hit the former grid cap"
+                        );
+                    }
+                    (
+                        // The second oracle evaluates fitted parameters in
+                        // SciPy's convention, so negate xi here as well.
+                        vec![-fitted.c],
+                        likelihood(&fitted, &data),
+                        likelihood(&GenExtreme::new(-parameters[0]), &data),
                     )
                 } else {
                     let fitted = Pearson3::try_fit(&data).expect("Pearson III MLE");
@@ -6071,6 +6188,11 @@ fn pearson3_mle_matches_live_scipy() {
 #[test]
 fn kappa4_mle_matches_live_scipy() {
     remaining_shape_mle_matches_scipy("kappa4");
+}
+
+#[test]
+fn genextreme_mle_matches_live_scipy() {
+    remaining_shape_mle_matches_scipy("genextreme");
 }
 
 #[test]

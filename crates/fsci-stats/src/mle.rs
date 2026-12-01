@@ -832,6 +832,116 @@ pub(crate) fn pearson3_log_density(skew: f64, x: f64) -> f64 {
     }
 }
 
+/// Fixed-location, unit-scale GEV fitting in the extreme-value shape
+/// convention xi=-c_scipy. The whole sample determines the feasible support,
+/// rather than only the quartiles that initialized the former grid fit.
+pub(crate) fn genextreme_mle(data: &[f64]) -> Result<crate::GenExtreme, FitError> {
+    validate_shape_sample(data, 3, "GenExtreme")?;
+    let minimum = data.iter().copied().fold(f64::INFINITY, f64::min);
+    let maximum = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if minimum == 0.0 && maximum == 0.0 {
+        return Err(FitError::NonConvergent(
+            "GenExtreme shape is unidentifiable from all-zero observations".into(),
+        ));
+    }
+    if maximum > 0.0 && maximum < 1.0 {
+        // At xi=-1/max(x)<-1 the endpoint density diverges. A simplex
+        // can approach that singularity and shrink without finding a
+        // finite MLE; do not report an arbitrary nearby finite shape.
+        return Err(FitError::NonConvergent(
+            "GenExtreme likelihood is unbounded at a singular sample endpoint".into(),
+        ));
+    }
+    let lower = if maximum > 0.0 {
+        -maximum.recip()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let upper = if minimum < 0.0 {
+        -minimum.recip()
+    } else {
+        f64::INFINITY
+    };
+
+    // Normalize each half of the shape interval separately. This keeps
+    // an absolute optimizer tolerance meaningful when, for example, one
+    // extreme observation restricts positive shapes to a tiny interval.
+    // Infinite sides remain unbounded: there is no artificial shape cap.
+    let negative_scale = if lower.is_finite() {
+        lower.abs().min(1.0)
+    } else {
+        1.0
+    };
+    let positive_scale = if upper.is_finite() {
+        upper.min(1.0)
+    } else {
+        1.0
+    };
+    let lower_coordinate = lower / negative_scale;
+    let upper_coordinate = upper / positive_scale;
+    let mut starts = vec![-8.0_f64, -2.0, -0.5, 0.0, 0.5, 2.0, 8.0];
+    for start in &mut starts {
+        if *start <= lower_coordinate {
+            *start = 0.75 * lower_coordinate;
+        } else if *start >= upper_coordinate {
+            *start = 0.75 * upper_coordinate;
+        }
+    }
+    starts.sort_unstable_by(f64::total_cmp);
+    starts.dedup();
+
+    let mut best: Option<(f64, crate::GenExtreme)> = None;
+    for initial in starts {
+        let fitted = fit_mle(
+            data,
+            &[MleParameter::Bounded {
+                initial,
+                lower: lower_coordinate,
+                upper: upper_coordinate,
+            }],
+            |parameters| {
+                let coordinate = parameters[0];
+                Some(crate::GenExtreme {
+                    c: coordinate
+                        * if coordinate < 0.0 {
+                            negative_scale
+                        } else {
+                            positive_scale
+                        },
+                })
+            },
+            MleOptions {
+                parameter_tolerance: 1.0e-10,
+                likelihood_tolerance: 1.0e-12,
+                ..MleOptions::default()
+            },
+        );
+        if let Ok(fitted) = fitted
+            && best
+                .as_ref()
+                .is_none_or(|(nll, _)| fitted.negative_log_likelihood < *nll)
+        {
+            best = Some((fitted.negative_log_likelihood, fitted.distribution));
+        }
+    }
+    if maximum == 1.0 {
+        // xi=-1 is the reversed exponential with positive density at its
+        // upper endpoint. Unlike xi<-1, this boundary is attained.
+        let boundary = crate::GenExtreme { c: -1.0 };
+        let nll = -compensated_mean(data.iter().map(|&x| boundary.logpdf(x)), data.len())
+            * data.len() as f64;
+        if nll.is_finite() && best.as_ref().is_none_or(|(current, _)| nll <= *current) {
+            best = Some((nll, boundary));
+        }
+    }
+    best.map(|(_, distribution)| distribution).ok_or_else(|| {
+        FitError::NonConvergent(
+            "GenExtreme shape likelihood did not converge to finite densities for every observation"
+                .into(),
+        )
+    })
+}
+
 /// Maximize the fixed-location, unit-scale Pearson III likelihood over both
 /// skew signs and the normal limit. The extrema of the sample define the
 /// admissible support interval; a singular endpoint supremum is reported.
@@ -3886,12 +3996,12 @@ pub(crate) fn negative_binomial_mle(data: &[u64]) -> Result<crate::NegBinomial, 
         let threshold = total + remainder * remainder / count;
         if squares <= threshold {
             return Err(StatsError::Arithmetic {
-                detail: "negative-binomial likelihood is maximized only in the Poisson limit".into(),
+                detail: "negative-binomial likelihood is maximized only in the Poisson limit"
+                    .into(),
             });
         }
         let residual = remainder * remainder % count;
-        ((squares - threshold - 1) as f64 + (count - residual) as f64 / count as f64)
-            / count as f64
+        ((squares - threshold - 1) as f64 + (count - residual) as f64 / count as f64) / count as f64
     } else {
         // The centered sum already exceeds u128::MAX, far above the
         // threshold attainable by a Rust slice of u64 observations.
@@ -3922,13 +4032,13 @@ pub(crate) fn negative_binomial_mle(data: &[u64]) -> Result<crate::NegBinomial, 
                     let d = centered(k);
                     let delta = d / (r + mean);
                     let k = k as f64;
-                    let scaled_log = d * d * delta
-                        * (1.0 / 3.0 + delta * (-0.25 + delta / 5.0));
+                    let scaled_log = d * d * delta * (1.0 / 3.0 + delta * (-0.25 + delta / 5.0));
                     let half = 0.5 * (k / (r + k)) * (mean * (1.0 + mean / r) - d);
                     let inv_r = r.recip();
                     let inv_end = (r + k).recip();
                     let scaled_diff = k * (1.0 + mean / r) * ((r + mean) / (r + k));
-                    let correction = scaled_diff * (inv_r + inv_end)
+                    let correction = scaled_diff
+                        * (inv_r + inv_end)
                         * (1.0 / 12.0 - (inv_r * inv_r + inv_end * inv_end) / 120.0);
                     scaled_log + half + correction
                 }),
@@ -5537,8 +5647,6 @@ mod location_scale_fit_tests {
             });
         });
     }
-
-
 
     #[test]
     fn landau_mle_rejects_undefined_and_unbounded_samples() {

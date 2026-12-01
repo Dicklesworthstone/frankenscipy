@@ -8736,7 +8736,9 @@ impl MultivariateNormal {
                 }
                 NormalFactor::Singular(cov) => {
                     let z = sample_standard_normals(cov.dim(), rng);
-                    let offsets = cov.colorize(&z).expect("sample dimension matches covariance");
+                    let offsets = cov
+                        .colorize(&z)
+                        .expect("sample dimension matches covariance");
                     for (value, offset) in sample.iter_mut().zip(offsets) {
                         *value += offset;
                     }
@@ -16074,10 +16076,7 @@ impl NegBinomial {
     #[must_use]
     pub fn pmf_many(&self, ks: &[u64]) -> Vec<f64> {
         if self.p == 1.0 {
-            return ks
-                .iter()
-                .map(|&k| if k == 0 { 1.0 } else { 0.0 })
-                .collect();
+            return ks.iter().map(|&k| if k == 0 { 1.0 } else { 0.0 }).collect();
         }
         let lg_n = (self.n < 1e6).then(|| ln_gamma(self.n));
         let n_ln_p = self.n * self.p.ln();
@@ -16122,12 +16121,7 @@ impl NegBinomial {
         let q = 1.0 - self.p;
         let mut table = vec![0.0; last + 1];
         table[mode] = self
-            .log_mass(
-                mode as f64,
-                None,
-                self.n * self.p.ln(),
-                (-self.p).ln_1p(),
-            )
+            .log_mass(mode as f64, None, self.n * self.p.ln(), (-self.p).ln_1p())
             .exp();
         for k in mode + 1..=last {
             table[k] = table[k - 1] * (((k - 1) as f64 + self.n) / k as f64) * q;
@@ -20894,6 +20888,39 @@ impl GenExtreme {
     pub fn new(c: f64) -> Self {
         Self { c }
     }
+
+    /// Log of the exponent in F(x) = exp(-exp(log_power)). Keeping the
+    /// support transform in logarithms preserves the Gumbel limit, including
+    /// nonzero subnormal shapes, and avoids overflowing the power itself.
+    fn log_power(&self, x: f64) -> f64 {
+        if !self.c.is_finite() || x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() || self.c == 0.0 {
+            return -x;
+        }
+        let product = self.c * x;
+        if product <= -1.0 {
+            return if self.c > 0.0 {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        if product == 0.0 {
+            return -x;
+        }
+        let log_base = if product.is_infinite() {
+            self.c.abs().ln() + x.abs().ln()
+        } else {
+            product.ln_1p()
+        };
+        if product.abs() < 1.0e-5 {
+            -x * (log_base / product)
+        } else {
+            -log_base / self.c
+        }
+    }
 }
 
 impl ContinuousDistribution for GenExtreme {
@@ -20906,82 +20933,41 @@ impl ContinuousDistribution for GenExtreme {
     }
 
     fn pdf(&self, x: f64) -> f64 {
-        let c = self.c;
-        if c.abs() < 1e-15 {
-            // Gumbel case (c -> 0): exp(-(x + exp(-x)))
-            let ex = (-x).exp();
-            (-(x + ex)).exp()
-        } else {
-            let t = 1.0 + c * x;
-            if t <= 0.0 {
-                return 0.0;
-            }
-            let tp = t.powf(-1.0 / c);
-            tp.powf(c + 1.0) * (-tp).exp()
-        }
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        // −(x+e^{-x}) (c→0) or −(c+1)/c·ln(1+c·x) − (1+c·x)^{−1/c}; finite tail. frankenscipy-p82v7
-        let c = self.c;
-        if c.abs() < 1e-15 {
-            -x - (-x).exp()
-        } else {
-            let t = 1.0 + c * x;
-            if t <= 0.0 {
-                return f64::NEG_INFINITY;
-            }
-            -(c + 1.0) / c * t.ln() - t.powf(-1.0 / c)
-        }
+        // GEV is the h=0 Kappa4 specialization with k=-c. Reuse its
+        // log1p-based density and exact one-sided support-endpoint limits;
+        // neither a rounded 1+c*x nor an overflowing power enters the fit.
+        mle::kappa4_log_density(0.0, -self.c, x)
     }
 
     fn cdf(&self, x: f64) -> f64 {
-        let c = self.c;
-        if c.abs() < 1e-15 {
-            (-(-x).exp()).exp()
-        } else {
-            let t = 1.0 + c * x;
-            if t <= 0.0 {
-                return if c > 0.0 { 0.0 } else { 1.0 };
-            }
-            (-t.powf(-1.0 / c)).exp()
-        }
+        self.logcdf(x).exp()
     }
 
     fn logcdf(&self, x: f64) -> f64 {
-        let c = self.c;
-        // cdf = exp(-τ), so logcdf = -τ directly. The default ln(cdf) underflows
-        // to -inf once cdf -> 0 in the left tail (genextreme(0).logcdf(-50) =
-        // -inf vs scipy -5.18e21). τ = exp(-x) (Gumbel) or (1+cx)^(-1/c).
-        if c.abs() < 1e-15 {
-            -(-x).exp()
-        } else {
-            let t = 1.0 + c * x;
-            if t <= 0.0 {
-                return if c > 0.0 { f64::NEG_INFINITY } else { 0.0 };
-            }
-            -t.powf(-1.0 / c)
-        }
+        -self.log_power(x).exp()
     }
 
     fn sf(&self, x: f64) -> f64 {
-        // Survival = 1 − exp(−τ) = −expm1(−τ), computed directly so the right
-        // tail (τ→0, cdf→1) doesn't collapse to 0 (genextreme(0).sf(40) scipy
-        // 4.2e-18). frankenscipy-8y248
-        let c = self.c;
-        if c.abs() < 1e-15 {
-            -((-(-x).exp()).exp_m1())
+        -self.logcdf(x).exp_m1()
+    }
+
+    fn logsf(&self, x: f64) -> f64 {
+        let log_power = self.log_power(x);
+        if log_power < -36.0 {
+            // log(1-exp(-t)) = log(t) to working precision when t is
+            // tiny; forming t first would erase subnormal tail probabilities.
+            log_power
         } else {
-            let t = 1.0 + c * x;
-            if t <= 0.0 {
-                return if c > 0.0 { 1.0 } else { 0.0 };
-            }
-            -((-t.powf(-1.0 / c)).exp_m1())
+            (-(-log_power.exp()).exp_m1()).ln()
         }
     }
 
     fn ppf(&self, q: f64) -> f64 {
-        if !(0.0..=1.0).contains(&q) {
+        if !self.c.is_finite() || !(0.0..=1.0).contains(&q) {
             return f64::NAN;
         }
         if q == 0.0 {
@@ -20999,10 +20985,18 @@ impl ContinuousDistribution for GenExtreme {
             };
         }
         let c = self.c;
-        if c.abs() < 1e-15 {
-            -(-q.ln()).ln()
+        let log_power = -(-q.ln()).ln();
+        if c == 0.0 {
+            log_power
         } else {
-            ((-q.ln()).powf(-c) - 1.0) / c
+            let product = c * log_power;
+            if product == 0.0 {
+                log_power
+            } else if product.abs() < 1.0e-5 {
+                log_power * (product.exp_m1() / product)
+            } else {
+                product.exp_m1() / c
+            }
         }
     }
 
@@ -21084,41 +21078,12 @@ impl ContinuousDistribution for GenExtreme {
         EULER_MASCHERONI.mul_add(1.0 + self.c, 1.0)
     }
 
+    /// Maximum-likelihood shape with location zero and scale one. Every
+    /// observation constrains the fitted support; a singular endpoint
+    /// supremum is a typed error. The returned shape retains this family's
+    /// extreme-value convention, the negative of SciPy's `genextreme` shape.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        validate_finite_fit_data(data, 3, "GenExtreme")?;
-        let qs = quantile(data, &[0.25, 0.5, 0.75]);
-        let spread = qs[2] - qs[0];
-        if !spread.is_finite() || spread <= 0.0 {
-            return Err(FitError::NonConvergent(
-                "GenExtreme fit needs non-degenerate quartiles".to_owned(),
-            ));
-        }
-
-        let mut best = None::<(f64, f64)>;
-        for step in 0..=1600 {
-            let c = -2.0 + 0.0025 * step as f64;
-            let dist = Self { c };
-            let model = [dist.ppf(0.25), dist.ppf(0.5), dist.ppf(0.75)];
-            if model.iter().any(|x| !x.is_finite()) {
-                continue;
-            }
-            let error = model
-                .iter()
-                .zip(qs.iter())
-                .map(|(m, q)| ((m - q) / spread).powi(2))
-                .sum::<f64>();
-            if best.is_none_or(|(_, best_error)| error < best_error) {
-                best = Some((c, error));
-            }
-        }
-
-        if let Some((c, _)) = best {
-            Ok(Self { c })
-        } else {
-            Err(FitError::NonConvergent(
-                "GenExtreme quantile fit did not find a finite shape".to_owned(),
-            ))
-        }
+        mle::genextreme_mle(data)
     }
 
     fn mode(&self) -> f64 {
@@ -21128,10 +21093,22 @@ impl ContinuousDistribution for GenExtreme {
         // c = 0 collapses to standard Gumbel, mode = 0. The opposite-sign
         // convention vs scipy.stats.genextreme is intentional — fsci's c
         // matches scipy's −c. (frankenscipy-tlw2q)
-        if self.c == 0.0 {
+        if !self.c.is_finite() {
+            f64::NAN
+        } else if self.c <= -1.0 {
+            -self.c.recip()
+        } else if self.c == 0.0 {
             0.0
         } else {
-            ((1.0 + self.c).powf(-self.c) - 1.0) / self.c
+            let log_base = self.c.ln_1p();
+            let product = -self.c * log_base;
+            if product == 0.0 {
+                -log_base
+            } else if product.abs() < 1.0e-5 {
+                -log_base * (product.exp_m1() / product)
+            } else {
+                product.exp_m1() / self.c
+            }
         }
     }
 }
@@ -70844,7 +70821,9 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
         domain: (f64, f64),
     ) -> Result<Self, StatsError> {
         if domain.0.is_nan() || domain.1.is_nan() || domain.0 >= domain.1 {
-            return Err(StatsError::InvalidArgument("invalid sampling domain".into()));
+            return Err(StatsError::InvalidArgument(
+                "invalid sampling domain".into(),
+            ));
         }
         let n = construction_points.len();
         if n < 2 {
@@ -106248,7 +106227,10 @@ mod tests {
         let genextreme = GenExtreme::new(0.2);
         let data = [0.1, 0.25, 0.5, 0.75, 0.9].map(|q| genextreme.ppf(q));
         let fitted = GenExtreme::try_fit(&data).expect("GenExtreme fit");
-        assert_close(fitted.c, 0.2, 0.005, "GenExtreme quartile fit");
+        // The likelihood maximum for these five quantiles need not be
+        // their generating shape. SciPy 1.17.1 independently gives this
+        // value (with the opposite shape sign), NLL=8.01728837283019.
+        assert_close(fitted.c, 0.181_335_714_622_355_45, 1e-7, "GenExtreme MLE");
 
         let mielke = Mielke::new(2.0, 4.0);
         let data = [0.1, 0.25, 0.5, 0.75, 0.9].map(|q| mielke_ppf_for_test(mielke, q));
