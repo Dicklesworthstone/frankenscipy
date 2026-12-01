@@ -251,11 +251,15 @@ pub(crate) fn run<P: SlsqpProblem>(
                 for si in &mut s[..n] {
                     *si *= alpha;
                 }
+                // Keep x paired with its last objective value if the next evaluation
+                // exhausts the caller's budget. The QP scratch u is free during search.
+                let trial = &mut u[..n];
                 for i in 0..n {
-                    x[i] = x0[i] + s[i];
+                    trial[i] = x0[i] + s[i];
                 }
-                clamp_to_bounds(x, xl, xu);
-                fx = problem.eval_fc(x, &mut d)?;
+                clamp_to_bounds(trial, xl, xu);
+                fx = problem.eval_fc(trial, &mut d)?;
+                x.copy_from_slice(trial);
                 badlin = false;
                 if first_eval {
                     first_eval = false;
@@ -1346,6 +1350,39 @@ fn gelsy(m: usize, n: usize, a: &mut [f64], b: &mut [f64], rcond: f64) -> (Vec<f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_exhaustion_returns_a_point_with_its_own_value_and_violation() {
+        use crate::{Constraint, ConvergenceStatus, MinimizeOptions, OptimizeMethod, minimize};
+        use std::cell::RefCell;
+
+        let constraints = [Constraint::ineq(|x: &[f64]| vec![x[0] - 1.0])];
+        for budget in [1, 2] {
+            let calls = RefCell::new(Vec::new());
+            let result = minimize(
+                |x| {
+                    calls.borrow_mut().push(x[0]);
+                    (x[0] - 2.0).powi(4)
+                },
+                &[0.0],
+                MinimizeOptions {
+                    method: Some(OptimizeMethod::Slsqp),
+                    gradient: Some(|x| vec![4.0 * (x[0] - 2.0).powi(3)]),
+                    constraints: &constraints,
+                    maxfev: Some(budget),
+                    ..MinimizeOptions::default()
+                },
+            )
+            .expect("limited SLSQP");
+            assert_eq!(result.status, ConvergenceStatus::MaxEvaluations);
+            assert_eq!(result.nfev, budget);
+            let points = calls.into_inner();
+            assert_eq!(points.len(), budget);
+            assert_eq!(result.x[0], points[budget - 1]);
+            assert_eq!(result.fun, Some((result.x[0] - 2.0).powi(4)));
+            assert_eq!(result.maxcv, Some((1.0 - result.x[0]).max(0.0)));
+        }
+    }
 
     // min |A·x − b|, x ≥ 0 with A = [[1,0],[0,1],[1,1]], b = [2,−1,1]. Unconstrained least
     // squares gives (2, −1); the active bound y = 0 leaves min (x−2)² + (x−1)², so x = (1.5, 0)
