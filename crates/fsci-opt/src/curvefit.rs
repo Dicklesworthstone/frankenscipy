@@ -3303,24 +3303,27 @@ fn curve_fit_covariance(
         return Ok(vec![vec![f64::INFINITY; n]; n]);
     }
 
-    // curve_fit returns a full parameter covariance and explicitly performs a
-    // dense SVD here. Existing dense Jacobians are borrowed without copying;
-    // least_squares itself retains CSR storage end to end.
-    let dense_storage;
-    let jac = match result.jac.as_dense() {
-        Some(matrix) => matrix,
-        None => {
-            dense_storage = result.jac.to_dense()?;
-            &dense_storage
-        }
-    };
     if method == LeastSquaresMethod::Lm {
+        let jac = result.jac.as_dense().ok_or_else(|| OptError::InvalidArgument {
+            detail: String::from("LM covariance requires a dense Jacobian"),
+        })?;
         return Ok(compute_covariance(jac, &result.fun, n, absolute_sigma));
     }
-    let scale = jac
-        .iter()
-        .flatten()
-        .fold(0.0_f64, |maximum, value| maximum.max(value.abs()));
+    let scale = match &result.jac {
+        LeastSquaresMatrix::Dense(rows) => rows
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |maximum, value| maximum.max(value.abs())),
+        LeastSquaresMatrix::Sparse(matrix) => matrix
+            .data()
+            .iter()
+            .fold(0.0_f64, |maximum, value| maximum.max(value.abs())),
+        LeastSquaresMatrix::Operator(_) => {
+            return Err(OptError::InvalidArgument {
+                detail: String::from("curve_fit covariance requires explicit Jacobian entries"),
+            });
+        }
+    };
     let mut covariance = vec![vec![0.0; n]; n];
     if scale != 0.0 {
         // Apply the residual standard deviation before forming inverse-Jacobian
@@ -3336,10 +3339,17 @@ fn curve_fit_covariance(
         } else {
             result.cost.sqrt() * (2.0 / (m - n) as f64).sqrt()
         };
-        let normalized: Vec<Vec<f64>> = jac
-            .iter()
-            .map(|row| row.iter().map(|value| value / scale).collect())
-            .collect();
+        let normalized = match &result.jac {
+            LeastSquaresMatrix::Dense(rows) => rows
+                .iter()
+                .map(|row| row.iter().map(|value| value / scale).collect())
+                .collect(),
+            // Orthogonal reduction preserves the singular values and right
+            // vectors used by covariance without expanding an m-by-n Jacobian.
+            // Keep m above for the rank cutoff and residual degrees of freedom.
+            LeastSquaresMatrix::Sparse(matrix) => sparse_covariance_factor(matrix, scale),
+            LeastSquaresMatrix::Operator(_) => unreachable!("operator covariance was rejected"),
+        };
         let (_, singular_values, right_vectors) = trf::svd_thin(&normalized, n);
         let threshold = f64::EPSILON * m.max(n) as f64 * singular_values[0];
         for (&singular, vector) in singular_values.iter().zip(&right_vectors) {
@@ -3363,6 +3373,51 @@ fn curve_fit_covariance(
         return Ok(vec![vec![f64::INFINITY; n]; n]);
     }
     Ok(covariance)
+}
+
+/// Reduce a normalized CSR Jacobian to R in J/scale = Q R. The final dense
+/// covariance already requires n-by-n storage; this reduction needs only that
+/// order of workspace plus one row, independent of the observation count.
+/// Givens rotations avoid forming JᵀJ, which would square its condition number.
+fn sparse_covariance_factor(matrix: &CsrMatrix, scale: f64) -> Vec<Vec<f64>> {
+    let n = matrix.shape().cols;
+    let mut factor = vec![vec![0.0; n]; n];
+    let mut work = vec![0.0; n];
+    for entries in matrix.indptr().windows(2) {
+        work.fill(0.0);
+        let mut first = n;
+        for entry in entries[0]..entries[1] {
+            let column = matrix.indices()[entry];
+            work[column] += matrix.data()[entry] / scale;
+            first = first.min(column);
+        }
+        for pivot in first..n {
+            let below = work[pivot];
+            if below == 0.0 {
+                continue;
+            }
+            let row = &mut factor[pivot];
+            let above = row[pivot];
+            if above == 0.0 {
+                // An unused pivot row is entirely zero. Moving the observation
+                // into it also handles a zero or rank-deficient leading block.
+                row[pivot..].copy_from_slice(&work[pivot..]);
+                break;
+            }
+            let length = above.hypot(below);
+            let cosine = above / length;
+            let sine = below / length;
+            row[pivot] = length;
+            work[pivot] = 0.0;
+            for (upper, lower) in row.iter_mut().zip(&mut work).skip(pivot + 1) {
+                let a = *upper;
+                let b = *lower;
+                *upper = cosine.mul_add(a, sine * b);
+                *lower = cosine.mul_add(b, -sine * a);
+            }
+        }
+    }
+    factor
 }
 
 /// Compute LM's full parameter covariance directly from its Jacobian.
@@ -3423,6 +3478,212 @@ mod tests {
     use fsci_sparse::{SparseError, SparseResult};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn curve_fit_sparse_covariance_matches_weighted_rank_deficient_dense_fit() {
+        let x: Vec<f64> = (0..24).map(|i| i as f64 / 6.0).collect();
+        let y: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| 1.7 * t - 0.3 + 0.04 * ((i % 5) as f64 - 2.0))
+            .collect();
+        let sigma: Vec<f64> = (0..x.len()).map(|i| 0.5 + 0.1 * (i % 4) as f64).collect();
+        let dense: Vec<Vec<f64>> = x.iter().map(|&t| vec![t, 1.0, t]).collect();
+        let sparse = CsrMatrix::from_components(
+            Shape2D::new(x.len(), 3),
+            dense.iter().flatten().copied().collect(),
+            (0..x.len()).flat_map(|_| [0, 1, 2]).collect(),
+            (0..=x.len()).map(|i| 3 * i).collect(),
+            true,
+        )
+        .unwrap();
+        for method in [LeastSquaresMethod::Trf, LeastSquaresMethod::Dogbox] {
+            for loss in [LossKind::Linear, LossKind::SoftL1] {
+                for absolute_sigma in [false, true] {
+                    let mut fits = Vec::new();
+                    for jac in [
+                        LeastSquaresJacobian::new({
+                            let dense = dense.clone();
+                            move |_| dense.clone()
+                        }),
+                        LeastSquaresJacobian::new_sparse({
+                            let sparse = sparse.clone();
+                            move |_| sparse.clone()
+                        }),
+                    ] {
+                        fits.push(
+                            curve_fit(
+                                |t, p| (p[0] + p[2]) * t + p[1],
+                                &x,
+                                &y,
+                                CurveFitOptions {
+                                    p0: Some(vec![0.0; 3]),
+                                    sigma: Some(CurveFitSigma::StandardDeviations(sigma.clone())),
+                                    absolute_sigma,
+                                    ls_options: LeastSquaresOptions {
+                                        method: Some(method),
+                                        loss,
+                                        f_scale: 0.2,
+                                        jac: Some(jac),
+                                        gtol: 1e-11,
+                                        ftol: 1e-11,
+                                        xtol: 1e-11,
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    assert!(fits[1].ls_result.jac.is_sparse());
+                    assert!((fits[0].ls_result.cost - fits[1].ls_result.cost).abs() < 1e-9);
+                    for (dense, sparse) in fits[0].pcov.iter().flatten().zip(fits[1].pcov.iter().flatten()) {
+                        assert!(
+                            (dense - sparse).abs() < 2e-7 * dense.abs().max(1e-4),
+                            "{method:?}, {loss:?}, absolute_sigma={absolute_sigma}: {dense} vs {sparse}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curve_fit_sparse_covariance_preserves_resolved_weak_directions_and_units() {
+        let delta = 1e-8;
+        for scale in [1e-140, 1.0, 1e140] {
+            let values = [
+                scale, scale,
+                scale, scale * (1.0 + delta),
+                scale, scale * (1.0 - delta),
+                scale, scale,
+            ];
+            let sparse = CsrMatrix::from_components(
+                Shape2D::new(4, 2),
+                values.to_vec(),
+                vec![0, 1, 0, 1, 0, 1, 0, 1],
+                vec![0, 2, 4, 6, 8],
+                true,
+            )
+            .unwrap();
+            let fit = curve_fit(
+                move |row, p| {
+                    let row = row as usize;
+                    values[2 * row] * p[0] + values[2 * row + 1] * p[1]
+                },
+                &[0.0, 1.0, 2.0, 3.0],
+                &[0.0; 4],
+                CurveFitOptions {
+                    p0: Some(vec![0.0; 2]),
+                    absolute_sigma: true,
+                    ls_options: LeastSquaresOptions {
+                        method: Some(LeastSquaresMethod::Trf),
+                        jac: Some(LeastSquaresJacobian::new_sparse(move |_| sparse.clone())),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for (i, row) in fit.pcov.iter().enumerate() {
+                for (j, &entry) in row.iter().enumerate() {
+                    let unitless = ((entry * scale) * scale) * (2.0 * delta * delta);
+                    let expected = if i == j { 1.0 } else { -1.0 };
+                    assert!(
+                        (unitless - expected).abs() < 2e-7,
+                        "scale={scale}, [{i}, {j}]: {unitless}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curve_fit_sparse_numerical_jacobian_returns_covariance_for_many_observations() {
+        let parameters = 16;
+        let observations = 16_384;
+        let x: Vec<f64> = (0..observations).map(|i| i as f64).collect();
+        let y: Vec<f64> = (0..observations)
+            .map(|i| 1.0 + 0.125 * (i % parameters) as f64)
+            .collect();
+        let pattern = JacobianSparsity::from_rows(
+            (0..observations).map(|i| vec![i % parameters]).collect(),
+            parameters,
+        )
+        .unwrap();
+        let fit = curve_fit(
+            move |row, p| p[row as usize % parameters],
+            &x,
+            &y,
+            CurveFitOptions {
+                p0: Some(vec![0.0; parameters]),
+                absolute_sigma: true,
+                ls_options: LeastSquaresOptions {
+                    method: Some(LeastSquaresMethod::Trf),
+                    jac_sparsity: Some(pattern),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fit.ls_result.jac.as_sparse().unwrap().nnz(), observations);
+        for (i, &p) in fit.popt.iter().enumerate() {
+            assert!((p - (1.0 + 0.125 * i as f64)).abs() < 1e-7);
+            for (j, &entry) in fit.pcov[i].iter().enumerate() {
+                let expected = if i == j { parameters as f64 / observations as f64 } else { 0.0 };
+                assert!((entry - expected).abs() < 1e-9, "[{i}, {j}]: {entry}");
+            }
+        }
+    }
+
+    #[test]
+    fn curve_fit_sparse_covariance_uses_original_observation_count() {
+        let observations = 2048;
+        let matrix = CsrMatrix::from_components(
+            Shape2D::new(observations, 2),
+            vec![1.0, 1e-13],
+            vec![0, 1],
+            (0..=observations).map(|i| i.min(2)).collect(),
+            true,
+        )
+        .unwrap();
+        let factor = sparse_covariance_factor(&matrix, 1.0);
+        assert_eq!(factor.len(), 2);
+        assert!(factor.iter().all(|row| row.len() == 2));
+        assert_eq!(factor, vec![vec![1.0, 0.0], vec![0.0, 1e-13]]);
+        let x: Vec<f64> = (0..observations).map(|i| i as f64).collect();
+        let y: Vec<f64> = (0..observations)
+            .map(|i| if i < 2 { 0.0 } else { 1.0 })
+            .collect();
+        for absolute_sigma in [false, true] {
+            let jacobian = matrix.clone();
+            let fit = curve_fit(
+                |row, p| match row as usize {
+                    0 => p[0],
+                    1 => 1e-13 * p[1],
+                    _ => 0.0,
+                },
+                &x,
+                &y,
+                CurveFitOptions {
+                    p0: Some(vec![0.0; 2]),
+                    absolute_sigma,
+                    ls_options: LeastSquaresOptions {
+                        method: Some(LeastSquaresMethod::Trf),
+                        jac: Some(LeastSquaresJacobian::new_sparse(move |_| jacobian.clone())),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!((fit.pcov[0][0] - 1.0).abs() < 1e-12);
+            assert_eq!(fit.pcov[0][1], 0.0);
+            assert_eq!(fit.pcov[1], vec![0.0, 0.0]);
+        }
+    }
 
     #[test]
     fn multivariate_curve_fit_omits_whole_rows_and_whitens_their_covariance() {

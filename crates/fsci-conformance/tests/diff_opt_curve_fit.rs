@@ -20,8 +20,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use fsci_conformance::{ArmCounts, CompareLedger};
 use fsci_opt::{
     CurveFitNanPolicy, CurveFitOptions, CurveFitSigma, LeastSquaresJacobian, LeastSquaresMethod,
-    LeastSquaresOptions, curve_fit, curve_fit_bounded, curve_fit_multivariate,
+    LeastSquaresOptions, LossKind, curve_fit, curve_fit_bounded, curve_fit_multivariate,
 };
+use fsci_sparse::{CsrMatrix, Shape2D};
 use serde::{Deserialize, Serialize};
 
 const PACKET_ID: &str = "FSCI-P2C-006";
@@ -775,4 +776,143 @@ print(json.dumps([p.tolist(), cov.tolist()]))
             assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
         }
     }
+}
+
+#[test]
+fn diff_opt_curve_fit_sparse_covariance() {
+    #[derive(Serialize)]
+    struct Case {
+        name: String,
+        method: &'static str,
+        loss: &'static str,
+        rows: Vec<Vec<f64>>,
+        y: Vec<f64>,
+        sigma: Vec<f64>,
+        absolute_sigma: bool,
+    }
+    #[derive(Deserialize)]
+    struct Reference {
+        name: String,
+        popt: Vec<f64>,
+        pcov: Vec<Vec<f64>>,
+    }
+    let mut cases = Vec::new();
+    for method in ["trf", "dogbox"] {
+        for loss in ["linear", "soft_l1"] {
+            for absolute_sigma in [false, true] {
+                cases.push(Case {
+                    name: format!("weighted_rank_deficient_{method}_{loss}_{absolute_sigma}"),
+                    method,
+                    loss,
+                    rows: (0..24).map(|i| vec![i as f64 / 6.0, 1.0, i as f64 / 6.0]).collect(),
+                    y: (0..24).map(|i| 1.7 * i as f64 / 6.0 - 0.3 + 0.04 * ((i % 5) as f64 - 2.0)).collect(),
+                    sigma: (0..24).map(|i| 0.5 + 0.1 * (i % 4) as f64).collect(),
+                    absolute_sigma,
+                });
+            }
+        }
+        for scale in [1e-140, 1.0, 1e140] {
+            cases.push(Case {
+                name: format!("weak_direction_{method}_{scale}"),
+                method,
+                loss: "linear",
+                rows: [1.0, 1.0 + 1e-8, 1.0 - 1e-8, 1.0]
+                    .map(|x| vec![scale, scale * x])
+                    .to_vec(),
+                y: vec![0.0; 4],
+                sigma: vec![1.0; 4],
+                absolute_sigma: true,
+            });
+        }
+        cases.push(Case {
+            name: format!("underdetermined_{method}"),
+            method,
+            loss: "linear",
+            rows: vec![vec![1.0, 1.0]],
+            y: vec![0.0],
+            sigma: vec![1.0],
+            absolute_sigma: true,
+        });
+    }
+    let script = r#"
+import json, sys
+import numpy as np
+from scipy.optimize import curve_fit
+out = []
+for case in json.load(sys.stdin):
+    a = np.asarray(case["rows"])
+    def model(indices, *p):
+        return a[np.asarray(indices, dtype=int)] @ p
+    p, cov = curve_fit(model, np.arange(a.shape[0]), case["y"],
+        p0=np.zeros(a.shape[1]), jac=lambda indices, *p: a,
+        sigma=case["sigma"], absolute_sigma=case["absolute_sigma"],
+        method=case["method"], loss=case["loss"], f_scale=0.2,
+        gtol=1e-11, ftol=1e-11, xtol=1e-11)
+    out.append(dict(name=case["name"], popt=p.tolist(), pcov=cov.tolist()))
+print(json.dumps(out))
+"#;
+    let Some(reference): Option<Vec<Reference>> = run_scipy_or_skip(&cases, script) else {
+        return;
+    };
+    assert_eq!(reference.len(), 16);
+    let mut ledger = CompareLedger::new("diff_opt_curve_fit_sparse_covariance", &["trf", "dogbox"]);
+    for (case, expected) in cases.iter().zip(reference) {
+        assert_eq!(case.name, expected.name);
+        let n = case.rows[0].len();
+        let m = case.rows.len();
+        let jacobian = CsrMatrix::from_components(
+            Shape2D::new(m, n),
+            case.rows.iter().flatten().copied().collect(),
+            (0..m).flat_map(|_| 0..n).collect(),
+            (0..=m).map(|i| i * n).collect(),
+            true,
+        )
+        .unwrap();
+        let x: Vec<f64> = (0..m).map(|i| i as f64).collect();
+        let fit = curve_fit(
+            |row, p| case.rows[row as usize].iter().zip(p).map(|(a, p)| a * p).sum(),
+            &x,
+            &case.y,
+            CurveFitOptions {
+                p0: Some(vec![0.0; n]),
+                sigma: Some(CurveFitSigma::StandardDeviations(case.sigma.clone())),
+                absolute_sigma: case.absolute_sigma,
+                ls_options: LeastSquaresOptions {
+                    method: Some(if case.method == "trf" { LeastSquaresMethod::Trf } else { LeastSquaresMethod::Dogbox }),
+                    loss: if case.loss == "linear" { LossKind::Linear } else { LossKind::SoftL1 },
+                    f_scale: 0.2,
+                    gtol: 1e-11,
+                    ftol: 1e-11,
+                    xtol: 1e-11,
+                    jac: Some(LeastSquaresJacobian::new_sparse(move |_| jacobian.clone())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert!(fit.ls_result.jac.is_sparse());
+        assert_eq!(fit.popt.len(), expected.popt.len());
+        assert_eq!(fit.pcov.len(), expected.pcov.len());
+        assert!(expected.pcov.iter().all(|row| row.len() == n));
+        let scale = expected.pcov.iter().flatten().fold(0.0_f64, |a, b| a.max(b.abs()));
+        assert!(scale.is_finite() && scale > 0.0);
+        let mut max_error = 0.0_f64;
+        for (row, expected_row) in fit.pcov.iter().zip(&expected.pcov) {
+            assert_eq!(row.len(), expected_row.len());
+            for (&actual, &expected) in row.iter().zip(expected_row) {
+                assert!(actual.is_finite() && expected.is_finite());
+                max_error = max_error.max((actual - expected).abs() / scale);
+            }
+        }
+        for row in &case.rows {
+            let actual: f64 = row.iter().zip(&fit.popt).map(|(a, p)| a * p).sum();
+            let expected: f64 = row.iter().zip(&expected.popt).map(|(a, p)| a * p).sum();
+            assert!((actual - expected).abs() < 2e-6 * (1.0 + expected.abs()), "{}", case.name);
+        }
+        let pass = max_error < 2e-6;
+        ledger.compared(case.method, &case.name, pass);
+        assert!(pass, "{}: relative covariance error {max_error:e}", case.name);
+    }
+    ledger.finish(8);
 }
