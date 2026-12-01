@@ -8842,7 +8842,11 @@ impl Rotation {
         ])
     }
 
-    /// Mean rotation of a set of rotations.
+    /// Chordal L2 mean rotation of a set of rotations.
+    ///
+    /// Minimizes the sum of squared Frobenius distances between rotation
+    /// matrices, as in SciPy. Quaternion signs do not affect the result.
+    /// An empty slice retains the identity convention of this infallible API.
     #[must_use]
     pub fn mean(rotations: &[Self]) -> Self {
         if rotations.is_empty() {
@@ -8861,27 +8865,62 @@ impl Rotation {
                 }
             }
         }
-
-        let mut eigenvec = [0.0, 0.0, 0.0, 1.0];
-        for _ in 0..20 {
-            let mut new_vec = [0.0; 4];
-            for i in 0..4 {
-                for j in 0..4 {
-                    new_vec[i] += sum[i][j] * eigenvec[j];
-                }
-            }
-            let norm =
-                (new_vec[0].powi(2) + new_vec[1].powi(2) + new_vec[2].powi(2) + new_vec[3].powi(2))
-                    .sqrt();
-            if norm > 1e-15 {
-                for v in &mut new_vec {
-                    *v /= norm;
-                }
-            }
-            eigenvec = new_vec;
+        if sum.iter().flatten().any(|x| !x.is_finite()) {
+            return Self { quat: [f64::NAN; 4] };
         }
 
-        Self::from_quat(eigenvec)
+        // Diagonalize the full 4x4 symmetric moment matrix. Power iteration
+        // from identity can be orthogonal to its leading eigenspace (exact
+        // half-turns), or converge arbitrarily slowly across a small gap.
+        // Max-pivot Jacobi finds all four eigendirections without a seed.
+        let mut vectors: [[f64; 4]; 4] =
+            std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
+        for _ in 0..64 {
+            let (mut p, mut q) = (0, 1);
+            let mut largest = 0.0;
+            let mut diagonal_scale = 0.0_f64;
+            for i in 0..4 {
+                diagonal_scale = diagonal_scale.max(sum[i][i].abs());
+                for j in i + 1..4 {
+                    if sum[i][j].abs() > largest {
+                        largest = sum[i][j].abs();
+                        (p, q) = (i, j);
+                    }
+                }
+            }
+            if largest <= f64::EPSILON * diagonal_scale {
+                break;
+            }
+            let off = sum[p][q];
+            let tau = (sum[q][q] - sum[p][p]) / (2.0 * off);
+            let tangent = tau.signum() / (tau.abs() + tau.hypot(1.0));
+            let cosine = 1.0 / tangent.hypot(1.0);
+            let sine = tangent * cosine;
+            sum[p][p] -= tangent * off;
+            sum[q][q] += tangent * off;
+            sum[p][q] = 0.0;
+            sum[q][p] = 0.0;
+            for k in 0..4 {
+                if k != p && k != q {
+                    let (kp, kq) = (sum[k][p], sum[k][q]);
+                    sum[k][p] = cosine * kp - sine * kq;
+                    sum[p][k] = sum[k][p];
+                    sum[k][q] = sine * kp + cosine * kq;
+                    sum[q][k] = sum[k][q];
+                }
+                let (vp, vq) = (vectors[k][p], vectors[k][q]);
+                vectors[k][p] = cosine * vp - sine * vq;
+                vectors[k][q] = sine * vp + cosine * vq;
+            }
+        }
+
+        let mut largest = 0;
+        for i in 1..4 {
+            if sum[i][i] >= sum[largest][largest] {
+                largest = i;
+            }
+        }
+        Self::from_quat(std::array::from_fn(|i| vectors[i][largest]))
     }
 }
 
@@ -14242,6 +14281,58 @@ mod tests {
     }
 
     // ── Rotation tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn rotation_mean_preserves_half_turns_and_majority_axis() {
+        let half_turn = Rotation::from_quat([1.0, 0.0, 0.0, 0.0]);
+        let identical = Rotation::mean(&[half_turn, half_turn]);
+        assert!(identical.inv().multiply(&half_turn).magnitude() < 1e-14);
+
+        // Identity is an eigenvector, but not the dominant one. Starting a
+        // power iteration there returns the wrong optimum forever.
+        let mut rotations = vec![half_turn; 51];
+        rotations.extend(std::iter::repeat_n(Rotation::identity(), 49));
+        let mean = Rotation::mean(&rotations);
+        assert!(mean.inv().multiply(&half_turn).magnitude() < 1e-14);
+    }
+
+    #[test]
+    fn rotation_mean_resolves_close_leading_eigenvalues() {
+        let a = Rotation::from_quat([1.0, 2.0, -1.0, 3.0]);
+        let b = a.multiply(&Rotation::from_quat([0.0, 1.0, 0.0, 0.0]));
+        let mut rotations = vec![a; 51];
+        rotations.extend(std::iter::repeat_n(b, 49));
+        let mean = Rotation::mean(&rotations);
+        assert!(
+            mean.inv().multiply(&a).magnitude() < 1e-12,
+            "mean must minimize chordal distance even with a small eigenvalue gap"
+        );
+    }
+
+    #[test]
+    fn rotation_mean_preserves_sign_order_and_frame_invariance() {
+        let a = Rotation::from_quat([1.0, -2.0, 3.0, 0.5]);
+        let b = Rotation::from_quat([-0.2, 0.1, 0.7, 1.0]);
+        let c = Rotation::from_quat([0.3, -0.8, 0.4, 0.2]);
+        let rotations = [a, a, b, b, b, c];
+        let reference = Rotation::mean(&rotations);
+
+        let negative_a = Rotation::from_quat(a.quat.map(|x| -x));
+        let permuted = Rotation::mean(&[c, negative_a, b, negative_a, b, b]);
+        assert!(permuted.inv().multiply(&reference).magnitude() < 1e-13);
+
+        let offset = Rotation::from_euler("xyz", [0.4, -0.5, 1.2]);
+        let left = rotations.map(|r| offset.multiply(&r));
+        let expected_left = offset.multiply(&reference);
+        let actual_left = Rotation::mean(&left);
+        assert!(actual_left.inv().multiply(&expected_left).magnitude() < 1e-13);
+        let right = rotations.map(|r| r.multiply(&offset));
+        let expected_right = reference.multiply(&offset);
+        let actual_right = Rotation::mean(&right);
+        assert!(actual_right.inv().multiply(&expected_right).magnitude() < 1e-13);
+        assert_eq!(Rotation::mean(&[]), Rotation::identity());
+        assert_eq!(Rotation::mean(&[a]), a);
+    }
 
     #[test]
     fn rotation_identity() {
