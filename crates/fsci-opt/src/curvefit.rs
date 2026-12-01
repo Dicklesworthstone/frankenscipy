@@ -6,7 +6,8 @@
 
 use fsci_runtime::RuntimeMode;
 use std::borrow::Cow;
-use std::ops::ControlFlow;
+use std::num::NonZeroUsize;
+use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, Mutex};
 
 use crate::FiniteDiffMethod;
@@ -508,6 +509,14 @@ pub struct LeastSquaresOptions {
     /// requested displacement uses the automatic step. Derivatives use the actual
     /// rounded displacement, not the requested one.
     pub diff_step: Option<f64>,
+    /// Maximum concurrent residual evaluations for each numerical Jacobian. Set
+    /// this to one to run all differences on the caller's thread. Larger limits
+    /// split independent columns (or sparse color groups) across scoped threads.
+    /// `None` keeps the default scheduling: only large two-point LM Jacobians
+    /// are parallelized automatically. Analytic Jacobians bypass this setting.
+    /// Batched fits apply the limit per fit; model callbacks may run concurrently
+    /// and should produce the same residuals regardless of evaluation order.
+    pub workers: Option<NonZeroUsize>,
     /// Optional analytic Jacobian of the residuals. Numerical differences are used
     /// when absent. Analytic calls contribute to `njev`, not `nfev`.
     pub jac: Option<LeastSquaresJacobian>,
@@ -545,6 +554,7 @@ impl Default for LeastSquaresOptions {
             max_nfev: None,
             diff_method: FiniteDiffMethod::TwoPoint,
             diff_step: None,
+            workers: None,
             jac: None,
             jac_sparsity: None,
             loss: LossKind::Linear,
@@ -1663,6 +1673,42 @@ fn fd_three_point(x: f64, first: f64, second: f64, f0: f64, f1: f64, f2: f64) ->
     scale * (slope1 / scale + weight * (slope1 / scale - slope2 / scale))
 }
 
+/// Evaluate contiguous ranges, retaining input order for assembly and errors.
+/// A single worker uses the caller's thread. Each range owns its perturbation
+/// buffers so scheduling does not change stencils or floating-point reductions.
+fn map_difference_ranges<T: Send>(
+    count: usize,
+    workers: usize,
+    evaluate: impl Fn(Range<usize>) -> Result<Vec<T>, OptError> + Sync,
+) -> Result<Vec<T>, OptError> {
+    let workers = workers.min(count);
+    if workers <= 1 {
+        return evaluate(0..count);
+    }
+    let chunk = count.div_ceil(workers);
+    let evaluate = &evaluate;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for start in (0..count).step_by(chunk) {
+            let end = start.saturating_add(chunk).min(count);
+            let handle = std::thread::Builder::new()
+                .spawn_scoped(scope, move || evaluate(start..end))
+                .map_err(|error| OptError::NotConverged {
+                    detail: format!("could not start a finite-difference worker: {error}"),
+                })?;
+            handles.push(handle);
+        }
+        let mut output = Vec::new();
+        for handle in handles {
+            let chunk = handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            output.extend(chunk?);
+        }
+        Ok(output)
+    })
+}
+
 /// SciPy's dense two-/three-point `approx_derivative`.
 fn fd_jacobian_scipy<F>(
     residuals: &F,
@@ -1672,37 +1718,42 @@ fn fd_jacobian_scipy<F>(
     ub: &[f64],
     method: FiniteDiffMethod,
     rel_step: Option<f64>,
+    workers: usize,
 ) -> Result<Vec<Vec<f64>>, OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64>,
+    F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
     let points = fd_points_scipy(x, lb, ub, method, rel_step)?;
-    let mut columns = Vec::with_capacity(x.len());
-    let mut x1 = x.to_vec();
-    let mut x2 = x.to_vec();
-    for (i, &FiniteDifferenceStencil { first, second }) in points.iter().enumerate() {
-        x1[i] = first;
-        let f1 = residuals(&x1);
-        check_jacobian_residual_shape(&f1, f0.len())?;
-        let column: Vec<f64> = if let Some(second) = second {
-            x2[i] = second;
-            let f2 = residuals(&x2);
-            check_jacobian_residual_shape(&f2, f0.len())?;
-            f0.iter()
-                .zip(&f1)
-                .zip(&f2)
-                .map(|((&f0, &f1), &f2)| fd_three_point(x[i], first, second, f0, f1, f2))
-                .collect()
-        } else {
-            f1.iter()
-                .zip(f0)
-                .map(|(&a, &b)| fd_quotient(a, b, first, x[i]))
-                .collect()
-        };
-        x1[i] = x[i];
-        x2[i] = x[i];
-        columns.push(column);
-    }
+    let columns = map_difference_ranges(x.len(), workers, |range| {
+        let mut columns = Vec::with_capacity(range.len());
+        let mut x1 = x.to_vec();
+        let mut x2 = x.to_vec();
+        for i in range {
+            let FiniteDifferenceStencil { first, second } = points[i];
+            x1[i] = first;
+            let f1 = residuals(&x1);
+            check_jacobian_residual_shape(&f1, f0.len())?;
+            let column: Vec<f64> = if let Some(second) = second {
+                x2[i] = second;
+                let f2 = residuals(&x2);
+                check_jacobian_residual_shape(&f2, f0.len())?;
+                f0.iter()
+                    .zip(&f1)
+                    .zip(&f2)
+                    .map(|((&f0, &f1), &f2)| fd_three_point(x[i], first, second, f0, f1, f2))
+                    .collect()
+            } else {
+                f1.iter()
+                    .zip(f0)
+                    .map(|(&a, &b)| fd_quotient(a, b, first, x[i]))
+                    .collect()
+            };
+            x1[i] = x[i];
+            x2[i] = x[i];
+            columns.push(column);
+        }
+        Ok(columns)
+    })?;
     Ok((0..f0.len())
         .map(|r| columns.iter().map(|col| col[r]).collect())
         .collect())
@@ -1720,47 +1771,68 @@ fn fd_jacobian_grouped<F>(
     method: FiniteDiffMethod,
     rel_step: Option<f64>,
     sparsity: &JacobianSparsity,
+    workers: usize,
 ) -> Result<LeastSquaresMatrix, OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64>,
+    F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
     let points = fd_points_scipy(x, lb, ub, method, rel_step)?;
     let mut data = vec![0.0; sparsity.nnz()];
-    let mut x1 = x.to_vec();
-    let mut x2 = x.to_vec();
-    for group in &sparsity.groups {
-        for &c in group {
-            x1[c] = points[c].first;
-            x2[c] = points[c].second.unwrap_or(x[c]);
-        }
-        let f1 = residuals(&x1);
-        check_jacobian_residual_shape(&f1, f0.len())?;
-        let f2 = if group.iter().any(|&c| points[c].second.is_some()) {
-            let values = residuals(&x2);
-            check_jacobian_residual_shape(&values, f0.len())?;
-            Some(values)
-        } else {
-            None
-        };
-        for &c in group {
-            for &(r, entry) in &sparsity.column_entries[c] {
-                data[entry] = if let Some(second) = points[c].second {
-                    fd_three_point(
-                        x[c],
-                        points[c].first,
-                        second,
-                        f0[r],
-                        f1[r],
-                        f2.as_ref().expect("three-point group has a second sample")[r],
-                    )
+    let evaluate =
+        |range: Range<usize>, store: &mut dyn FnMut(usize, f64)| -> Result<(), OptError> {
+            let mut x1 = x.to_vec();
+            let mut x2 = x.to_vec();
+            for group in &sparsity.groups[range] {
+                for &c in group {
+                    x1[c] = points[c].first;
+                    x2[c] = points[c].second.unwrap_or(x[c]);
+                }
+                let f1 = residuals(&x1);
+                check_jacobian_residual_shape(&f1, f0.len())?;
+                let f2 = if group.iter().any(|&c| points[c].second.is_some()) {
+                    let values = residuals(&x2);
+                    check_jacobian_residual_shape(&values, f0.len())?;
+                    Some(values)
                 } else {
-                    fd_quotient(f1[r], f0[r], points[c].first, x[c])
+                    None
                 };
+                for &c in group {
+                    for &(r, entry) in &sparsity.column_entries[c] {
+                        let value = if let Some(second) = points[c].second {
+                            fd_three_point(
+                                x[c],
+                                points[c].first,
+                                second,
+                                f0[r],
+                                f1[r],
+                                f2.as_ref().expect("three-point group has a second sample")[r],
+                            )
+                        } else {
+                            fd_quotient(f1[r], f0[r], points[c].first, x[c])
+                        };
+                        store(entry, value);
+                    }
+                }
+                for &c in group {
+                    x1[c] = x[c];
+                    x2[c] = x[c];
+                }
             }
-        }
-        for &c in group {
-            x1[c] = x[c];
-            x2[c] = x[c];
+            Ok(())
+        };
+    let colors = sparsity.color_count();
+    if workers <= 1 || colors <= 1 {
+        evaluate(0..colors, &mut |entry, value| data[entry] = value)?;
+    } else {
+        // Each chunk returns just its structural nonzeros, without retaining
+        // the full residual vector for every color or materializing dense rows.
+        let entries = map_difference_ranges(colors, workers, |range| {
+            let mut entries = Vec::new();
+            evaluate(range, &mut |entry, value| entries.push((entry, value)))?;
+            Ok(entries)
+        })?;
+        for (entry, value) in entries {
+            data[entry] = value;
         }
     }
     Ok(LeastSquaresMatrix::Sparse(CsrMatrix::from_components(
@@ -1803,6 +1875,7 @@ where
             &vec![f64::INFINITY; x.len()],
             options.diff_method,
             options.diff_step,
+            options.workers.map_or(1, NonZeroUsize::get),
         )?;
     } else {
         finite_diff_jacobian_parallel_into(
@@ -1810,6 +1883,7 @@ where
             x,
             residual,
             options.diff_step,
+            options.workers,
             jac,
             x_perturbed,
         )?;
@@ -1853,7 +1927,7 @@ fn least_squares_trust_region<F>(
     options: LeastSquaresOptions,
 ) -> Result<LeastSquaresResult, OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64>,
+    F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
     let n = x0.len();
     if n == 0 {
@@ -2010,6 +2084,7 @@ where
                 options.diff_method,
                 options.diff_step,
                 pattern,
+                options.workers.map_or(1, NonZeroUsize::get),
             )
         } else {
             fd_jacobian_scipy(
@@ -2020,6 +2095,7 @@ where
                 &ub,
                 options.diff_method,
                 options.diff_step,
+                options.workers.map_or(1, NonZeroUsize::get),
             )
             .map(LeastSquaresMatrix::Dense)
         }
@@ -2842,6 +2918,7 @@ fn finite_diff_jacobian_parallel_into<F>(
     x: &[f64],
     r0: &[f64],
     rel_step: Option<f64>,
+    workers: Option<NonZeroUsize>,
     jac: &mut Vec<Vec<f64>>,
     x_perturbed: &mut Vec<f64>,
 ) -> Result<(), OptError>
@@ -2850,14 +2927,13 @@ where
 {
     let n = x.len();
     let m = r0.len();
-    // Work-gate BEFORE any syscall: below it, the serial routine is faster.
-    if n < 4 || m < 8192 || n.saturating_mul(m) < 131_072 {
-        return finite_diff_jacobian_into(residuals, x, r0, rel_step, jac, x_perturbed);
-    }
-    let cores = std::thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1);
-    let nthreads = cores.min(n);
+    let nthreads = match workers {
+        Some(limit) => limit.get().min(n),
+        None if n < 4 || m < 8192 || n.saturating_mul(m) < 131_072 => 1,
+        None => std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(n),
+    };
     if nthreads <= 1 {
         return finite_diff_jacobian_into(residuals, x, r0, rel_step, jac, x_perturbed);
     }
@@ -2870,46 +2946,25 @@ where
         row.resize(n, 0.0);
     }
 
-    // Each worker owns a private perturbed-parameter buffer and returns
-    // `(column index, perturbed residual vector, step)` for its column range.
-    let per = n.div_ceil(nthreads);
-    let columns: Vec<(usize, Vec<f64>, f64)> = std::thread::scope(|scope| {
-        (0..nthreads)
-            .filter_map(|t| {
-                let lo = t * per;
-                if lo >= n {
-                    return None;
-                }
-                let hi = (lo + per).min(n);
-                let points = &points;
-                Some(scope.spawn(move || {
-                    let mut xp = x.to_vec();
-                    (lo..hi)
-                        .map(|j| {
-                            let (point, step) = points[j];
-                            let original = xp[j];
-                            xp[j] = point;
-                            let r_plus = residuals(&xp);
-                            xp[j] = original;
-                            (j, r_plus, step)
-                        })
-                        .collect::<Vec<_>>()
-                }))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flat_map(|h| h.join().expect("finite_diff_jacobian worker panicked"))
-            .collect()
-    });
+    let columns = map_difference_ranges(n, nthreads, |range| {
+        let mut xp = x.to_vec();
+        let mut columns = Vec::with_capacity(range.len());
+        for j in range {
+            let (point, step) = points[j];
+            xp[j] = point;
+            let r_plus = residuals(&xp);
+            xp[j] = x[j];
+            check_jacobian_residual_shape(&r_plus, m)?;
+            columns.push((j, r_plus, step));
+        }
+        Ok(columns)
+    })?;
 
-    for (j, r_plus, step) in &columns {
-        check_jacobian_residual_shape(r_plus, m)?;
-        let step = *step;
+    for (j, r_plus, step) in columns {
         for i in 0..m {
-            jac[i][*j] = (r_plus[i] - r0[i]) / step;
+            jac[i][j] = (r_plus[i] - r0[i]) / step;
         }
     }
-    let _ = x_perturbed;
     Ok(())
 }
 
@@ -4227,6 +4282,128 @@ mod tests {
     }
 
     #[test]
+    fn finite_difference_workers_distribute_columns_and_sparse_colors() {
+        use std::collections::HashMap;
+        use std::thread;
+
+        // Columns 0 and 2 can share a color. Points on opposite bounds exercise
+        // the unequal, one-sided three-point stencils in the sparse and dense paths.
+        let pattern =
+            JacobianSparsity::from_rows(vec![vec![0, 1], vec![1, 2], vec![2]], 3).unwrap();
+        let caller = thread::current().id();
+        for method in [
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+            LeastSquaresMethod::Lm,
+        ] {
+            for scheme in [FiniteDiffMethod::TwoPoint, FiniteDiffMethod::ThreePoint] {
+                for sparse in [false, true] {
+                    if method == LeastSquaresMethod::Lm && sparse {
+                        continue;
+                    }
+                    let solve = |width| {
+                        let calls = Mutex::new(HashMap::new());
+                        let residuals = |x: &[f64]| {
+                            *calls
+                                .lock()
+                                .unwrap()
+                                .entry(thread::current().id())
+                                .or_insert(0) += 1;
+                            vec![x[0] + x[1] - 1.0, x[1] + x[2] - 3.0, x[2] - 2.0]
+                        };
+                        let options = LeastSquaresOptions {
+                            method: Some(method),
+                            diff_method: scheme,
+                            jac_sparsity: sparse.then(|| pattern.clone()),
+                            workers: NonZeroUsize::new(width),
+                            max_nfev: Some(1),
+                            ..Default::default()
+                        };
+                        let result = if method == LeastSquaresMethod::Lm {
+                            least_squares(residuals, &[0.0, 1.0, 2.0], options)
+                        } else {
+                            least_squares_bounded(
+                                residuals,
+                                &[0.0, 1.0, 2.0],
+                                &[0.0; 3],
+                                &[2.0; 3],
+                                options,
+                            )
+                        }
+                        .unwrap();
+                        (result, calls.into_inner().unwrap())
+                    };
+                    let (serial, serial_calls) = solve(1);
+                    let (parallel, parallel_calls) = solve(2);
+                    assert_eq!(serial, parallel);
+                    assert_eq!(serial.nfev, 1);
+                    assert_eq!(serial.njev, 1);
+                    assert_eq!(serial_calls.len(), 1);
+                    assert_eq!(parallel_calls.len(), 3); // two workers and the main evaluation
+                    assert_eq!(parallel_calls[&caller], 1);
+                    let samples = if scheme == FiniteDiffMethod::ThreePoint {
+                        2
+                    } else {
+                        1
+                    };
+                    assert_eq!(
+                        serial_calls[&caller],
+                        1 + samples * if sparse { 2 } else { 3 }
+                    );
+                    assert_eq!(
+                        parallel_calls.values().sum::<usize>(),
+                        serial_calls[&caller]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_stencils_keep_solver_trajectory_and_shape_errors() {
+        for method in [
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+            LeastSquaresMethod::Lm,
+        ] {
+            let solve = |width| {
+                least_squares(
+                    |x| vec![10.0 * (x[1] - x[0] * x[0]), 1.0 - x[0]],
+                    &[-1.2, 1.0],
+                    LeastSquaresOptions {
+                        method: Some(method),
+                        diff_method: FiniteDiffMethod::ThreePoint,
+                        workers: NonZeroUsize::new(width),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let serial = solve(1);
+            assert!(serial.success && serial.x.iter().all(|x| (*x - 1.0).abs() < 1e-7));
+            assert_eq!(serial, solve(8));
+
+            let error = least_squares(
+                |x| {
+                    if x[1] != 0.0 {
+                        vec![0.0]
+                    } else {
+                        vec![1.0, 1.0]
+                    }
+                },
+                &[0.0; 2],
+                LeastSquaresOptions {
+                    method: Some(method),
+                    workers: NonZeroUsize::new(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error, OptError::InvalidArgument { .. }));
+        }
+    }
+
+    #[test]
     fn parallel_fd_jacobian_byte_identical_to_serial() {
         // Exercise the parallel path (m >= 8192, n >= 4 clears the work-gate) and
         // prove it produces a bit-for-bit identical Jacobian to the serial routine.
@@ -4263,6 +4440,7 @@ mod tests {
             &residuals,
             &params,
             &r0,
+            None,
             None,
             &mut jac_par,
             &mut scratch_p,
@@ -4316,6 +4494,7 @@ mod tests {
             &point,
             &residual(&point),
             Some(1e-18),
+            None,
             &mut jac,
             &mut Vec::new(),
         )
@@ -6084,6 +6263,7 @@ mod tests {
                 &[2.0],
                 FiniteDiffMethod::ThreePoint,
                 Some(1.0),
+                1,
             )
             .expect("finite values and derivatives must not overflow intermediate differences");
             let sparse = fd_jacobian_grouped(
@@ -6095,6 +6275,7 @@ mod tests {
                 FiniteDiffMethod::ThreePoint,
                 Some(1.0),
                 &pattern,
+                1,
             )
             .unwrap()
             .to_dense()
