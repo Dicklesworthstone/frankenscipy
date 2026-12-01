@@ -79,7 +79,9 @@ pub use generalized_eigen::{
 };
 
 mod matrix_rhs;
-pub use matrix_rhs::{MatrixSolveResult, cho_solve_matrix, lu_solve_matrix, solve_triangular_matrix};
+pub use matrix_rhs::{
+    MatrixSolveResult, cho_solve_matrix, lu_solve_matrix, solve_triangular_matrix,
+};
 
 mod riccati;
 pub use riccati::{solve_continuous_are_generalized, solve_discrete_are_generalized};
@@ -13697,8 +13699,8 @@ pub fn tanhm(a: &[Vec<f64>], options: DecompOptions) -> Result<Vec<Vec<f64>>, Li
 }
 
 /// Real-scalar matrix function for callers that have already established a REAL
-/// spectrum (no 2×2 real-Schur blocks): `signm` and `fractional_matrix_power` use
-/// it on that branch and route complex spectra through [`schur_parlett_complex`].
+/// spectrum (no 2×2 real-Schur blocks): `signm` uses it on that branch and routes
+/// complex spectra through [`schur_parlett_complex`].
 /// It evaluates `func` only on the real Schur diagonal, so it must not be used when
 /// `A` has complex eigenvalues — that is what made the old public `funm` wrong.
 fn funm_real_spectrum(
@@ -13775,16 +13777,23 @@ fn funm_real_spectrum(
     Ok(rows_from_dmatrix(&result))
 }
 
-/// Fractional matrix power `A^p` for non-integer `p`.
+/// Principal matrix power `A^p` for a finite real exponent.
 ///
-/// A real spectrum reuses the real scalar path (`x^p` is real even for negative
-/// `x`, e.g. integer powers of matrices with negative eigenvalues). A complex
-/// spectrum uses the complex Schur–Parlett evaluator with the principal branch
-/// `z^p = exp(p·log z)`, which is correct across the 2×2 Schur blocks — the old
-/// `funm(_, powf)` path applied the scalar power only to the real diagonal and
-/// was wrong whenever `A` had complex eigenvalues.
+/// Integer exponents use binary matrix powering, including singular and
+/// non-diagonalizable matrices. Fractional exponents use inverse scaling and
+/// squaring with a triangular Padé approximant (Higham–Lin), preserving the
+/// derivative terms of repeated and closely spaced eigenvalues.
 ///
-/// Matches `scipy.linalg.fractional_matrix_power(A, p)`.
+/// A genuinely complex principal result is [`LinalgError::InvalidArgument`],
+/// because this API returns real matrices. Use
+/// [`complex::fractional_matrix_power_real`] for a real-or-complex result, or
+/// [`complex::fractional_matrix_power`] for complex input.
+///
+/// Positive fractional powers support semisimple zero eigenvalues. A defective
+/// zero Schur block is rejected rather than returning the unreliable scalar
+/// Parlett fallback used by SciPy for singular inputs. Negative fractional
+/// powers of singular matrices return NaNs, as SciPy does; negative integer
+/// powers return [`LinalgError::SingularMatrix`].
 pub fn fractional_matrix_power(
     a: &[Vec<f64>],
     p: f64,
@@ -13796,29 +13805,20 @@ pub fn fractional_matrix_power(
     }
     hardened_dimension_check(options.mode, rows, cols)?;
     validate_finite_matrix(a, options.mode, options.check_finite)?;
-    if rows == 0 {
-        return Ok(Vec::new());
+    if !p.is_finite() {
+        return Err(LinalgError::InvalidArgument {
+            detail: "fractional_matrix_power requires a finite exponent".to_string(),
+        });
     }
-
-    let matrix = dmatrix_from_rows(a)?;
-    let n = rows;
-    let is_symmetric = (0..n).all(|i| {
-        (0..n).all(|j| {
-            (matrix[(i, j)] - matrix[(j, i)]).abs() < 1e-12 * matrix[(i, j)].abs().max(1.0)
-        })
-    });
-    if is_symmetric {
-        return funm_real_spectrum(a, |x| x.powf(p), options);
+    if p.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&p) {
+        return matrix_power(a, p as i32, options);
     }
-
-    let schur = bounded_schur(matrix.clone())?;
-    let (q, t) = schur.unpack();
-    let has_complex_block = (0..n.saturating_sub(1)).any(|i| t[(i + 1, i)].abs() > 1e-300);
-    if has_complex_block {
-        let result = schur_parlett_complex(&q, &t, n, |z| (z.ln() * Complex::new(p, 0.0)).exp());
-        Ok(rows_from_dmatrix(&result))
-    } else {
-        funm_real_spectrum(a, |x| x.powf(p), options)
+    match complex::fractional_matrix_power_real(a, p, options)? {
+        complex::MaybeComplexMatrix::Real(result) => Ok(result),
+        complex::MaybeComplexMatrix::Complex(_) => Err(LinalgError::InvalidArgument {
+            detail: "principal matrix power is complex; use complex::fractional_matrix_power_real"
+                .to_string(),
+        }),
     }
 }
 
@@ -21148,9 +21148,7 @@ fn lstsq_full_rank_tall_cholesky(
     // normal equations cannot reach the route tolerance. Real acceptance is
     // decided by the iterative-refinement convergence certificate below.
     // Cholesky retains every singular direction. Delegate rank truncation to SVD.
-    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND
-        || min_eig.sqrt() <= cond * max_eig.sqrt()
-    {
+    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND || min_eig.sqrt() <= cond * max_eig.sqrt() {
         return None;
     }
     let mut singular_values: Vec<f64> = eigen
@@ -21265,9 +21263,7 @@ fn lstsq_min_norm_wide_cholesky(
     }
     let rcond_estimate = (min_eig / max_eig).sqrt();
     // Cholesky retains every singular direction. Delegate rank truncation to SVD.
-    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND
-        || min_eig.sqrt() <= cond * max_eig.sqrt()
-    {
+    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND || min_eig.sqrt() <= cond * max_eig.sqrt() {
         return None;
     }
     let mut singular_values: Vec<f64> = eigen
@@ -21342,9 +21338,7 @@ fn sampled_columns_exceed_rank(a: &[Vec<f64>], cols: usize, max_rank: usize) -> 
             }
         }
         let norm = jacobi_column_norm(&column);
-        if !norm.is_finite()
-            || norm.is_subnormal()
-            || norm <= largest * LOW_RANK_PINV_BASIS_REL_TOL
+        if !norm.is_finite() || norm.is_subnormal() || norm <= largest * LOW_RANK_PINV_BASIS_REL_TOL
         {
             return false;
         }
@@ -34725,7 +34719,10 @@ mod tests {
                 row[i] = f64::NAN; // unchecked padding, never part of the operator
             }
             for lower in [false, true] {
-                for trans in [TriangularTranspose::NoTranspose, TriangularTranspose::Transpose] {
+                for trans in [
+                    TriangularTranspose::NoTranspose,
+                    TriangularTranspose::Transpose,
+                ] {
                     let result = solve_triangular(
                         &a,
                         &b,
@@ -43506,6 +43503,18 @@ mod tests {
     }
 
     #[test]
+    fn logm_upper_triangular_adjacent_eigenvalues_keep_divided_difference() {
+        for diagonal in [4.0_f64, 4e-24, 4e24] {
+            let adjacent = f64::from_bits(diagonal.to_bits() + 1);
+            let a = vec![vec![diagonal, diagonal], vec![0.0, adjacent]];
+            let result = logm(&a, DecompOptions::default()).expect("clustered logarithm");
+            let relative_separation = (adjacent - diagonal) / diagonal;
+            let expected = relative_separation.ln_1p() / relative_separation;
+            assert!((result[0][1] - expected).abs() < 2e-14, "{result:?}");
+        }
+    }
+
+    #[test]
     fn matrix_functions_logm_repeated_eigenvalues_include_higher_powers() {
         // N^4 = 0, so log(I + N) = N - N^2 / 2 + N^3 / 3 exactly.
         // A first-derivative-only confluent recurrence loses the last two terms.
@@ -48381,6 +48390,302 @@ mod proptest_tests {
         // A² = [[7,10],[15,22]]
         assert!((a2[0][0] - 7.0).abs() < 1e-6, "A²[0,0] = {}", a2[0][0]);
         assert!((a2[1][1] - 22.0).abs() < 1e-6, "A²[1,1] = {}", a2[1][1]);
+    }
+
+    #[test]
+    fn fractional_matrix_power_jordan_and_clustered_spectrum() {
+        let options = DecompOptions::default();
+        for diagonal in [4.0, 4.0 + 4.0 * f64::EPSILON] {
+            let a = vec![vec![4.0, 1.0], vec![0.0, diagonal]];
+            let root = fractional_matrix_power(&a, 0.5, options).unwrap();
+            let expected = 1.0 / (2.0 + diagonal.sqrt());
+            assert!((root[0][1] - expected).abs() < 2e-14, "{root:?}");
+            for i in 0..2 {
+                for j in 0..2 {
+                    let squared: f64 = (0..2).map(|k| root[i][k] * root[k][j]).sum();
+                    assert!((squared - a[i][j]).abs() < 4e-14, "{root:?}");
+                }
+            }
+        }
+        // The second superdiagonal needs the second derivative, which a scalar
+        // Parlett recurrence with zero denominators cannot recover.
+        let a = vec![
+            vec![4.0, 1.0, 0.0],
+            vec![0.0, 4.0, 1.0],
+            vec![0.0, 0.0, 4.0],
+        ];
+        for p in [0.25, 0.5, 1.5, -0.5, 2.0] {
+            let result = fractional_matrix_power(&a, p, options).unwrap();
+            let expected = [
+                4.0_f64.powf(p),
+                p * 4.0_f64.powf(p - 1.0),
+                p * (p - 1.0) * 4.0_f64.powf(p - 2.0) / 2.0,
+            ];
+            for (got, want) in result[0].iter().zip(expected) {
+                assert!(
+                    (got - want).abs() < 2e-13 * want.abs().max(1.0),
+                    "p={p}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_matrix_power_preserves_small_nonsymmetric_matrix() {
+        let a = vec![vec![4e-24, 1e-24], vec![0.0, 4e-24]];
+        let root = fractional_matrix_power(&a, 0.5, DecompOptions::default()).unwrap();
+        assert!((root[0][0] / 2e-12 - 1.0).abs() < 2e-13, "{root:?}");
+        assert!((root[0][1] / 2.5e-13 - 1.0).abs() < 2e-13, "{root:?}");
+        assert_eq!(root[1][0], 0.0);
+    }
+
+    #[test]
+    fn fractional_matrix_power_retains_extreme_scale_divided_differences() {
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let options = DecompOptions {
+                mode,
+                ..DecompOptions::default()
+            };
+            for scale in [1e-300_f64, 1e300] {
+                for ratio in [1.0_f64, 1.0 + 4.0 * f64::EPSILON, 4.0] {
+                    let a = vec![vec![scale, scale], vec![0.0, scale * ratio]];
+                    for p in [0.5, -0.5] {
+                        let result = fractional_matrix_power(&a, p, options).unwrap();
+                        let off_diagonal = if p > 0.0 {
+                            scale.sqrt() / (1.0 + ratio.sqrt())
+                        } else {
+                            -scale.powf(-0.5) / (ratio.sqrt() * (1.0 + ratio.sqrt()))
+                        };
+                        for (got, want) in [
+                            (result[0][0], scale.powf(p)),
+                            (result[1][1], (scale * ratio).powf(p)),
+                            (result[0][1], off_diagonal),
+                        ] {
+                            assert!(
+                                got.is_finite() && (got / want - 1.0).abs() < 4e-13,
+                                "scale={scale:e}, ratio={ratio}, p={p}: {result:?}"
+                            );
+                        }
+                        assert_eq!(result[1][0], 0.0);
+                    }
+                }
+            }
+        }
+        // A real overflow must remain real, not acquire NaN from infinity*sin(0).
+        let a = vec![vec![1e300, 0.0], vec![0.0, 4.0]];
+        let result = fractional_matrix_power(&a, 1.5, DecompOptions::default()).unwrap();
+        assert_eq!(result[0][0], f64::INFINITY);
+        assert_eq!(result[0][1], 0.0);
+        assert_eq!(result[1][0], 0.0);
+        assert_eq!(result[1][1], 8.0);
+    }
+
+    #[test]
+    fn fractional_matrix_power_complex_jordan_block() {
+        use complex::C64;
+        let a = vec![
+            vec![C64::new(3.0, 4.0), C64::new(2.0, -4.0)],
+            vec![C64::new(0.0, 0.0), C64::new(3.0, 4.0)],
+        ];
+        for (p, diagonal, off_diagonal) in [
+            (0.5, C64::new(2.0, 1.0), C64::new(0.0, -1.0)),
+            (-0.5, C64::new(0.4, -0.2), C64::new(0.16, 0.12)),
+        ] {
+            let result = complex::fractional_matrix_power(&a, p, DecompOptions::default()).unwrap();
+            assert!((result[0][0] - diagonal).norm() < 2e-13, "{result:?}");
+            assert!((result[1][1] - diagonal).norm() < 2e-13, "{result:?}");
+            assert!((result[0][1] - off_diagonal).norm() < 2e-13, "{result:?}");
+            assert_eq!(result[1][0], C64::new(0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn fractional_matrix_power_complex_norm_extremes() {
+        use complex::C64;
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let options = DecompOptions {
+                mode,
+                ..DecompOptions::default()
+            };
+            for scale in [1.7e308_f64, f64::from_bits(1)] {
+                for p in [0.5, -0.5, 0.25] {
+                    let result = complex::fractional_matrix_power(
+                        &[vec![C64::new(scale, scale)]],
+                        p,
+                        options,
+                    )
+                    .unwrap();
+                    // z = scale * (1+i): apply the moderate factor before
+                    // multiplying, without ever forming |z| in binary64.
+                    let angle = std::f64::consts::FRAC_PI_4 * p;
+                    let radial_factor = 2.0_f64.powf(0.5 * p);
+                    let expected = C64::new(
+                        scale.powf(p) * (radial_factor * angle.cos()),
+                        scale.powf(p) * (radial_factor * angle.sin()),
+                    );
+                    for (got, want) in [
+                        (result[0][0].re, expected.re),
+                        (result[0][0].im, expected.im),
+                    ] {
+                        assert!(
+                            got.is_finite() && (got / want - 1.0).abs() < 4e-13,
+                            "scale={scale:e}, p={p}: {result:?} vs {expected:?}"
+                        );
+                    }
+                }
+            }
+            // Even the result's radius can overflow when its two components
+            // are representable; reconstruct them separately in that case.
+            let (scale, p) = (1.7e308_f64, 0.9999);
+            let result =
+                complex::fractional_matrix_power(&[vec![C64::new(scale, scale)]], p, options)
+                    .unwrap();
+            let angle = std::f64::consts::FRAC_PI_4 * p;
+            let radial_factor = 2.0_f64.powf(0.5 * p);
+            for (got, direction) in [
+                (result[0][0].re, angle.cos()),
+                (result[0][0].im, angle.sin()),
+            ] {
+                let want = scale.powf(p) * (radial_factor * direction);
+                assert!(
+                    got.is_finite() && (got / want - 1.0).abs() < 4e-13,
+                    "{result:?}"
+                );
+            }
+            // A normal input norm does not guarantee a representable powered
+            // radius. Preserve a finite minor component beside a real overflow.
+            for (imaginary, expected) in [(1.0, 1.5e150), (1e-300, 1.5e-150)] {
+                let result = complex::fractional_matrix_power(
+                    &[vec![C64::new(1e300, imaginary)]],
+                    1.5,
+                    options,
+                )
+                .unwrap();
+                assert_eq!(result[0][0].re, f64::INFINITY);
+                assert!(
+                    (result[0][0].im / expected - 1.0).abs() < 4e-13,
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_matrix_power_exact_integer_handles_nilpotent_input() {
+        let a = vec![
+            vec![0.0, 2.0, 0.0],
+            vec![0.0, 0.0, 3.0],
+            vec![0.0, 0.0, 0.0],
+        ];
+        let options = DecompOptions::default();
+        for p in [0, 1, 2, 3] {
+            assert_eq!(
+                fractional_matrix_power(&a, f64::from(p), options).unwrap(),
+                matrix_power(&a, p, options).unwrap()
+            );
+        }
+        assert!(matches!(
+            fractional_matrix_power(&a, -1.0, options),
+            Err(LinalgError::SingularMatrix)
+        ));
+    }
+
+    #[test]
+    fn fractional_matrix_power_singular_semisimple_and_defective_blocks() {
+        let options = DecompOptions::default();
+        let matrices = [
+            // A singular matrix still needs both Jordan derivatives of its
+            // nonzero block. SciPy's generic singular fallback loses these.
+            vec![
+                vec![0.0, 1.0, 0.0],
+                vec![0.0, 4.0, 1.0],
+                vec![0.0, 0.0, 4.0],
+            ],
+            // Zero eigenvalues must move across a nonzero Schur block.
+            vec![
+                vec![4.0, 0.0, 1.0],
+                vec![0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0],
+            ],
+            // An idempotent matrix with nonadjacent zero eigenvalues.
+            vec![
+                vec![0.0, 1.0, 1.0],
+                vec![0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0],
+            ],
+        ];
+        for a in matrices {
+            let root = fractional_matrix_power(&a, 0.5, options).unwrap();
+            for i in 0..3 {
+                for j in 0..3 {
+                    let squared: f64 = (0..3).map(|k| root[i][k] * root[k][j]).sum();
+                    assert!((squared - a[i][j]).abs() < 2e-13, "a={a:?}, root={root:?}");
+                }
+            }
+            let inverse_root = fractional_matrix_power(&a, -0.5, options).unwrap();
+            assert!(inverse_root.iter().flatten().all(|x| x.is_nan()));
+        }
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            for scale in [1e-300_f64, 1e300, f64::from_bits(1)] {
+                let a = vec![vec![0.0, scale], vec![0.0, scale]];
+                let root =
+                    fractional_matrix_power(&a, 0.5, DecompOptions { mode, ..options }).unwrap();
+                assert_eq!(root[0][0], 0.0);
+                assert_eq!(root[1][0], 0.0);
+                for value in [root[0][1], root[1][1]] {
+                    assert!(
+                        value.is_finite() && (value / scale.sqrt() - 1.0).abs() < 4e-13,
+                        "scale={scale:e}: {root:?}"
+                    );
+                }
+            }
+            // No absolute or matrix-wide threshold may erase the tiny
+            // nilpotent block because a separate eigenvalue is large.
+            let a = vec![
+                vec![0.0, 1e-30, 0.0],
+                vec![0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 1e30],
+            ];
+            assert!(matches!(
+                fractional_matrix_power(&a, 0.5, DecompOptions { mode, ..options }),
+                Err(LinalgError::NotSupported { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn fractional_matrix_power_complex_branch_and_invalid_exponents() {
+        let options = DecompOptions::default();
+        for scale in [4.0, 4e-24] {
+            let a = vec![vec![-scale, 0.0], vec![0.0, scale]];
+            assert!(matches!(
+                fractional_matrix_power(&a, 0.5, options),
+                Err(LinalgError::InvalidArgument { .. })
+            ));
+            let result = complex::fractional_matrix_power_real(&a, 0.5, options).unwrap();
+            assert!(result.is_complex());
+            let root = result.into_complex();
+            assert!((root[0][0].im / scale.sqrt() - 1.0).abs() < 2e-14);
+            assert!(root[0][0].re.abs() <= 2e-14 * scale.sqrt());
+            assert!((root[1][1].re / scale.sqrt() - 1.0).abs() < 2e-14);
+        }
+        let rotation = vec![vec![0.0, -1.0], vec![1.0, 0.0]];
+        let root = fractional_matrix_power(&rotation, 0.5, options).unwrap();
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        for (got, want) in root.iter().flatten().zip([h, -h, h, h]) {
+            assert!((got - want).abs() < 2e-14, "{root:?}");
+        }
+        for p in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                fractional_matrix_power(&rotation, p, options),
+                Err(LinalgError::InvalidArgument { .. })
+            ));
+        }
+        let identity = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        assert_eq!(
+            fractional_matrix_power(&identity, 1e20, options).unwrap(),
+            identity
+        );
     }
 
     #[test]

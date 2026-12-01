@@ -78,9 +78,7 @@ pub fn solve_triangular_matrix(
     let mut x = b.to_vec();
     if width != 0 {
         if options.trans == TriangularTranspose::NoTranspose {
-            substitute(&mut x, options.lower, options.unit_diagonal, |i, j| {
-                a[i][j]
-            })?;
+            substitute(&mut x, options.lower, options.unit_diagonal, |i, j| a[i][j])?;
         } else {
             substitute(&mut x, !options.lower, options.unit_diagonal, |i, j| {
                 a[j][i]
@@ -207,12 +205,16 @@ mod tests {
     #[test]
     fn lu_matrix_rhs_applies_pivots_in_both_directions() {
         // The two interchanges form a three-cycle. P and its inverse differ.
-        let a = [vec![0.0, 2.0, 1.0], vec![0.0, 1.0, 4.0], vec![5.0, 0.0, 2.0]];
+        let a = [
+            vec![0.0, 2.0, 1.0],
+            vec![0.0, 1.0, 4.0],
+            vec![5.0, 0.0, 2.0],
+        ];
         let x = [vec![1.0, 2.0], vec![-1.0, 3.0], vec![2.0, -2.0]];
         let b = [vec![0.0, 4.0], vec![7.0, -5.0], vec![9.0, 6.0]];
         let bt = [vec![10.0, -10.0], vec![1.0, 7.0], vec![1.0, 10.0]];
-        let small = crate::lu_factor_with_flat_threshold(&a, DecompOptions::default(), usize::MAX)
-            .unwrap();
+        let small =
+            crate::lu_factor_with_flat_threshold(&a, DecompOptions::default(), usize::MAX).unwrap();
         let flat = LuFactorResult {
             storage: LuFactorStorage::Flat(lu_factor_blocked(&a).unwrap()),
             ..small.clone()
@@ -263,11 +265,8 @@ mod tests {
 
     #[test]
     fn cholesky_matrix_rhs_and_validation() {
-        let factor = cho_factor(
-            &[vec![4.0, 2.0], vec![2.0, 5.0]],
-            DecompOptions::default(),
-        )
-        .unwrap();
+        let factor =
+            cho_factor(&[vec![4.0, 2.0], vec![2.0, 5.0]], DecompOptions::default()).unwrap();
         let solved = cho_solve_matrix(&factor, &[vec![10.0, 8.0], vec![1.0, 12.0]]).unwrap();
         check(&solved.x, &[vec![3.0, 1.0], vec![-1.0, 2.0]]);
         assert!(matches!(
@@ -282,11 +281,8 @@ mod tests {
             cho_solve_matrix(&factor, &[vec![1.0], vec![f64::NAN]]),
             Err(LinalgError::NonFiniteInput)
         ));
-        let singular = lu_factor(
-            &[vec![1.0, 2.0], vec![2.0, 4.0]],
-            DecompOptions::default(),
-        )
-        .unwrap();
+        let singular =
+            lu_factor(&[vec![1.0, 2.0], vec![2.0, 4.0]], DecompOptions::default()).unwrap();
         assert!(matches!(
             lu_solve_matrix(
                 &singular,

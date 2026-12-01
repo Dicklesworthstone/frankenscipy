@@ -5,8 +5,9 @@
 //!   - `fractional_matrix_power(a, p)`  vs `scipy.linalg.fractional_matrix_power(a, p)`
 //!
 //! Resolves [frankenscipy-lidjz]. cond uses singular-value ratio so
-//! agreement is dominated by SVD truncation (1e-8 abs/rel). fractional
-//! power uses funm/Schur so floor is ~1e-6 on well-conditioned probes.
+//! agreement is dominated by SVD truncation (1e-8 abs/rel). Fractional
+//! powers exercise Schur–Padé evaluation on repeated and clustered spectra,
+//! complex-conjugate eigenvalues, singular matrices, and small scales.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 const PACKET_ID: &str = "FSCI-P2C-009";
 const COND_TOL: f64 = 1.0e-7;
-const FMP_TOL: f64 = 1.0e-6;
+const FMP_TOL: f64 = 1.0e-11;
 const REQUIRE_SCIPY_ENV: &str = "FSCI_REQUIRE_SCIPY_ORACLE";
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +187,93 @@ fn generate_query() -> OracleQuery {
         });
     }
 
+    let jordan4 = vec![
+        vec![4.0, 1.0, 0.0, 0.0],
+        vec![0.0, 4.0, 1.0, 0.0],
+        vec![0.0, 0.0, 4.0, 1.0],
+        vec![0.0, 0.0, 0.0, 4.0],
+    ];
+    // Orthogonal similarity preserves the Jordan structure but requires the
+    // general Schur path. Binary-exact entries avoid perturbing the fixture.
+    let q = [
+        [0.5, 0.5, 0.5, 0.5],
+        [0.5, -0.5, 0.5, -0.5],
+        [0.5, 0.5, -0.5, -0.5],
+        [0.5, -0.5, -0.5, 0.5],
+    ];
+    let dense_jordan: Vec<Vec<f64>> = (0..4)
+        .map(|i| {
+            (0..4)
+                .map(|j| {
+                    (0..4)
+                        .map(|k| {
+                            (0..4)
+                                .map(|l| q[i][k] * jordan4[k][l] * q[j][l])
+                                .sum::<f64>()
+                        })
+                        .sum()
+                })
+                .collect()
+        })
+        .collect();
+    let adversarial = [
+        ("jordan2", vec![vec![4.0, 1.0], vec![0.0, 4.0]]),
+        (
+            "jordan3",
+            vec![
+                vec![4.0, 1.0, 0.0],
+                vec![0.0, 4.0, 1.0],
+                vec![0.0, 0.0, 4.0],
+            ],
+        ),
+        ("jordan4", jordan4),
+        (
+            "clustered3",
+            vec![
+                vec![4.0, 1.0, 0.0],
+                vec![0.0, 4.0 + 4.0 * f64::EPSILON, 1.0],
+                vec![0.0, 0.0, 4.0 + 8.0 * f64::EPSILON],
+            ],
+        ),
+        ("dense_jordan4", dense_jordan),
+        ("rotation", vec![vec![0.0, -1.0], vec![1.0, 0.0]]),
+        ("small_jordan", vec![vec![4e-24, 1e-24], vec![0.0, 4e-24]]),
+    ];
+    for (name, matrix) in adversarial {
+        for p in [-1.5, -0.5, 0.25, 0.5, 0.75, 1.5, 2.0] {
+            points.push(PointCase {
+                case_id: format!("fmp_{name}_p{p}"),
+                op: "fmp".into(),
+                matrix: matrix.clone(),
+                p,
+            });
+        }
+    }
+    for p in [0.25, 0.5, 1.5, 2.0] {
+        points.push(PointCase {
+            case_id: format!("fmp_singular_diagonal_p{p}"),
+            op: "fmp".into(),
+            matrix: vec![
+                vec![0.0, 0.0, 0.0],
+                vec![0.0, 4.0, 0.0],
+                vec![0.0, 0.0, 9.0],
+            ],
+            p,
+        });
+    }
+    for p in [0.0, 1.0, 2.0, 3.0] {
+        points.push(PointCase {
+            case_id: format!("fmp_nilpotent_p{p}"),
+            op: "fmp".into(),
+            matrix: vec![
+                vec![0.0, 2.0, 0.0],
+                vec![0.0, 0.0, 3.0],
+                vec![0.0, 0.0, 0.0],
+            ],
+            p,
+        });
+    }
+
     OracleQuery { points }
 }
 
@@ -201,12 +289,14 @@ def finite_flat_or_none(arr):
     out = []
     for v in np.asarray(arr).flatten().tolist():
         try:
-            v = float(v)
+            v = complex(v)
         except Exception:
             return None
-        if not math.isfinite(v):
+        if not math.isfinite(v.real) or not math.isfinite(v.imag):
             return None
-        out.append(v)
+        # A real input can have conjugate eigenvalues and a complex-typed
+        # SciPy result. Compare the imaginary roundoff as well as the real part.
+        out.extend([v.real, v.imag])
     return out
 
 q = json.load(sys.stdin)
@@ -281,7 +371,7 @@ fn fsci_eval(case: &PointCase) -> Option<Vec<f64>> {
             .map(|v| vec![v]),
         "fmp" => fractional_matrix_power(&case.matrix, case.p, DecompOptions::default())
             .ok()
-            .map(|m| m.into_iter().flatten().collect()),
+            .map(|m| m.into_iter().flatten().flat_map(|v| [v, 0.0]).collect()),
         _ => None,
     }
 }
@@ -327,7 +417,14 @@ fn diff_linalg_cond_fractional_matrix_power() {
             .zip(scipy_v.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
-        let scale = scipy_v.iter().map(|b| b.abs()).fold(1.0_f64, f64::max);
+        // Small matrix powers need a relative contract too: an absolute floor
+        // of one would accept dropping their entire off-diagonal structure.
+        let floor = if case.op == "fmp" {
+            f64::MIN_POSITIVE
+        } else {
+            1.0
+        };
+        let scale = scipy_v.iter().map(|b| b.abs()).fold(floor, f64::max);
         let rel_d = abs_d / scale;
         max_overall = max_overall.max(abs_d);
         ledger.compared(case.op.as_str(), &case.case_id, rel_d <= tol);

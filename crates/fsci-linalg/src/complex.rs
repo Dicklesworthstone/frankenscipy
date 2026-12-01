@@ -4,8 +4,9 @@
 //!
 //! The crate root works on `&[Vec<f64>]` throughout; this module is its complex counterpart, with
 //! matrices given row-major as `&[Vec<C64>]` exactly like the real API. Real input converts with
-//! [`to_complex`]. Two entry points take REAL input and return what SciPy returns for it, a real
-//! or a complex matrix ([`MaybeComplexMatrix`]): [`logm_real`] and [`sqrtm_real`], whose results
+//! [`to_complex`]. Real matrix-function entry points return a real or a complex matrix
+//! ([`MaybeComplexMatrix`]): [`logm_real`], [`sqrtm_real`], and
+//! [`fractional_matrix_power_real`], whose results
 //! are complex when the matrix has a negative real eigenvalue (`logm(diag(-1, 1)) = diag(iπ, 0)`),
 //! where the real `crate::logm` / `crate::sqrtm` can only return NaN.
 //!
@@ -2869,26 +2870,142 @@ fn briggs_helper(a: C64, k: u32) -> C64 {
     }
 }
 
-/// SciPy `_fractional_power_superdiag_entry` (Higham & Lin 2011, Eq. 5.6).
+/// Preserve an exactly real result on the nonnegative real axis, including
+/// overflow. Complex polar evaluation would form `infinity * sin(0)` there.
+fn principal_scalar_power(value: C64, p: f64) -> C64 {
+    if value.im == 0.0 && value.re >= 0.0 {
+        return Complex::new(value.re.powf(p), 0.0);
+    }
+    let norm = value.norm();
+    if !is_finite(value) || (norm.is_normal() && norm.powf(p).is_normal()) {
+        value.powf(p)
+    } else {
+        // A finite complex value can have an overflowing norm, or a subnormal
+        // norm rounded to very few bits. Scale before taking its logarithm.
+        let scale = value.re.abs().max(value.im.abs());
+        let log_norm = scale.ln() + (value.re / scale).hypot(value.im / scale).ln();
+        let log_radius = p * log_norm;
+        let (sin, cos) = (value.arg() * p).sin_cos();
+        let component = |direction: f64| {
+            if direction == 0.0 {
+                direction
+            } else {
+                // The radius itself may overflow while both components fit.
+                (log_radius + direction.abs().ln())
+                    .exp()
+                    .copysign(direction)
+            }
+        };
+        let imaginary = if sin == 0.0 && value.re > 0.0 && value.im != 0.0 && p != 0.0 {
+            // atan2, or its product with p, may underflow even when the
+            // powered imaginary component survives. Here sin(p*arg) = p*y/x
+            // to far better than binary64 precision; keep that ratio in logs.
+            (log_radius + p.abs().ln() + value.im.abs().ln() - value.re.ln())
+                .exp()
+                .copysign(p * value.im)
+        } else {
+            component(sin)
+        };
+        Complex::new(component(cos), imaginary)
+    }
+}
+
+/// `num_complex::atanh` subtracts `log(1+z)` and `log(1-z)`. Near zero,
+/// forming those arguments loses the eigenvalue separation we need to keep.
+fn atanh_cancellation_safe(z: C64) -> C64 {
+    if z.norm() > 0.125 {
+        return z.atanh();
+    }
+    // Ten odd terms: the relative remainder at |z|=1/8 is below 5e-20.
+    let square = z * z;
+    let mut quotient = Complex::new(1.0 / 19.0, 0.0);
+    for k in (0..9).rev() {
+        quotient = Complex::new(1.0 / f64::from(2 * k + 1), 0.0) + square * quotient;
+    }
+    z * quotient
+}
+
+/// Multiply finite factors and divide without overflowing an intermediate
+/// product or losing it to underflow. The exponents cancel before rescaling.
+fn scaled_product_ratio(factors: &[C64], divisor: C64) -> C64 {
+    if divisor == CZERO || !is_finite(divisor) || factors.iter().any(|&z| !is_finite(z)) {
+        return zladiv(factors.iter().copied().fold(CONE, |a, b| a * b), divisor);
+    }
+    if factors.contains(&CZERO) {
+        return CZERO;
+    }
+    let scale_component = |value: f64, exponent: i32| {
+        if value == 0.0 {
+            value
+        } else {
+            scaled_quotient((value, exponent), (1.0, 0))
+        }
+    };
+    let normalize = |value: C64| {
+        let (_, exponent) = super::jacobi_frexp(value.re.abs().max(value.im.abs()));
+        (
+            Complex::new(
+                scale_component(value.re, -exponent),
+                scale_component(value.im, -exponent),
+            ),
+            exponent,
+        )
+    };
+    let (denominator, denominator_exponent) = normalize(divisor);
+    let mut product = CONE;
+    let mut exponent = -denominator_exponent;
+    for &factor in factors {
+        let (fraction, factor_exponent) = normalize(factor);
+        product *= fraction;
+        exponent += factor_exponent;
+    }
+    let quotient = zladiv(product, denominator);
+    Complex::new(
+        scale_component(quotient.re, exponent),
+        scale_component(quotient.im, exponent),
+    )
+}
+
+/// SciPy `_fractional_power_superdiag_entry` (Higham & Lin 2011, Eq. 5.6),
+/// with exponent-scaled products to retain representable extreme-scale terms.
 fn fractional_power_superdiag_entry(l1: C64, l2: C64, t12: C64, p: f64) -> C64 {
     if l1 == l2 {
-        t12 * p * l1.powf(p - 1.0)
-    } else if (l2 - l1).norm() > (l1 + l2).norm() / 2.0 {
-        zladiv(t12 * (l2.powf(p) - l1.powf(p)), l2 - l1)
+        // Computing lambda^(p-1) first can overflow (or underflow), even
+        // when t12 * p * lambda^(p-1) and lambda^p are both finite.
+        return scaled_product_ratio(
+            &[t12, Complex::new(p, 0.0), principal_scalar_power(l1, p)],
+            l1,
+        );
+    }
+    let scale = if is_finite(l2 - l1) && is_finite(l2 + l1) {
+        1.0
     } else {
-        let z = zladiv(l2 - l1, l2 + l1);
+        0.5
+    };
+    let difference = l2 * scale - l1 * scale;
+    let sum = l2 * scale + l1 * scale;
+    if difference.norm() > sum.norm() / 2.0 {
+        scaled_product_ratio(
+            &[
+                t12,
+                principal_scalar_power(l2, p) - principal_scalar_power(l1, p),
+                Complex::new(scale, 0.0),
+            ],
+            difference,
+        )
+    } else {
+        let z = zladiv(difference, sum);
         let log_l1 = l1.ln();
         let log_l2 = l2.ln();
-        let arctanh_z = z.atanh();
-        let tmp_a = t12 * ((log_l2 + log_l1) * (p / 2.0)).exp();
+        let arctanh_z = atanh_cancellation_safe(z);
+        let power = ((log_l2 + log_l1) * (p / 2.0)).exp();
         let tmp_u = unwindk(log_l2 - log_l1);
         let tmp_b = if tmp_u != 0.0 {
             (arctanh_z + Complex::new(0.0, std::f64::consts::PI * tmp_u)) * p
         } else {
             arctanh_z * p
         };
-        let tmp_c = zladiv(tmp_b.sinh() * 2.0, l2 - l1);
-        tmp_a * tmp_c
+        scaled_product_ratio(&[t12, power, tmp_b.sinh() * (2.0 * scale)], difference)
     }
 }
 
@@ -2903,11 +3020,12 @@ fn logm_superdiag_entry(l1: C64, l2: C64, t12: C64) -> C64 {
         let u = unwindk(l2.ln() - l1.ln());
         if u != 0.0 {
             zladiv(
-                t12 * 2.0 * (z.atanh() + Complex::new(0.0, std::f64::consts::PI * u)),
+                t12 * 2.0
+                    * (atanh_cancellation_safe(z) + Complex::new(0.0, std::f64::consts::PI * u)),
                 l2 - l1,
             )
         } else {
-            zladiv(t12 * 2.0 * z.atanh(), l2 - l1)
+            zladiv(t12 * 2.0 * atanh_cancellation_safe(z), l2 - l1)
         }
     }
 }
@@ -2932,7 +3050,7 @@ fn has_principal_branch(t0: &DMatrix<C64>) -> bool {
 /// returns `(R = T0^(1/2^s) − I, s, m)`.
 fn inverse_squaring_helper(
     t0: &DMatrix<C64>,
-    theta: &[f64; 17],
+    theta: &[f64],
 ) -> Result<(DMatrix<C64>, u32, usize), LinalgError> {
     let n = t0.nrows();
     let mut t = t0.clone();
@@ -2947,11 +3065,21 @@ fn inverse_squaring_helper(
         .fold(0.0_f64, f64::max)
         > theta[7]
     {
+        if s0 == 128 {
+            return Err(LinalgError::ConvergenceFailure {
+                detail: "Schur inverse scaling did not reach the Padé region".to_string(),
+            });
+        }
         tmp_diag.iter_mut().for_each(|d| *d = d.sqrt());
         s0 += 1;
     }
     for _ in 0..s0 {
         t = sqrtm_triu(&t);
+    }
+    if t.iter().any(|&z| !is_finite(z)) {
+        return Err(LinalgError::ConvergenceFailure {
+            detail: "non-finite triangular square root during inverse scaling".to_string(),
+        });
     }
     let mut s = s0;
     let mut k = 0;
@@ -2966,6 +3094,11 @@ fn inverse_squaring_helper(
         }
     }
     while m.is_none() {
+        if s >= 128 || t.iter().any(|&z| !is_finite(z)) {
+            return Err(LinalgError::ConvergenceFailure {
+                detail: "Schur inverse scaling did not reach the Padé region".to_string(),
+            });
+        }
         if s > s0 {
             d3 = m1_power_norm_root(&t, 3);
         }
@@ -3010,6 +3143,310 @@ fn inverse_squaring_helper(
         }
     }
     Ok((r, s, m.unwrap_or(7)))
+}
+
+/// Binary powering also works for integral f64 exponents beyond i32: division
+/// by two is exact, and parity becomes representable before a low bit is used.
+fn integer_power_dm(a: &DMatrix<C64>, p: f64) -> Result<DMatrix<C64>, LinalgError> {
+    let n = a.nrows();
+    let mut result = identity(n);
+    if p == 0.0 {
+        return Ok(result);
+    }
+    let mut base = if p < 0.0 {
+        lu_solve_matrix(a, &result).ok_or(LinalgError::SingularMatrix)?
+    } else {
+        a.clone()
+    };
+    let mut remaining = p.abs();
+    while remaining >= 1.0 {
+        if remaining % 2.0 == 1.0 {
+            result = &result * &base;
+        }
+        remaining = (remaining * 0.5).floor();
+        if remaining >= 1.0 {
+            base = &base * &base;
+        }
+    }
+    Ok(result)
+}
+
+/// Higham–Lin (2011, Algorithm 4.1; 2013, Algorithm 3.1): evaluate the
+/// continued fraction for (I-X)^p after inverse scaling and squaring.
+/// Unlike a scalar Parlett recurrence, this evaluates every derivative needed
+/// by a Jordan block without dividing by eigenvalue separations.
+fn fractional_remainder_triu(t: &DMatrix<C64>, p: f64) -> Result<DMatrix<C64>, LinalgError> {
+    const THETA_POWER: [f64; 8] = [
+        0.0, 1.51e-5, 2.24e-3, 1.88e-2, 6.04e-2, 1.24e-1, 2.00e-1, 2.79e-1,
+    ];
+    let n = t.nrows();
+    let (r, squarings, degree) = inverse_squaring_helper(t, &THETA_POWER)?;
+    let x = -r;
+    let coefficient = |i: usize| {
+        if i == 1 {
+            -p
+        } else if i.is_multiple_of(2) {
+            let j = (i / 2) as f64;
+            (p - j) / (2.0 * (2.0 * j - 1.0))
+        } else {
+            let j = ((i - 1) / 2) as f64;
+            (-p - j) / (2.0 * (2.0 * j + 1.0))
+        }
+    };
+    let ident = identity(n);
+    let mut y = &x * Complex::new(coefficient(2 * degree), 0.0);
+    for i in (1..2 * degree).rev() {
+        let lhs = &ident + &y;
+        for col in 0..n {
+            let mut rhs: Vec<_> = (0..n).map(|row| x[(row, col)] * coefficient(i)).collect();
+            triangular_solve_in_place(&lhs, &mut rhs, true, false);
+            for row in 0..n {
+                y[(row, col)] = rhs[row];
+            }
+        }
+    }
+    let mut result = ident + y;
+    for stage in (0..=squarings).rev() {
+        if stage < squarings {
+            result = &result * &result;
+        }
+        // Re-evaluate these entries without cancellation at every squaring,
+        // including confluent and nearly confluent eigenvalues (Eq. 5.6).
+        if has_principal_branch(t) {
+            let exponent = p * 2.0_f64.powi(-(stage as i32));
+            for j in 0..n {
+                result[(j, j)] = principal_scalar_power(t[(j, j)], exponent);
+            }
+            for j in 0..n.saturating_sub(1) {
+                result[(j, j + 1)] = fractional_power_superdiag_entry(
+                    t[(j, j)],
+                    t[(j + 1, j + 1)],
+                    t[(j, j + 1)],
+                    exponent,
+                );
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Move exact zero eigenvalues to the leading Schur block with adjacent
+/// unitary swaps. For [[a,b],[0,0]], [-b,a] is a zero-eigenvalue eigenvector.
+/// Scaling before normalizing avoids overflow and does not use an absolute
+/// eigenvalue cutoff that could discard a small but invertible matrix.
+fn zeros_first(t: &DMatrix<C64>) -> (DMatrix<C64>, DMatrix<C64>, usize) {
+    let n = t.nrows();
+    let mut ordered = t.clone();
+    let mut q = identity(n);
+    let mut zeros = 0;
+    for j in 0..n {
+        if ordered[(j, j)] != CZERO {
+            continue;
+        }
+        for i in (zeros..j).rev() {
+            let a = ordered[(i, i)];
+            let b = ordered[(i, i + 1)];
+            let scale = a.re.abs().max(a.im.abs()).max(b.re.abs()).max(b.im.abs());
+            let mut u = -b / scale;
+            let mut v = a / scale;
+            let length = u.norm().hypot(v.norm());
+            u /= length;
+            v /= length;
+            for row in 0..n {
+                let (left, right) = (ordered[(row, i)], ordered[(row, i + 1)]);
+                ordered[(row, i)] = left * u + right * v;
+                ordered[(row, i + 1)] = -left * v.conj() + right * u.conj();
+                let (left, right) = (q[(row, i)], q[(row, i + 1)]);
+                q[(row, i)] = left * u + right * v;
+                q[(row, i + 1)] = -left * v.conj() + right * u.conj();
+            }
+            for col in 0..n {
+                let (top, bottom) = (ordered[(i, col)], ordered[(i + 1, col)]);
+                ordered[(i, col)] = u.conj() * top + v.conj() * bottom;
+                ordered[(i + 1, col)] = -v * top + u * bottom;
+            }
+            ordered[(i, i)] = CZERO;
+            ordered[(i + 1, i)] = CZERO;
+            ordered[(i + 1, i + 1)] = a;
+        }
+        zeros += 1;
+    }
+    (ordered, q, zeros)
+}
+
+fn power_triu(t: &DMatrix<C64>, p: f64) -> Result<DMatrix<C64>, LinalgError> {
+    let n = t.nrows();
+    if p.fract() == 0.0 {
+        return integer_power_dm(t, p);
+    }
+    if t.iter().any(|&z| !is_finite(z)) {
+        return Err(LinalgError::NonFiniteInput);
+    }
+    if (0..n).any(|i| t[(i, i)] == CZERO) {
+        if p < 0.0 {
+            return Ok(DMatrix::from_element(n, n, Complex::new(f64::NAN, 0.0)));
+        }
+        let (ordered, q, zeros) = zeros_first(t);
+        // An exact check deliberately fails closed on an unresolved defective
+        // zero block; a norm-scaled tolerance could erase a tiny nilpotent
+        // block alongside an unrelated large eigenvalue.
+        if (0..zeros).any(|j| (0..j).any(|i| ordered[(i, j)] != CZERO)) {
+            return Err(LinalgError::NotSupported {
+                detail: "fractional power requires a semisimple zero Schur block".to_string(),
+            });
+        }
+        let size = n - zeros;
+        let mut result = DMatrix::from_element(n, n, CZERO);
+        if size != 0 {
+            // T = [[0,B],[0,N]], f(T) = [[0,X],[0,f(N)]],
+            // with X N = B f(N). This preserves the Jordan derivatives in N
+            // that SciPy's generic singular fallback can lose.
+            let nonzero = ordered.view((zeros, zeros), (size, size)).into_owned();
+            let f = power_triu(&nonzero, p)?;
+            for row in 0..zeros {
+                for j in 0..size {
+                    // Divide each product before restoring its binary scale.
+                    // Forming B*f(N) first can overflow even when X is finite.
+                    let divisor = nonzero[(j, j)];
+                    let mut value = CZERO;
+                    for k in 0..=j {
+                        value +=
+                            scaled_product_ratio(&[ordered[(row, zeros + k)], f[(k, j)]], divisor);
+                    }
+                    for k in 0..j {
+                        value -= scaled_product_ratio(
+                            &[result[(row, zeros + k)], nonzero[(k, j)]],
+                            divisor,
+                        );
+                    }
+                    result[(row, zeros + j)] = value;
+                }
+            }
+            for i in 0..size {
+                for j in 0..size {
+                    result[(zeros + i, zeros + j)] = f[(i, j)];
+                }
+            }
+        }
+        return Ok(similarity(&q, &result));
+    }
+    if (0..n).all(|j| (0..j).all(|i| t[(i, j)] == CZERO)) {
+        return Ok(DMatrix::from_fn(n, n, |i, j| {
+            if i == j {
+                principal_scalar_power(t[(i, i)], p)
+            } else {
+                CZERO
+            }
+        }));
+    }
+    let whole = p.trunc();
+    let fractional = fractional_remainder_triu(t, p - whole)?;
+    if whole == 0.0 {
+        Ok(fractional)
+    } else {
+        Ok(integer_power_dm(t, whole)? * fractional)
+    }
+}
+
+/// Principal `A^p` for complex input and a finite real exponent. Integer
+/// powers use binary powering; noninteger powers use the Schur–Padé method
+/// of Higham and Lin (2011/2013). No eigenvector inverse is formed.
+///
+/// # Errors
+/// Shape, finiteness, Schur convergence, or a defective zero Schur block.
+/// Negative integer powers of singular matrices are `SingularMatrix`;
+/// negative fractional powers of singular matrices return NaNs.
+pub fn fractional_matrix_power(
+    a: &[Vec<C64>],
+    p: f64,
+    options: DecompOptions,
+) -> Result<ComplexMatrix, LinalgError> {
+    let n = square(a, options)?;
+    if !p.is_finite() {
+        return Err(LinalgError::InvalidArgument {
+            detail: "fractional_matrix_power requires a finite exponent".to_string(),
+        });
+    }
+    let am = to_dm(a, n, n);
+    if n == 0 || p.fract() == 0.0 {
+        return Ok(rows_of(&integer_power_dm(&am, p)?));
+    }
+    if is_upper_triangular(&am) {
+        return Ok(rows_of(&power_triu(&am, p)?));
+    }
+    let (t, z) = schur_dm(&am)?;
+    Ok(rows_of(&similarity(&z, &power_triu(&t, p)?)))
+}
+
+/// Principal `A^p` for real input, retaining complex results when needed.
+/// Negative real eigenvalues select the complex principal branch even when
+/// the imaginary result is very small in absolute magnitude.
+///
+/// Positive fractional powers of singular matrices use a separated zero
+/// eigenspace when its Schur block is exactly zero. An unresolved nonzero
+/// nilpotent block returns `NotSupported` in both runtime modes.
+///
+/// # Errors
+/// As [`fractional_matrix_power`].
+pub fn fractional_matrix_power_real(
+    a: &[Vec<f64>],
+    p: f64,
+    options: DecompOptions,
+) -> Result<MaybeComplexMatrix, LinalgError> {
+    let n = real_square(a, options)?;
+    if !p.is_finite() {
+        return Err(LinalgError::InvalidArgument {
+            detail: "fractional_matrix_power requires a finite exponent".to_string(),
+        });
+    }
+    if n == 0 {
+        return Ok(MaybeComplexMatrix::Real(Vec::new()));
+    }
+    if p.fract() == 0.0 {
+        let am = DMatrix::from_fn(n, n, |i, j| Complex::new(a[i][j], 0.0));
+        let result = integer_power_dm(&am, p)?;
+        return Ok(MaybeComplexMatrix::Real(
+            (0..n)
+                .map(|i| (0..n).map(|j| result[(i, j)].re).collect())
+                .collect(),
+        ));
+    }
+    let upper = (0..n).all(|j| (j + 1..n).all(|i| a[i][j] == 0.0));
+    let (t, z) = if upper {
+        (
+            DMatrix::from_fn(n, n, |i, j| Complex::new(a[i][j], 0.0)),
+            None,
+        )
+    } else {
+        let (t, z) = real_schur_to_complex(a, options)?;
+        (t, Some(z))
+    };
+    let on_cut = (0..n).any(|i| t[(i, i)].re < 0.0 && t[(i, i)].im == 0.0);
+    let power = power_triu(&t, p)?;
+    // Preserve the singular negative-power sentinel without multiplying NaNs
+    // through a Schur similarity and manufacturing imaginary NaNs.
+    if power.iter().all(|z| z.re.is_nan() && z.im == 0.0) {
+        return Ok(MaybeComplexMatrix::Real(vec![vec![f64::NAN; n]; n]));
+    }
+    let power = z.map_or_else(|| power.clone(), |z| similarity(&z, &power));
+    let scale = power
+        .iter()
+        .filter(|&&z| is_finite(z))
+        .map(|z| z.re.abs().max(z.im.abs()))
+        .fold(0.0_f64, f64::max);
+    let real = !on_cut
+        && power
+            .iter()
+            .all(|z| z.im.is_finite() && z.im.abs() <= 1e6 * EPS * scale);
+    if real {
+        Ok(MaybeComplexMatrix::Real(
+            (0..n)
+                .map(|i| (0..n).map(|j| power[(i, j)].re).collect())
+                .collect(),
+        ))
+    } else {
+        Ok(MaybeComplexMatrix::Complex(rows_of(&power)))
+    }
 }
 
 /// SciPy `_logm_triu`: the logarithm of an upper-triangular matrix by inverse scaling and
