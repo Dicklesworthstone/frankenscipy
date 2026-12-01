@@ -26,7 +26,8 @@ pub struct LinearLeastSquaresOptions {
     pub tol: f64,
     /// Maximum outer iterations. Each iteration uses only matrix-vector products.
     pub max_iter: usize,
-    /// LSMR's `atol` and `btol`; `None` selects `0.01 * tol`, as in SciPy.
+    /// Fixed LSMR `atol` and `btol`. With [`lsq_linear_with_options`], `None`
+    /// selects `0.01 * tol`. Leave unset for [`lsq_linear_with_auto_lsmr`].
     pub lsmr_tol: Option<f64>,
     /// Maximum LSMR iterations per subproblem; `None` uses min(rows, columns).
     pub lsmr_max_iter: Option<usize>,
@@ -232,14 +233,47 @@ fn select_step(
 /// A matrix with rows but no columns has the empty solution and residual `-b`.
 /// Invalid inputs and operator failures return errors. Exhausted iteration
 /// budgets return a result with `success=false`; inspect `status`, `optimality`
-/// and `unbounded_sol` before accepting a fit. `lsmr_tol="auto"` is not exposed;
-/// an explicit fixed tolerance or the default `0.01 * tol` is used.
+/// and `unbounded_sol` before accepting a fit. For SciPy's `lsmr_tol="auto"`,
+/// use [`lsq_linear_with_auto_lsmr`].
 pub fn lsq_linear_with_options(
     a: &LeastSquaresMatrix,
     b: &[f64],
     lb: &[f64],
     ub: &[f64],
     options: LinearLeastSquaresOptions,
+) -> Result<LinearLeastSquaresResult, OptError> {
+    solve_linear_trf(a, b, lb, ub, options, false)
+}
+
+/// Bounded linear least squares with SciPy's `lsmr_tol="auto"` policy.
+///
+/// The initial unconstrained solve uses `0.01 * options.tol`. For each bounded
+/// TRF step the current infinity norm of the Coleman–Li scaled gradient sets
+/// both LSMR tolerances, allowing a looser inner solve far from stationarity.
+/// The outer stopping tests and iteration limits are the same as for
+/// [`lsq_linear_with_options`]. Leave `options.lsmr_tol` unset in this mode.
+pub fn lsq_linear_with_auto_lsmr(
+    a: &LeastSquaresMatrix,
+    b: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    options: LinearLeastSquaresOptions,
+) -> Result<LinearLeastSquaresResult, OptError> {
+    if options.lsmr_tol.is_some() {
+        return Err(OptError::InvalidArgument {
+            detail: String::from("lsq_linear: auto LSMR and a fixed lsmr_tol are incompatible"),
+        });
+    }
+    solve_linear_trf(a, b, lb, ub, options, true)
+}
+
+fn solve_linear_trf(
+    a: &LeastSquaresMatrix,
+    b: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    options: LinearLeastSquaresOptions,
+    auto_lsmr: bool,
 ) -> Result<LinearLeastSquaresResult, OptError> {
     let shape = a.shape();
     let (m, n) = (shape.rows, shape.cols);
@@ -284,10 +318,11 @@ pub fn lsq_linear_with_options(
             detail: String::from("lsq_linear: non-finite matrix entries"),
         });
     }
+    let initial_tolerance = options.lsmr_tol.unwrap_or(0.01 * options.tol);
     let linear_options = LsmrOptions {
         mode: options.mode,
-        atol: options.lsmr_tol.unwrap_or(0.01 * options.tol),
-        btol: options.lsmr_tol.unwrap_or(0.01 * options.tol),
+        atol: initial_tolerance,
+        btol: initial_tolerance,
         max_iter: options.lsmr_max_iter,
         ..LsmrOptions::default()
     };
@@ -338,7 +373,21 @@ pub fn lsq_linear_with_options(
             };
             let mut rhs = r.clone();
             rhs.resize(m + n, 0.0);
-            let direction = lsmr_with_options(&operator, &rhs, linear_options)?;
+            let inner_tol = if auto_lsmr {
+                let eta = 0.01 * g_norm.min(0.5);
+                (eta * g_norm).clamp(f64::EPSILON, 0.1)
+            } else {
+                initial_tolerance
+            };
+            let direction = lsmr_with_options(
+                &operator,
+                &rhs,
+                LsmrOptions {
+                    atol: inner_tol,
+                    btol: inner_tol,
+                    ..linear_options
+                },
+            )?;
             let step_h: Vec<f64> = direction.solution.iter().map(|value| -value).collect();
             let theta = 1.0 - 0.005_f64.min(g_norm);
             let step = select_step(

@@ -4,7 +4,8 @@
 //! Set FSCI_REQUIRE_SCIPY_ORACLE=1 to require pinned SciPy 1.17.1 / NumPy 2.4.3.
 
 use fsci_opt::{
-    LeastSquaresMatrix, LinearLeastSquaresOptions, OptError, lsq_linear, lsq_linear_with_options,
+    LeastSquaresMatrix, LinearLeastSquaresOptions, OptError, lsq_linear, lsq_linear_with_auto_lsmr,
+    lsq_linear_with_options,
 };
 use fsci_sparse::{CsrMatrix, DenseLinearOperator, LinearOperator, Shape2D, SparseResult};
 
@@ -88,6 +89,49 @@ fn linear_trf_solves_active_bounds_and_inconsistent_stationarity() {
     assert!(no_variables.x.is_empty());
     assert_eq!(no_variables.fun, vec![-3.0, 4.0]);
     assert_eq!(no_variables.cost, 12.5);
+}
+
+#[test]
+fn adaptive_lsmr_changes_inner_accuracy_and_converges_to_the_box_solution() {
+    let a = vec![
+        vec![1.0, 0.0, 0.0],
+        vec![0.0, 2.0, 0.0],
+        vec![0.0, 0.0, 4.0],
+    ];
+    let b = [2.0, 4.0, 8.0];
+    let lb = [0.0; 3];
+    let ub = [1.0; 3];
+    let single_step = LinearLeastSquaresOptions {
+        max_iter: 1,
+        ..Default::default()
+    };
+    for matrix in representations(&a) {
+        let fixed = lsq_linear_with_options(&matrix, &b, &lb, &ub, single_step).unwrap();
+        let auto = lsq_linear_with_auto_lsmr(&matrix, &b, &lb, &ub, single_step).unwrap();
+        // Both start from the same high-accuracy unconstrained fit. The first
+        // scaled-gradient norm is 27.36, so auto uses 0.1 for its first step.
+        assert_eq!(auto.unbounded_sol, fixed.unbounded_sol);
+        assert_eq!((auto.status, auto.nit), (0, 1));
+        assert!((auto.x[0] - fixed.x[0]).abs() > 0.1);
+
+        let fit = lsq_linear_with_auto_lsmr(&matrix, &b, &lb, &ub, Default::default()).unwrap();
+        assert!(fit.success, "{fit:?}");
+        assert!(fit.x.iter().all(|x| (x - 1.0).abs() < 1e-8));
+        assert!((fit.cost - 10.5).abs() < 1e-8);
+        assert!(fit.grad.iter().all(|g| *g < 0.0));
+    }
+    let error = lsq_linear_with_auto_lsmr(
+        &sparse_matrix(&a),
+        &b,
+        &lb,
+        &ub,
+        LinearLeastSquaresOptions {
+            lsmr_tol: Some(1e-5),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, OptError::InvalidArgument { .. }));
 }
 
 #[test]
@@ -324,6 +368,7 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
         lower: Vec<Option<f64>>,
         upper: Vec<Option<f64>>,
         unique: bool,
+        auto_lsmr: bool,
     }
 
     #[derive(serde::Deserialize)]
@@ -347,6 +392,7 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
             b: vec![2.0, -3.0, 4.0],
             lower: vec![Some(0.0), Some(-1.0)],
             upper: vec![Some(0.5), Some(1.0)],
+            auto_lsmr: false,
             unique: true,
         },
         Case {
@@ -355,6 +401,7 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
             b: vec![2.0, 4.0, 3.0],
             lower: vec![Some(0.0); 2],
             upper: vec![Some(0.7); 2],
+            auto_lsmr: false,
             unique: false,
         },
         Case {
@@ -363,6 +410,7 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
             b: vec![1.0, 2.0],
             lower: vec![Some(0.0); 3],
             upper: vec![Some(0.4), Some(0.6), Some(0.7)],
+            auto_lsmr: false,
             unique: false,
         },
         Case {
@@ -371,6 +419,7 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
             b: vec![1.0, 2.0],
             lower: vec![None; 3],
             upper: vec![None; 3],
+            auto_lsmr: false,
             unique: true, // Both LSMR solves select the minimum-norm solution.
         },
         Case {
@@ -379,9 +428,23 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
             b: vec![1.0, -2.0, 3.0],
             lower: vec![Some(1.0), Some(-2.0)],
             upper: vec![Some(2.0), Some(-1.0)],
+            auto_lsmr: false,
             unique: false,
         },
     ];
+    cases.push(Case {
+        name: "adaptive_three_diagonal_scales".into(),
+        a: vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 2.0, 0.0],
+            vec![0.0, 0.0, 4.0],
+        ],
+        b: vec![2.0, 4.0, 8.0],
+        lower: vec![Some(0.0); 3],
+        upper: vec![Some(1.0); 3],
+        unique: true,
+        auto_lsmr: true,
+    });
     for seed in 0..18 {
         let m = 3 + seed % 6;
         let n = 2 + seed % 4;
@@ -413,6 +476,7 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
             upper: (0..n)
                 .map(|j| if (j + seed) % 4 == 0 { None } else { Some(0.6) })
                 .collect(),
+            auto_lsmr: false,
             unique: m >= n,
         });
     }
@@ -442,7 +506,7 @@ for case in json.loads(sys.argv[1]):
     comparisons = []
     for matrix in (a, csr_matrix(a), aslinearoperator(a)):
         fit = lsq_linear(matrix, b, bounds=(lower, upper), method='trf',
-                         lsq_solver='lsmr', tol=1e-12, lsmr_tol=1e-14,
+                         lsq_solver='lsmr', tol=1e-12, lsmr_tol='auto' if case['auto_lsmr'] else 1e-14,
                          max_iter=500, lsmr_maxiter=4*a.shape[1])
         comparisons.append(dict(x=fit.x.tolist(), cost=float(fit.cost), success=bool(fit.success)))
     rows.append(comparisons)
@@ -480,7 +544,12 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
             .zip(references)
             .enumerate()
         {
-            let fit = lsq_linear_with_options(
+            let solve = if case.auto_lsmr {
+                lsq_linear_with_auto_lsmr
+            } else {
+                lsq_linear_with_options
+            };
+            let fit = solve(
                 &matrix,
                 &case.b,
                 &lower,
@@ -488,7 +557,7 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
                 LinearLeastSquaresOptions {
                     tol: 1e-12,
                     max_iter: 500,
-                    lsmr_tol: Some(1e-14),
+                    lsmr_tol: (!case.auto_lsmr).then_some(1e-14),
                     lsmr_max_iter: Some(4 * lower.len()),
                     ..Default::default()
                 },
@@ -542,7 +611,7 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
             compared += 1;
         }
     }
-    assert_eq!(compared, 69);
+    assert_eq!(compared, 72);
     eprintln!(
         "linear TRF: compared {compared} cases against SciPy {} / NumPy {}",
         oracle.scipy, oracle.numpy

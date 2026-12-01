@@ -56,7 +56,8 @@ pub use curvefit::{
     try_least_squares_many, try_leastsq,
 };
 pub use linear_lsq::{
-    LinearLeastSquaresOptions, LinearLeastSquaresResult, lsq_linear_with_options,
+    LinearLeastSquaresOptions, LinearLeastSquaresResult, lsq_linear_with_auto_lsmr,
+    lsq_linear_with_options,
 };
 pub use linesearch::{
     LineSearchResult, ScipyLineSearchResult, WolfeParams, line_search, line_search_wolfe1,
