@@ -36,6 +36,22 @@ pub struct QuadResult {
     pub converged: bool,
 }
 
+/// Logarithmic result of integrating a nonnegative function with [`tanhsinh_log`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogQuadResult {
+    /// Natural logarithm of the integral's absolute value. Zero is `NEG_INFINITY`.
+    pub log_integral: f64,
+    /// Orientation of the integral, +1 for increasing limits and -1 for decreasing
+    /// limits. A zero integral or invalid estimate has sign 0.
+    pub sign: i8,
+    /// Natural logarithm of the estimated absolute error. Zero is `NEG_INFINITY`.
+    pub log_error: f64,
+    /// Number of calls to the logarithmic integrand.
+    pub neval: usize,
+    /// Whether the estimated error meets the requested logarithmic tolerances.
+    pub converged: bool,
+}
+
 /// Results of the two independently adapted components of a complex integral.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComplexQuadResult {
@@ -4111,6 +4127,23 @@ impl DeEndpointTail {
         }
         de_weighted_term(1.0 / integrability, distance, value)
     }
+
+    /// Endpoint estimate when the recorded magnitudes are logarithms.
+    fn log_error(&self) -> f64 {
+        let (Some((distance, value)), Some((other_distance, other_value))) =
+            (self.nearest, self.next)
+        else {
+            return f64::NEG_INFINITY;
+        };
+        if value == f64::NEG_INFINITY {
+            return f64::NEG_INFINITY;
+        }
+        let integrability = 1.0 + (value - other_value) / (distance.ln() - other_distance.ln());
+        if !integrability.is_finite() || integrability <= 0.0 {
+            return f64::INFINITY;
+        }
+        value + distance.ln() - integrability.ln()
+    }
 }
 
 /// The two outermost transformed samples on one side of the integration
@@ -4160,6 +4193,23 @@ impl DeTransformedTail {
         // is g(t)/decay. Keep the physical endpoint estimate as well: rounded
         // abscissae can make this observed decay artificially steep.
         value / decay
+    }
+
+    /// Transformed-tail estimate when the recorded magnitudes are logarithms.
+    fn log_error(&self) -> f64 {
+        let (Some((distance, value)), Some((other_distance, other_value))) =
+            (self.outer, self.next)
+        else {
+            return f64::NEG_INFINITY;
+        };
+        if value == f64::NEG_INFINITY {
+            return f64::NEG_INFINITY;
+        }
+        let decay = (other_value - value) / (distance - other_distance);
+        if !decay.is_finite() || decay <= 0.0 {
+            return f64::INFINITY;
+        }
+        value - decay.ln()
     }
 }
 
@@ -4596,6 +4646,303 @@ where
 
     result.integral *= sign;
     result
+}
+
+fn de_logaddexp(left: f64, right: f64) -> f64 {
+    let larger = left.max(right);
+    if larger.is_infinite() {
+        return larger;
+    }
+    larger + (left.min(right) - larger).exp().ln_1p()
+}
+
+fn de_logcosh(value: f64) -> f64 {
+    let magnitude = value.abs();
+    magnitude + (-2.0 * magnitude).exp().ln_1p() - std::f64::consts::LN_2
+}
+
+/// Double-exponential geometry with a logarithmic Jacobian. The Jacobian may
+/// exceed f64's range while its contribution to the log integral remains finite.
+fn de_log_node(t: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let u = half_pi * t.sinh();
+    let log_velocity = half_pi.ln() + de_logcosh(t);
+    let (x, log_jacobian) = if lo.is_finite() && hi.is_finite() {
+        let width = hi - lo;
+        let half_width = if width.is_finite() {
+            0.5 * width
+        } else {
+            0.5 * hi - 0.5 * lo
+        };
+        let log_width = half_width.ln();
+        let x = if t == 0.0 {
+            lo.midpoint(hi)
+        } else {
+            let log_distance =
+                log_width + std::f64::consts::LN_2 - 2.0 * u.abs() - (-2.0 * u.abs()).exp().ln_1p();
+            let distance = log_distance.exp();
+            if t > 0.0 {
+                hi - distance
+            } else {
+                lo + distance
+            }
+        };
+        (x, log_width + log_velocity - 2.0 * de_logcosh(u))
+    } else if lo.is_finite() {
+        (lo + u.exp(), u + log_velocity)
+    } else if hi.is_finite() {
+        (hi - u.exp(), u + log_velocity)
+    } else {
+        (u.sinh(), de_logcosh(u) + log_velocity)
+    };
+    if x.is_finite() && x > lo && x < hi && log_jacobian.is_finite() {
+        Some((x, log_jacobian))
+    } else {
+        None
+    }
+}
+
+/// Keep a compensated positive sum relative to its largest log term. Only
+/// differences of logs are exponentiated, so every exponential is at most one.
+struct DeLogSum {
+    scale: f64,
+    sum: DeSum,
+    roundoff: f64,
+}
+
+impl DeLogSum {
+    fn new() -> Self {
+        Self {
+            scale: f64::NEG_INFINITY,
+            sum: DeSum {
+                outer_terms: [f64::NEG_INFINITY; 2],
+                ..DeSum::default()
+            },
+            roundoff: 0.0,
+        }
+    }
+
+    fn add(&mut self, log_term: f64, log_input_magnitude: f64) {
+        if log_term == f64::NEG_INFINITY {
+            return;
+        }
+        if log_term > self.scale {
+            let factor = (self.scale - log_term).exp();
+            self.sum.value *= factor;
+            self.sum.correction *= factor;
+            self.sum.absolute *= factor;
+            self.roundoff *= factor;
+            self.scale = log_term;
+        }
+        let term = (log_term - self.scale).exp();
+        self.sum.add(term);
+        // Errors in forming log(f) + log(dx/dt) become relative errors after
+        // exponentiation. Weight this bound so tiny far-tail samples cannot
+        // inflate it solely because their logarithms have large magnitudes.
+        self.roundoff += term * log_input_magnitude.max(1.0);
+    }
+
+    fn log_total(&self) -> f64 {
+        self.scale + self.sum.total().ln()
+    }
+
+    fn log_error_floor(&self) -> f64 {
+        let roundoff = self.scale + f64::EPSILON.ln() + self.roundoff.ln();
+        let tails = std::array::from_fn::<_, 2, _>(|side| {
+            self.sum.outer_terms[side]
+                .max(self.sum.endpoints[side].log_error())
+                .max(self.sum.transformed_tails[side].log_error())
+        });
+        roundoff.max(de_logaddexp(tails[0], tails[1]))
+    }
+}
+
+/// Integrate a nonnegative function supplied as its natural logarithm.
+///
+/// This provides the real-valued `log=True` workflow of
+/// `scipy.integrate.tanhsinh`. The callback returns `ln(f(x))`, including
+/// `NEG_INFINITY` for a zero value. `log_atol` and `log_rtol` are logarithms
+/// of the absolute and relative tolerances. Use `NEG_INFINITY` for zero
+/// absolute tolerance. For example, `log_rtol = 1e-10_f64.ln()` requests a
+/// relative tolerance of 1e-10. NaN and positive-infinite callback results
+/// produce an unconverged result.
+///
+/// The integral and absolute-error estimate remain logarithmic throughout
+/// accumulation. This supports normalization constants far outside the
+/// representable range of ordinary floating-point values. Reversed bounds
+/// set the result's orientation sign to -1. The callback represents
+/// nonnegative integrands, including functions with zero-valued regions.
+///
+/// Finite, semi-infinite and doubly-infinite intervals use the same
+/// double-exponential substitutions as [`tanhsinh`]. A value of 0 for
+/// `max_level` selects 16 refinements; larger values are capped at 20. The
+/// error estimate includes successive refinement, floating-point roundoff,
+/// and unresolved endpoint tails. It is a practical estimate for a callable,
+/// and an unresolved representability-limited tail remains unconverged.
+///
+/// Convergence requires `exp(log_error) <= exp(log_atol) +
+/// exp(log_rtol + log_integral)`, evaluated in log space. The routine never
+/// needs to form these exponentials. Invalid bounds or tolerances return an
+/// unconverged result before calling the integrand.
+///
+/// ```
+/// use fsci_integrate::tanhsinh_log;
+/// let result = tanhsinh_log(
+///     |x| -1000.0 - x, 0.0, f64::INFINITY,
+///     f64::NEG_INFINITY, 1e-10_f64.ln(), 12,
+/// );
+/// assert!(result.converged);
+/// assert!((result.log_integral + 1000.0).abs() < 1e-9);
+/// assert_eq!(result.sign, 1);
+/// ```
+pub fn tanhsinh_log<F>(
+    log_f: F,
+    a: f64,
+    b: f64,
+    log_atol: f64,
+    log_rtol: f64,
+    max_level: usize,
+) -> LogQuadResult
+where
+    F: Fn(f64) -> f64,
+{
+    let invalid = |neval| LogQuadResult {
+        log_integral: f64::NAN,
+        sign: 0,
+        log_error: f64::INFINITY,
+        neval,
+        converged: false,
+    };
+    if a.is_nan()
+        || b.is_nan()
+        || log_atol.is_nan()
+        || log_rtol.is_nan()
+        || log_atol == f64::INFINITY
+        || log_rtol == f64::INFINITY
+    {
+        return invalid(0);
+    }
+    if a == b {
+        return LogQuadResult {
+            log_integral: f64::NEG_INFINITY,
+            sign: 0,
+            log_error: f64::NEG_INFINITY,
+            neval: 0,
+            converged: true,
+        };
+    }
+    let (lo, hi, sign) = if a < b { (a, b, 1) } else { (b, a, -1) };
+    if lo.next_up() >= hi {
+        return invalid(0);
+    }
+    let endpoints = if lo.is_finite() {
+        [Some(lo), hi.is_finite().then_some(hi)]
+    } else {
+        [hi.is_finite().then_some(hi), None]
+    };
+    let max_level = if max_level == 0 {
+        16
+    } else {
+        max_level.min(20)
+    };
+    let mut sum = DeLogSum::new();
+    let mut neval = 0;
+    let mut previous = 0.0;
+    let mut previous_scale = f64::NEG_INFINITY;
+    let mut previous_delta = f64::INFINITY;
+    let mut log_error = f64::INFINITY;
+    let mut h: f64 = 1.0;
+    let mut converged = false;
+    for level in 0..=max_level {
+        if level != 0 {
+            h *= 0.5;
+            sum.sum.halve();
+            sum.roundoff *= 0.5;
+        }
+        let stride = if level == 0 { 1 } else { 2 };
+        let first = if level == 0 { 0 } else { 1 };
+        for j in (first..=(7.0 / h) as usize).step_by(stride) {
+            let t = j as f64 * h;
+            let samples = if j == 0 { 1 } else { 2 };
+            for ti in [t, -t].into_iter().take(samples) {
+                let Some((x, log_jacobian)) = de_log_node(ti, lo, hi) else {
+                    continue;
+                };
+                let value = log_f(x);
+                neval += 1;
+                if value.is_nan() || value == f64::INFINITY {
+                    return invalid(neval);
+                }
+                let transformed = value + log_jacobian;
+                sum.add(transformed + h.ln(), value.abs().max(log_jacobian.abs()));
+                for (endpoint, tail) in endpoints.iter().zip(&mut sum.sum.endpoints) {
+                    if let Some(endpoint) = endpoint {
+                        tail.record((x - endpoint).abs(), value);
+                    }
+                }
+                let side = usize::from(ti >= 0.0);
+                sum.sum.transformed_tails[side].record(ti.abs(), transformed);
+                if (side == 0 && ti < sum.sum.outer_t[0]) || (side == 1 && ti > sum.sum.outer_t[1])
+                {
+                    sum.sum.outer_t[side] = ti;
+                    sum.sum.outer_terms[side] = transformed;
+                }
+            }
+        }
+        if neval == 0 {
+            return invalid(0);
+        }
+        if level > 0 {
+            // Compare compensated sums on one common scale, avoiding the loss
+            // from subtracting two logarithms with a large shared offset.
+            let delta = if sum.scale == f64::NEG_INFINITY {
+                f64::NEG_INFINITY
+            } else {
+                sum.scale
+                    + (sum.sum.total() - previous * (previous_scale - sum.scale).exp())
+                        .abs()
+                        .ln()
+            };
+            log_error = if previous_delta.is_finite() {
+                (2.0 * delta - previous_delta).min(delta)
+            } else {
+                delta
+            };
+            log_error = log_error.max(sum.log_error_floor());
+            let tolerance = de_logaddexp(log_atol, log_rtol + sum.log_total());
+            // At a huge common log offset, adding log(rtol) or log(error)
+            // can round back to that same offset. Compare the roundoff bound
+            // relative to the compensated mantissa as well, so equal rounded
+            // logarithms cannot certify unattainable relative accuracy.
+            let total = sum.sum.total();
+            let roundoff_resolved = total == 0.0
+                || f64::EPSILON.ln() + sum.roundoff.ln() - total.ln()
+                    <= de_logaddexp(log_atol - sum.log_total(), log_rtol);
+            if level >= 2
+                && log_error < f64::INFINITY
+                && log_error <= tolerance
+                && roundoff_resolved
+            {
+                converged = true;
+                break;
+            }
+            previous_delta = delta;
+        }
+        previous = sum.sum.total();
+        previous_scale = sum.scale;
+    }
+    let log_integral = sum.log_total();
+    LogQuadResult {
+        log_integral,
+        sign: if log_integral == f64::NEG_INFINITY {
+            0
+        } else {
+            sign
+        },
+        log_error,
+        neval,
+        converged,
+    }
 }
 
 /// Result of a series summation by [`nsum`].
@@ -9840,6 +10187,145 @@ mod tests {
             assert_eq!(result.error, f64::INFINITY);
             assert_eq!(result.nfev, 0);
         }
+    }
+
+    #[test]
+    fn tanhsinh_log_integrates_extreme_normalizers() {
+        for offset in [-10000.0, -1000.0, 0.0, 1000.0, 10000.0] {
+            for (a, b, sign) in [(0.0, 1.0, 1), (1.0, 0.0, -1)] {
+                let result =
+                    tanhsinh_log(|x| offset + x, a, b, f64::NEG_INFINITY, 1e-10_f64.ln(), 12);
+                let exact = offset + 1.0_f64.exp_m1().ln();
+                assert!(result.converged, "{result:?}");
+                assert_eq!(result.sign, sign);
+                assert!((result.log_integral - exact).abs() < 1e-10, "{result:?}");
+                assert!(result.log_error <= result.log_integral + 1e-10_f64.ln());
+                assert!(result.neval > 0);
+            }
+        }
+        let ordinary = tanhsinh(|x| (-1000.0 + x).exp(), 0.0, 1.0, 0.0, 1e-10, 12);
+        assert_eq!(ordinary.integral, 0.0);
+    }
+
+    #[test]
+    fn tanhsinh_log_integrates_infinite_ranges_and_extreme_weights() {
+        for offset in [-1000.0, 1000.0] {
+            for (a, b, reflect) in [(2.0, f64::INFINITY, 1.0), (f64::NEG_INFINITY, -2.0, -1.0)] {
+                let result = tanhsinh_log(
+                    |x| offset - (reflect * x - 2.0),
+                    a,
+                    b,
+                    f64::NEG_INFINITY,
+                    1e-10_f64.ln(),
+                    12,
+                );
+                assert!(result.converged, "{result:?}");
+                assert!((result.log_integral - offset).abs() < 1e-10, "{result:?}");
+            }
+            let gaussian = tanhsinh_log(
+                |x| offset - x * x,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                1e-10_f64.ln(),
+                12,
+            );
+            let exact = offset + 0.5 * std::f64::consts::PI.ln();
+            assert!(gaussian.converged, "{gaussian:?}");
+            assert!((gaussian.log_integral - exact).abs() < 1e-10);
+        }
+        let wide = tanhsinh_log(
+            |_| -1000.0,
+            -f64::MAX,
+            f64::MAX,
+            f64::NEG_INFINITY,
+            1e-10_f64.ln(),
+            12,
+        );
+        assert!(wide.converged, "{wide:?}");
+        let exact = -1000.0 + f64::MAX.ln() + std::f64::consts::LN_2;
+        assert!((wide.log_integral - exact).abs() < 1e-10);
+    }
+
+    #[test]
+    fn tanhsinh_log_zeros_and_invalid_values_are_distinct() {
+        let zero = tanhsinh_log(|_| f64::NEG_INFINITY, 0.0, 1.0, f64::NEG_INFINITY, -20.0, 4);
+        assert!(zero.converged, "{zero:?}");
+        assert_eq!(zero.log_integral, f64::NEG_INFINITY);
+        assert_eq!(zero.log_error, f64::NEG_INFINITY);
+        assert_eq!(zero.sign, 0);
+        let empty = tanhsinh_log(|_| panic!("empty interval"), 1.0, 1.0, -40.0, -20.0, 4);
+        assert_eq!(empty.sign, 0);
+        assert_eq!(empty.neval, 0);
+        for bad in [f64::NAN, f64::INFINITY] {
+            let result = tanhsinh_log(|_| bad, 0.0, 1.0, f64::NEG_INFINITY, -20.0, 4);
+            assert!(!result.converged);
+            assert!(result.log_integral.is_nan());
+            assert_eq!(result.log_error, f64::INFINITY);
+            assert_eq!(result.neval, 1);
+            let invalid = tanhsinh_log(|_| panic!("invalid tolerance"), 0.0, 1.0, bad, -20.0, 4);
+            assert!(!invalid.converged);
+            assert_eq!(invalid.neval, 0);
+        }
+        let adjacent = tanhsinh_log(
+            |_| panic!("no interior point"),
+            1.0,
+            1.0_f64.next_up(),
+            -40.0,
+            -20.0,
+            4,
+        );
+        assert!(!adjacent.converged);
+        assert_eq!(adjacent.neval, 0);
+    }
+
+    #[test]
+    fn tanhsinh_log_large_offsets_do_not_hide_unattainable_accuracy() {
+        for offset in [-1e18, 1e18] {
+            for (log_atol, log_rtol) in [
+                (f64::NEG_INFINITY, 1e-10_f64.ln()),
+                (offset, f64::NEG_INFINITY),
+            ] {
+                let result = tanhsinh_log(|_| offset, 0.0, 1.0, log_atol, log_rtol, 4);
+                assert!(!result.converged, "{offset}: {result:?}");
+                assert!(result.log_integral.is_finite());
+                assert!(result.log_error.is_finite());
+            }
+            let loose = tanhsinh_log(
+                |_| offset,
+                0.0,
+                1.0,
+                f64::NEG_INFINITY,
+                1e6_f64.ln(),
+                4,
+            );
+            assert!(loose.converged, "{loose:?}");
+        }
+    }
+
+    #[test]
+    fn tanhsinh_log_keeps_tail_and_roundoff_convergence_limits() {
+        let singular = tanhsinh_log(
+            |x| -1000.0 - 0.99 * (-x).ln_1p(),
+            0.0,
+            1.0,
+            f64::NEG_INFINITY,
+            1e-10_f64.ln(),
+            8,
+        );
+        assert!(!singular.converged, "{singular:?}");
+        let exact_log = -1000.0 + 100.0_f64.ln();
+        let missing = exact_log + (-(singular.log_integral - exact_log).exp_m1()).ln();
+        assert!(singular.log_error >= missing - 0.2, "{singular:?}");
+        let roundoff = tanhsinh_log(|_| 1000.0, 0.0, 1.0, f64::NEG_INFINITY, -45.0, 8);
+        assert!(!roundoff.converged);
+        assert!(roundoff.log_error.is_finite());
+        let limited = tanhsinh_log(|x| 1000.0 + x, 0.0, 1.0, f64::NEG_INFINITY, -25.0, 1);
+        assert!(!limited.converged);
+        assert!(limited.log_integral.is_finite());
+        let absolute = tanhsinh_log(|_| -1000.0, 0.0, 1.0, -1025.0, f64::NEG_INFINITY, 8);
+        assert!(absolute.converged, "{absolute:?}");
+        assert!(absolute.log_error <= -1025.0);
     }
 
     #[test]

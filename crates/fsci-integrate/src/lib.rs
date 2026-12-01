@@ -32,8 +32,8 @@ pub use lsoda::{JacFn, LsodaMethod};
 pub use quad::{
     ComplexQuadInfo, ComplexQuadResult, CompositeQuadResult, CubatureOptions, CubatureRegion,
     CubatureResult, CubatureRule, CubatureScalarResult, CubatureStatus, DblquadOptions,
-    DblquadResult, NquadRange, NsumResult, QmcQuadOptions, QmcQuadResult, QuadInfo, QuadOptions,
-    QuadResult, QuadVecNorm, QuadVecOptions, QuadVecResult, QuadVecRule, QuadWeight,
+    DblquadResult, LogQuadResult, NquadRange, NsumResult, QmcQuadOptions, QmcQuadResult, QuadInfo,
+    QuadOptions, QuadResult, QuadVecNorm, QuadVecOptions, QuadVecResult, QuadVecRule, QuadWeight,
     QuadWeightOptions, cubature, cubature_scalar, cumulative_simpson, cumulative_simpson_axis_2d,
     cumulative_trapezoid, cumulative_trapezoid_axis_2d, cumulative_trapezoid_initial,
     cumulative_trapezoid_uniform, dblquad, dblquad_many, dblquad_rect, fixed_quad,
@@ -42,8 +42,9 @@ pub use quad::{
     quad, quad_complex, quad_complex_full_output, quad_explain, quad_full_inf, quad_full_output,
     quad_inf, quad_many, quad_neg_inf, quad_points, quad_vec, quad_vec_with_options, quad_weighted,
     quad_weighted_full_output, romb, romb_func, romberg, simpson, simpson_axis_2d,
-    simpson_irregular, simpson_uniform, tanhsinh, tplquad, tplquad_many, tplquad_rect, trapezoid,
-    trapezoid_axis_2d, trapezoid_irregular, trapezoid_richardson, trapezoid_uniform,
+    simpson_irregular, simpson_uniform, tanhsinh, tanhsinh_log, tplquad, tplquad_many,
+    tplquad_rect, trapezoid, trapezoid_axis_2d, trapezoid_irregular, trapezoid_richardson,
+    trapezoid_uniform,
 };
 pub use radau::{RadauSolver, RadauSolverConfig};
 pub use rk::{
