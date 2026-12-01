@@ -522,6 +522,26 @@ impl Spline {
     /// evaluation avoids forming an infinite power of a finite offset.
     pub(crate) fn eval_in(&self, q: usize, xq: f64, order: usize, out: &mut [f64]) {
         let s = xq - self.x[q];
+        if s.is_infinite() && xq.is_finite() {
+            // The two finite coordinates have opposite signs. Accumulate
+            // a*(xq-origin)+b without forming the overflowing difference.
+            let affine = |a: f64, b: f64| a.mul_add(xq, (-a).mul_add(self.x[q], b));
+            for (i, value) in out.iter_mut().enumerate().take(self.n) {
+                let c = |power: usize| self.coef[(q * 4 + power) * self.n + i];
+                *value = match order {
+                    0 => affine(affine(affine(c(0), c(1)), c(2)), c(3)),
+                    1 => affine(affine(3.0 * c(0), 2.0 * c(1)), c(2)),
+                    2 => affine(6.0 * c(0), 2.0 * c(1)),
+                    3 => 6.0 * c(0),
+                    _ => 0.0,
+                };
+            }
+            return;
+        }
+        self.eval_offset(q, s, order, out);
+    }
+
+    fn eval_offset(&self, q: usize, s: f64, order: usize, out: &mut [f64]) {
         let n = self.n;
         let s2 = s * s;
         let s3 = s2 * s;
@@ -537,6 +557,53 @@ impl Spline {
                 _ => 0.0,
             };
         }
+    }
+
+    /// Componentwise definite integral. The caller supplies finite bounds.
+    pub(crate) fn integral(&self, a: f64, b: f64) -> Vec<f64> {
+        let mut area = vec![0.0; self.n];
+        if a == b {
+            return area;
+        }
+        let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
+        let first = self.interval(lo);
+        let last = self.interval(hi);
+        let mut lower_value = vec![0.0; self.n];
+        let mut upper_value = vec![0.0; self.n];
+        let mut left = lo;
+        for q in first..=last {
+            let right = if q == last { hi } else { self.x[q + 1] };
+            let mut add_panel = |l: f64, r: f64| {
+                // Two-point Gauss-Legendre integrates a cubic exactly. Local
+                // abscissas retain interior nodes even when the absolute
+                // endpoints are adjacent floats. Slopes can overflow although
+                // both the polynomial and its integral remain representable.
+                const FRACTION: f64 = 0.211_324_865_405_187_1; // (1 - 1/sqrt(3)) / 2
+                let width = r - l;
+                let inset = FRACTION * width;
+                let offset_l = l - self.x[q];
+                let offset_r = r - self.x[q];
+                if offset_l.is_finite() && offset_r.is_finite() {
+                    self.eval_offset(q, offset_l + inset, 0, &mut lower_value);
+                    self.eval_offset(q, offset_r - inset, 0, &mut upper_value);
+                } else {
+                    self.eval_in(q, l + inset, 0, &mut lower_value);
+                    self.eval_in(q, r - inset, 0, &mut upper_value);
+                }
+                for ((total, &u), &v) in area.iter_mut().zip(&lower_value).zip(&upper_value) {
+                    *total += sign * width * u.midpoint(v);
+                }
+            };
+            if !(right - left).is_finite() {
+                let middle = left.midpoint(right);
+                add_panel(left, middle);
+                add_panel(middle, right);
+            } else if right > left {
+                add_panel(left, right);
+            }
+            left = right;
+        }
+        area
     }
 
     pub(crate) fn eval(&self, xq: f64, order: usize) -> Vec<f64> {
@@ -764,5 +831,19 @@ mod tests {
                 assert_eq!(spline.eval(t, order), [0.0]);
             }
         }
+    }
+
+    #[test]
+    fn finite_coordinates_with_overflowing_offset_preserve_linear_and_constant_components() {
+        let origin = 2.0_f64.powi(1023);
+        let slope = 2.0_f64.powi(-1000);
+        let x = [origin, 1.5 * origin];
+        let y = [0.0, 1e-300, 2.0_f64.powi(22), 1e-300];
+        let spline = Spline::new(&x, &y, &[slope, 0.0, slope, 0.0], 2);
+        let query = -1.5 * origin;
+        assert!((query - origin).is_infinite());
+        assert_eq!(spline.eval(query, 0), [-2.5 * 2.0_f64.powi(23), 1e-300]);
+        assert_eq!(spline.eval(query, 1), [slope, 0.0]);
+        assert_eq!(spline.eval(query, 2), [0.0, 0.0]);
     }
 }
