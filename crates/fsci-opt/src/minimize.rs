@@ -2362,7 +2362,7 @@ where
 }
 
 /// Project x onto box constraints.
-fn project_onto_bounds(x: &mut [f64], bounds: &[Bound]) {
+pub(crate) fn project_onto_bounds(x: &mut [f64], bounds: &[Bound]) {
     for (xi, bound) in x.iter_mut().zip(bounds.iter()) {
         if xi.is_nan() {
             continue;

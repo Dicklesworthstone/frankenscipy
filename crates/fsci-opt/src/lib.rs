@@ -2799,7 +2799,8 @@ impl Default for BasinhoppingOptions {
 /// Matches `scipy.optimize.basinhopping(func, x0)`.
 ///
 /// Combines random perturbation with local minimization and a Metropolis
-/// acceptance criterion to escape local minima.
+/// acceptance criterion to escape local minima. Use [`basinhopping_with_minimizer`]
+/// to supply bounds, general constraints, derivatives or a different local method.
 ///
 /// # Arguments
 /// * `func` — Objective function to minimize.
@@ -2809,6 +2810,33 @@ pub fn basinhopping<F>(
     func: F,
     x0: &[f64],
     opts: BasinhoppingOptions,
+) -> Result<OptimizeResult, OptError>
+where
+    F: Fn(&[f64]) -> f64,
+{
+    let minimizer = MinimizeOptions {
+        method: Some(OptimizeMethod::Bfgs),
+        ..MinimizeOptions::default()
+    };
+    basinhopping_with_minimizer(func, x0, opts, minimizer)
+}
+
+/// Basin hopping with a configurable local optimizer, corresponding to SciPy's
+/// `minimizer_kwargs`. The initial fit and every perturbed fit use the same
+/// [`MinimizeOptions`], including the supplied bounds, constraints, derivatives
+/// and local stopping criteria. With an automatic method, constraints select
+/// SLSQP and box bounds select L-BFGS-B.
+///
+/// Each proposed starting point is projected into the box before its local fit.
+/// General constraints are handled by the local solver. The returned objective
+/// and maximum constraint violation belong to the reported local minimum.
+/// Evaluation counts include all local fits. An explicit local `tol` takes
+/// precedence over [`BasinhoppingOptions::minimizer_tol`].
+pub fn basinhopping_with_minimizer<F>(
+    func: F,
+    x0: &[f64],
+    opts: BasinhoppingOptions,
+    minimizer: MinimizeOptions<'_>,
 ) -> Result<OptimizeResult, OptError>
 where
     F: Fn(&[f64]) -> f64,
@@ -2860,24 +2888,42 @@ where
         None => rand::rngs::StdRng::from_rng(&mut rand::rng()),
     };
 
-    // SciPy's default `minimizer_kwargs` is `minimize`'s own default for an unconstrained
-    // problem: BFGS with its default `maxiter` (200 n).
-    let minimize_opts = MinimizeOptions {
-        method: Some(OptimizeMethod::Bfgs),
-        tol: opts.minimizer_tol,
-        ..MinimizeOptions::default()
+    minimize::validate_bounds_for_x0(x0, minimizer.bounds)?;
+    if let Some(bounds) = minimizer.bounds
+        && bounds.iter().any(|(lo, hi)| lo.is_some() || hi.is_some())
+        && let Some(method) = minimizer.method
+        && !matches!(
+            method,
+            OptimizeMethod::LBfgsB
+                | OptimizeMethod::NelderMead
+                | OptimizeMethod::Powell
+                | OptimizeMethod::Tnc
+                | OptimizeMethod::Slsqp
+                | OptimizeMethod::TrustConstr
+                | OptimizeMethod::Cobyla
+        )
+    {
+        return Err(OptError::InvalidArgument {
+            detail: format!("basinhopping: local method {method:?} cannot enforce box bounds"),
+        });
+    }
+    let minimizer = MinimizeOptions {
+        tol: minimizer.tol.or(opts.minimizer_tol),
+        ..minimizer
     };
-
-    // Initial local minimization.
-    let local_result =
-        crate::bfgs(&func, x0, minimize_opts).map_err(|e| OptError::InvalidArgument {
-            detail: format!("initial local minimization failed: {e}"),
-        })?;
+    let run_local = |start: &mut [f64]| {
+        if let Some(bounds) = minimizer.bounds {
+            minimize::project_onto_bounds(start, bounds);
+        }
+        minimize(&func, start, minimizer)
+    };
+    let local_result = run_local(&mut x0.to_vec())?;
 
     // SciPy: `res.success = res.lowest_optimization_result.success` -- the verdict belongs to
     // the local minimisation that produced the reported point (frankenscipy-szq1n.7).
     let mut best_success = local_result.success;
     let mut best_status = local_result.status;
+    let mut best_maxcv = local_result.maxcv;
     let mut best_message = local_result.message.clone();
     let mut x_current = local_result.x;
     let mut f_current = local_result.fun.unwrap_or(f64::INFINITY);
@@ -2886,6 +2932,7 @@ where
     let mut current_success = local_result.success;
     let mut total_nfev = local_result.nfev;
     let mut total_njev = local_result.njev;
+    let mut total_nhev = local_result.nhev;
     let mut total_nit = 0;
     let mut accepted = 0_usize;
     let mut stepsize = opts.stepsize;
@@ -2900,44 +2947,44 @@ where
                 stepsize * 0.9
             };
         }
-        let x_perturbed: Vec<f64> = x_current
+        let mut x_perturbed: Vec<f64> = x_current
             .iter()
             .map(|&xi| xi + stepsize * rng.random_range(-1.0..1.0))
             .collect();
 
         // Local minimization from perturbed point.
-        let local = crate::bfgs(&func, &x_perturbed, minimize_opts);
+        let result = run_local(&mut x_perturbed)?;
         total_nit += 1;
 
-        if let Ok(result) = local {
-            total_nfev += result.nfev;
-            total_njev += result.njev;
-            let f_new = result.fun.unwrap_or(f64::INFINITY);
-            let draw = rng.random_range(0.0..1.0);
-            if !basinhopping_accept(
-                f_new - f_current,
-                opts.temperature,
-                draw,
-                result.success,
-                current_success,
-            ) {
-                continue;
-            }
-
-            // Only accepted, converged local minima enter SciPy's Storage.
-            if result.success && (f_new < f_best || !best_success) {
-                f_best = f_new;
-                x_best.clone_from(&result.x);
-                best_success = true;
-                best_status = result.status;
-                best_message.clone_from(&result.message);
-            }
-
-            accepted += 1;
-            current_success = result.success;
-            x_current = result.x;
-            f_current = f_new;
+        total_nfev += result.nfev;
+        total_njev += result.njev;
+        total_nhev += result.nhev;
+        let f_new = result.fun.unwrap_or(f64::INFINITY);
+        let draw = rng.random_range(0.0..1.0);
+        if !basinhopping_accept(
+            f_new - f_current,
+            opts.temperature,
+            draw,
+            result.success,
+            current_success,
+        ) {
+            continue;
         }
+
+        // Only accepted, converged local minima enter SciPy's Storage.
+        if result.success && (f_new < f_best || !best_success) {
+            f_best = f_new;
+            x_best.clone_from(&result.x);
+            best_success = true;
+            best_status = result.status;
+            best_maxcv = result.maxcv;
+            best_message.clone_from(&result.message);
+        }
+
+        accepted += 1;
+        current_success = result.success;
+        x_current = result.x;
+        f_current = f_new;
     }
 
     Ok(OptimizeResult {
@@ -2955,11 +3002,11 @@ where
         },
         nfev: total_nfev,
         njev: total_njev,
-        nhev: 0,
+        nhev: total_nhev,
         nit: total_nit,
         jac: None,
         hess_inv: None,
-        maxcv: None,
+        maxcv: best_maxcv,
     })
 }
 
@@ -10136,6 +10183,81 @@ mod tests {
             (fun - -2.618_556).abs() < 1e-5,
             "stepsize 1 stays in the start basin as SciPy's does, got f={fun}"
         );
+    }
+
+    #[test]
+    fn basinhopping_applies_box_bounds_to_every_local_fit() {
+        use std::cell::Cell;
+
+        let bounds = [(Some(0.0), Some(1.0))];
+        let calls = Cell::new(0);
+        let result = super::basinhopping_with_minimizer(
+            |x| {
+                assert!((0.0..=1.0).contains(&x[0]));
+                calls.set(calls.get() + 1);
+                (x[0] - 3.0).powi(2)
+            },
+            &[7.0],
+            BasinhoppingOptions {
+                niter: 12,
+                stepsize: 25.0,
+                seed: Some(43),
+                ..Default::default()
+            },
+            MinimizeOptions {
+                bounds: Some(&bounds),
+                ..Default::default()
+            },
+        )
+        .expect("bounded basin hopping");
+        assert!(result.success, "{}", result.message);
+        assert_eq!(result.x, vec![1.0]);
+        assert_eq!(result.fun, Some(4.0));
+        assert_eq!(result.nit, 12);
+        assert_eq!(result.nfev, calls.get());
+    }
+
+    #[test]
+    fn basinhopping_preserves_equalities_across_hops() {
+        let equality = crate::Constraint::eq(|x| vec![x[0] + x[1] - 2.0]);
+        let constraints = [equality.with_jac(|_| vec![vec![1.0, 1.0]])];
+        let result = super::basinhopping_with_minimizer(
+            |x| x[0] * x[0] + x[1] * x[1],
+            &[4.0, -2.0],
+            BasinhoppingOptions {
+                niter: 8,
+                stepsize: 3.0,
+                seed: Some(43),
+                ..Default::default()
+            },
+            MinimizeOptions {
+                constraints: &constraints,
+                gradient: Some(|x| vec![2.0 * x[0], 2.0 * x[1]]),
+                ..Default::default()
+            },
+        )
+        .expect("equality-constrained basin hopping");
+        assert!(result.success, "{}", result.message);
+        assert_eq!(result.nit, 8);
+        assert!(result.maxcv.is_some_and(|v| v < 1e-7));
+        assert!(result.x.iter().all(|x| (x - 1.0).abs() < 1e-6));
+        assert!((result.fun.unwrap() - 2.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn basinhopping_refuses_a_local_method_that_drops_bounds() {
+        let err = super::basinhopping_with_minimizer(
+            |_| panic!("must reject bounds before calling the objective"),
+            &[0.0],
+            BasinhoppingOptions::default(),
+            MinimizeOptions {
+                method: Some(OptimizeMethod::Bfgs),
+                bounds: Some(&[(Some(0.0), None)]),
+                ..Default::default()
+            },
+        )
+        .expect_err("unbounded BFGS cannot enforce a lower bound");
+        assert!(matches!(err, OptError::InvalidArgument { .. }));
     }
 
     #[test]
