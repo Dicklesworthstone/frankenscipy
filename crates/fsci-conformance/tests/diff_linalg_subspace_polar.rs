@@ -201,6 +201,11 @@ fn generate_query() -> OracleQuery {
             mk(3, 2, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             mk(3, 1, vec![1.0, 1.0, 0.0]),
         ),
+        (
+            "sa_nearly_parallel_planes",
+            mk(4, 2, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+            mk(4, 2, vec![1.0, 0.0, 0.0, 1.0, 1e-8, 0.0, 0.0, 2e-8]),
+        ),
     ];
     for (name, a, b) in sa_cases {
         points.push(OpCase {

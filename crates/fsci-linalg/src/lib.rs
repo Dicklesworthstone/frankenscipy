@@ -22655,27 +22655,41 @@ pub fn subspace_angles(
         return Ok(vec![]);
     }
 
-    let m = qa.len();
-    let ka = qa[0].len();
-    let kb = qb[0].len();
-
-    // Compute QA^T * QB.
-    let mut product = vec![vec![0.0; kb]; ka];
-    for i in 0..ka {
-        for j in 0..kb {
-            let mut sum = 0.0;
-            for r in 0..m {
-                sum += qa[r][i] * qb[r][j];
+    let (basis, mut smaller) = if qa[0].len() >= qb[0].len() {
+        (qa, qb)
+    } else {
+        (qb, qa)
+    };
+    let overlap = par_matmul(&transpose(&basis), &smaller)?;
+    let cosines = svdvals(&overlap, options)?;
+    // acos loses the angle once its cosine rounds to one. For small angles,
+    // use the sines from the part of the smaller space outside the larger.
+    let small_angle = std::f64::consts::FRAC_1_SQRT_2;
+    let sines = if cosines.iter().any(|&c| c > small_angle) {
+        let projected = par_matmul(&basis, &overlap)?;
+        for (row, projection) in smaller.iter_mut().zip(projected) {
+            for (value, p) in row.iter_mut().zip(projection) {
+                *value -= p;
             }
-            product[i][j] = sum;
         }
-    }
-
-    // SVD of the product to get cosines of principal angles.
-    let sv = svdvals(&product, options)?;
-    let mut angles: Vec<f64> = sv.iter().map(|&s| s.clamp(0.0, 1.0).acos()).collect();
-    angles.sort_by(|a, b| b.total_cmp(a)); // descending
-    Ok(angles)
+        svdvals(&smaller, options)?
+    } else {
+        Vec::new()
+    };
+    // Singular values descend. The largest angle has the smallest cosine
+    // and the largest sine, including when the two spaces have unequal rank.
+    Ok(cosines
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &c)| {
+            if c > small_angle {
+                sines[i].clamp(0.0, 1.0).asin()
+            } else {
+                c.clamp(0.0, 1.0).acos()
+            }
+        })
+        .collect())
 }
 
 /// Compute the polar decomposition of a matrix: A = U * P.
@@ -43462,6 +43476,19 @@ mod tests {
         let angles = subspace_angles(&a, &a, DecompOptions::default()).unwrap();
         for &angle in &angles {
             assert!(angle.abs() < 1e-10, "identical subspace angle: {angle}");
+        }
+    }
+
+    #[test]
+    fn subspace_angles_resolve_small_tilts_at_unequal_ranks() {
+        let plane = [vec![1.0, 0.0], vec![0.0, 1.0], vec![0.0, 0.0]];
+        for tilt in [1e-8_f64, 1e-12] {
+            let line = [vec![1.0], vec![0.0], vec![tilt]];
+            for (a, b) in [(&plane, &line), (&line, &plane)] {
+                let angles = subspace_angles(a, b, DecompOptions::default()).unwrap();
+                assert_eq!(angles.len(), 1);
+                assert!((angles[0] - tilt.atan()).abs() < 2e-15, "{angles:?}");
+            }
         }
     }
 
