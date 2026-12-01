@@ -348,15 +348,20 @@ pub(crate) fn real_qz(a: &[Vec<f64>], b: &[Vec<f64>]) -> Result<(Mat, Mat, Mat, 
     // QZ uses products up to degree four. Independently scaling the pencil
     // matrices keeps those products finite and preserves generalized roots.
     // The original units are restored in the Schur factors below.
-    let magnitude = |matrix: &[Vec<f64>]| {
-        matrix.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()))
-    };
+    let magnitude =
+        |matrix: &[Vec<f64>]| matrix.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
     let a_scale = magnitude(a);
     let b_scale = magnitude(b);
     let a_scale = if a_scale == 0.0 { 1.0 } else { a_scale };
     let b_scale = if b_scale == 0.0 { 1.0 } else { b_scale };
-    let a: Mat = a.iter().map(|row| row.iter().map(|x| x / a_scale).collect()).collect();
-    let b: Mat = b.iter().map(|row| row.iter().map(|x| x / b_scale).collect()).collect();
+    let a: Mat = a
+        .iter()
+        .map(|row| row.iter().map(|x| x / a_scale).collect())
+        .collect();
+    let b: Mat = b
+        .iter()
+        .map(|row| row.iter().map(|x| x / b_scale).collect())
+        .collect();
     let (mut s, mut t, q, z) = real_qz_scaled(a, b)?;
     for row in &mut s {
         for value in row {
@@ -537,25 +542,31 @@ pub(crate) fn block_eigenvalue(s: &Mat, t: &Mat, start: usize, size: usize) -> (
     if size == 1 {
         return (s[start][start], 0.0, t[start][start]);
     }
-    // T is diagonal and positive. Work with a separately scaled pencil so
-    // alpha and beta remain representable even when their quotient overflows.
+    // A standardized T block is diagonal, but intermediate block swaps can
+    // leave either diagonal entry negative until the final sign normalization.
+    // Scale both blocks separately and retain the signed determinant of T.
     let j = start + 1;
-    let a_scale = s[start][start].abs().max(s[start][j].abs())
-        .max(s[j][start].abs()).max(s[j][j].abs());
-    let b_scale = t[start][start].max(t[j][j]);
+    let a_scale = s[start][start]
+        .abs()
+        .max(s[start][j].abs())
+        .max(s[j][start].abs())
+        .max(s[j][j].abs());
+    let b_scale = t[start][start].abs().max(t[j][j].abs());
     let (a11, a12) = (s[start][start] / a_scale, s[start][j] / a_scale);
     let (a21, a22) = (s[j][start] / a_scale, s[j][j] / a_scale);
     let (b1, b2) = (t[start][start] / b_scale, t[j][j] / b_scale);
     let re = 0.5 * (a11 * b2 + a22 * b1);
     let half_difference = (0.5 * a11 * b2 - 0.5 * a22 * b1).abs();
-    let radius = a12.abs().sqrt() * a21.abs().sqrt() * b1.sqrt() * b2.sqrt();
-    let im = if (a12 < 0.0) != (a21 < 0.0) && radius > half_difference {
+    let radius = a12.abs().sqrt() * a21.abs().sqrt() * b1.abs().sqrt() * b2.abs().sqrt();
+    let opposite = ((a12 < 0.0) != (a21 < 0.0)) != ((b1 < 0.0) != (b2 < 0.0));
+    let im = if opposite && radius > half_difference {
         let ratio = half_difference / radius;
         radius * ((1.0 - ratio) * (1.0 + ratio)).sqrt()
     } else {
         0.0
     };
-    (re * a_scale, im * a_scale, (b1 * b2) * b_scale)
+    let beta = (b1 * b2) * b_scale;
+    ((re * beta.signum()) * a_scale, im * a_scale, beta.abs())
 }
 
 type Cx = (f64, f64);
@@ -826,7 +837,10 @@ pub(crate) fn reorder_selected_first(
     result
 }
 
-fn reorder_selected_blocks(fx: &mut Factors<'_>, order: &mut [(usize, bool)]) -> Result<(), String> {
+fn reorder_selected_blocks(
+    fx: &mut Factors<'_>,
+    order: &mut [(usize, bool)],
+) -> Result<(), String> {
     let mut next_slot = 0;
     for i in 0..order.len() {
         if !order[i].1 {
@@ -1050,19 +1064,27 @@ mod tests {
         for sa in [1e-200, 1.0, 1e200] {
             for sb in [1e-200, 1.0, 1e200] {
                 let scale = |a: &Mat, c: f64| -> Mat {
-                    a.iter().map(|r| r.iter().map(|v| v * c).collect()).collect()
+                    a.iter()
+                        .map(|r| r.iter().map(|v| v * c).collect())
+                        .collect()
                 };
-                let (mut s, mut t, mut q, mut z) = real_qz(&scale(&base_a, sa), &scale(&base_b, sb)).unwrap();
+                let (mut s, mut t, mut q, mut z) =
+                    real_qz(&scale(&base_a, sa), &scale(&base_b, sb)).unwrap();
                 reorder_selected_first(&mut s, &mut t, &mut q, &mut z, |re, _, beta| {
                     re < 0.0 && beta != 0.0
-                }).unwrap();
+                })
+                .unwrap();
                 let s = scale(&s, 1.0 / sa);
                 let t = scale(&t, 1.0 / sb);
                 assert_generalized_schur(&base_a, &base_b, &s, &t, &q, &z);
-                assert_eq!(diagonal_blocks(&s).iter().map(|&(_, n)| n).sum::<usize>(), 3);
-                let finite = diagonal_blocks(&s).iter().filter(|&&(k, n)| {
-                    block_eigenvalue(&s, &t, k, n).2 != 0.0
-                }).count();
+                assert_eq!(
+                    diagonal_blocks(&s).iter().map(|&(_, n)| n).sum::<usize>(),
+                    3
+                );
+                let finite = diagonal_blocks(&s)
+                    .iter()
+                    .filter(|&&(k, n)| block_eigenvalue(&s, &t, k, n).2 != 0.0)
+                    .count();
                 assert!(finite > 0);
             }
         }
@@ -1082,4 +1104,24 @@ mod tests {
         assert_generalized_schur(&a, &b, &s, &t, &q, &z);
     }
 
+    #[test]
+    fn block_eigenvalues_handle_intermediate_negative_t_diagonals() {
+        for (s, t, expected_re) in [
+            (
+                vec![vec![1.0, -1.0], vec![1.0, 1.0]],
+                vec![vec![-1.0, 0.0], vec![0.0, -1.0]],
+                -1.0,
+            ),
+            (
+                vec![vec![-1.0, 1.0], vec![1.0, 1.0]],
+                vec![vec![-1.0, 0.0], vec![0.0, 1.0]],
+                1.0,
+            ),
+        ] {
+            let (re, im, beta) = block_eigenvalue(&s, &t, 0, 2);
+            assert!(beta > 0.0);
+            assert!((re / beta - expected_re).abs() < 1e-14);
+            assert!((im / beta - 1.0).abs() < 1e-14);
+        }
+    }
 }

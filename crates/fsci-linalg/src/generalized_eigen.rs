@@ -23,7 +23,10 @@ impl GeneralizedEigenvalues {
     #[must_use]
     pub fn values(&self) -> (Vec<f64>, Vec<f64>) {
         let complex = self.alpha_im.iter().any(|&im| im != 0.0);
-        self.alpha_re.iter().zip(&self.alpha_im).zip(&self.beta)
+        self.alpha_re
+            .iter()
+            .zip(&self.alpha_im)
+            .zip(&self.beta)
             .map(|((&re, &im), &beta)| {
                 if beta != 0.0 {
                     (re / beta, im / beta)
@@ -67,9 +70,8 @@ pub fn eigvals_generalized_homogeneous(
         beta: Vec::with_capacity(a.len()),
     };
     for (start, size) in generalized_schur::diagonal_blocks(&factors.aa) {
-        let (re, im, beta) = generalized_schur::block_eigenvalue(
-            &factors.aa, &factors.bb, start, size,
-        );
+        let (re, im, beta) =
+            generalized_schur::block_eigenvalue(&factors.aa, &factors.bb, start, size);
         values.alpha_re.push(re);
         values.alpha_im.push(im);
         values.beta.push(beta);
@@ -103,9 +105,19 @@ mod tests {
         let (re, im) = eigvals_generalized(&a, &b, DecompOptions::default()).unwrap();
         let values: Vec<_> = re.into_iter().zip(im).collect();
         for (x, y) in [(0.5, 1.25), (0.5, -1.25), (-2.0, 0.0)] {
-            assert!(values.iter().any(|&(r, i)| (r-x).abs() < 1e-13 && (i-y).abs() < 1e-13));
+            assert!(
+                values
+                    .iter()
+                    .any(|&(r, i)| (r - x).abs() < 1e-13 && (i - y).abs() < 1e-13)
+            );
         }
-        assert_eq!(values.iter().filter(|&&(r, i)| r == f64::INFINITY && i == 0.0).count(), 1);
+        assert_eq!(
+            values
+                .iter()
+                .filter(|&&(r, i)| r == f64::INFINITY && i == 0.0)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -129,7 +141,10 @@ mod tests {
         let (re, im) = eigvals_generalized(&zero, &zero, DecompOptions::default()).unwrap();
         assert!(re.iter().all(|v| v.is_nan()));
         assert_eq!(im, vec![0.0, 0.0]);
-        assert_eq!(eigvals_generalized(&[], &[], DecompOptions::default()).unwrap(), (vec![], vec![]));
+        assert_eq!(
+            eigvals_generalized(&[], &[], DecompOptions::default()).unwrap(),
+            (vec![], vec![])
+        );
         assert!(matches!(
             eigvals_generalized(&[vec![1.0, 2.0]], &[vec![1.0]], DecompOptions::default()),
             Err(LinalgError::ExpectedSquareMatrix)
