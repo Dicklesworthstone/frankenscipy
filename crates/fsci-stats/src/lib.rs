@@ -31551,126 +31551,255 @@ impl TukeyLambda {
         Self { lam }
     }
 
-    fn logistic_cdf(x: f64) -> f64 {
-        if x >= 0.0 {
-            1.0 / (1.0 + (-x).exp())
+    // ln(Q(1-q)), retaining q in logarithmic coordinates. Taking the difference
+    // with expm1 preserves the logistic limit and avoids overflowing either
+    // power separately when the shape is negative.
+    fn log_positive_quantile(&self, log_q: f64) -> f64 {
+        if log_q == f64::NEG_INFINITY {
+            return if self.lam > 0.0 {
+                -self.lam.ln()
+            } else {
+                f64::INFINITY
+            };
+        }
+        let q = log_q.exp();
+        let log_complement = (-q).ln_1p();
+        let difference = if q > 0.25 {
+            ((1.0 - 2.0 * q) / q).ln_1p()
         } else {
-            let ex = x.exp();
-            ex / (1.0 + ex)
+            log_complement - log_q
+        };
+        if difference == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if self.lam == 0.0 {
+            return difference.ln();
+        }
+        let distance = self.lam.abs() * difference;
+        let leading = self.lam
+            * if self.lam < 0.0 {
+                log_q
+            } else {
+                log_complement
+            };
+        if distance < 1.0e-4 {
+            let correction = if distance == 0.0 {
+                0.0
+            } else {
+                (-(-distance).exp_m1() / distance).ln()
+            };
+            difference.ln() + leading + correction
+        } else {
+            leading + (-(-distance).exp_m1()).ln() - self.lam.abs().ln()
         }
     }
 
-    fn quantile_derivative(&self, p: f64) -> f64 {
-        let lam = self.lam;
-        if lam.abs() < 1e-15 {
-            1.0 / p + 1.0 / (1.0 - p)
+    fn log_quantile_derivative(&self, log_q: f64) -> f64 {
+        let left = (self.lam - 1.0) * log_q;
+        let right = (self.lam - 1.0) * (-log_q.exp()).ln_1p();
+        left.max(right) + (-(left - right).abs()).exp().ln_1p()
+    }
+
+    // For positive shapes, 1-lambda*Q(1-q) =
+    // 1-(1-q)^lambda+q^lambda. This is well conditioned close to the
+    // finite support boundary, where evaluating ln(Q) loses the tail.
+    fn log_support_gap(&self, log_q: f64) -> f64 {
+        let log_argument = self.lam.ln()
+            + if log_q < -36.0 {
+                log_q
+            } else {
+                (-(-log_q.exp()).ln_1p()).ln()
+            };
+        let left = if log_argument < -36.0 {
+            log_argument
         } else {
-            p.powf(lam - 1.0) + (1.0 - p).powf(lam - 1.0)
+            (-(-log_argument.exp()).exp_m1()).ln()
+        };
+        let right = self.lam * log_q;
+        left.max(right) + (-(left - right).abs()).exp().ln_1p()
+    }
+
+    // ln(min(F(x), 1-F(x))). Inverting in -ln(q), rather than in q,
+    // preserves heavy tails even when their probabilities underflow.
+    fn log_small_tail(&self, x: f64) -> f64 {
+        if x.is_nan() || !self.lam.is_finite() {
+            return f64::NAN;
         }
+        let x = x.abs();
+        if x == 0.0 {
+            return -LN_2;
+        }
+        if !x.is_finite() || (self.lam > 0.0 && x >= 1.0 / self.lam) {
+            return f64::NEG_INFINITY;
+        }
+        if self.lam == 0.0 {
+            return -x - (-x).exp().ln_1p();
+        }
+        let near_boundary = self.lam > 0.0 && self.lam * x > 0.5;
+        let target = if near_boundary {
+            (-self.lam).mul_add(x, 1.0).ln()
+        } else {
+            x.ln()
+        };
+        self.invert_log_tail(target, near_boundary)
+    }
+
+    // The fitting boundary can supply its support gap directly, without
+    // reconstructing a rounded reciprocal endpoint.
+    fn invert_log_tail(&self, target: f64, near_boundary: bool) -> f64 {
+        let value_at = |t: f64| {
+            if near_boundary {
+                self.log_support_gap(-t)
+            } else {
+                self.log_positive_quantile(-t)
+            }
+        };
+        let below_root = |value: f64| {
+            if near_boundary {
+                value > target
+            } else {
+                value < target
+            }
+        };
+        let mut lower = LN_2;
+        let mut upper = 2.0 * LN_2;
+        while below_root(value_at(upper)) && upper < f64::MAX {
+            lower = upper;
+            upper = (2.0 * upper).min(f64::MAX);
+        }
+        let mut t = lower + 0.5 * (upper - lower);
+        for _ in 0..100 {
+            let value = value_at(t);
+            if (value - target).abs() <= 8.0 * f64::EPSILON * (1.0 + target.abs()) {
+                return -t;
+            }
+            if below_root(value) {
+                lower = t;
+            } else {
+                upper = t;
+            }
+            if upper - lower <= 2.0 * f64::EPSILON * t.abs().max(1.0) {
+                break;
+            }
+            let log_slope = -t + self.log_quantile_derivative(-t) - value
+                + if near_boundary { self.lam.ln() } else { 0.0 };
+            let slope = if near_boundary {
+                -log_slope.exp()
+            } else {
+                log_slope.exp()
+            };
+            let next = t - (value - target) / slope;
+            t = if next.is_finite() && next > lower && next < upper {
+                next
+            } else {
+                lower + 0.5 * (upper - lower)
+            };
+        }
+        -(lower + 0.5 * (upper - lower))
     }
 }
 
 impl ContinuousDistribution for TukeyLambda {
+    fn ppf_isf_is_cheap(&self) -> bool {
+        true
+    }
+
     fn pdf(&self, x: f64) -> f64 {
-        if x.is_nan() {
+        self.logpdf(x).exp()
+    }
+
+    fn logpdf(&self, x: f64) -> f64 {
+        if x.is_nan() || !self.lam.is_finite() {
             return f64::NAN;
         }
-
-        if self.lam.abs() < 1e-15 {
-            let cdf = Self::logistic_cdf(x);
-            return cdf * (1.0 - cdf);
+        let x = x.abs();
+        if !x.is_finite() || (self.lam > 0.0 && x >= 1.0 / self.lam) {
+            // Preserve scipy.stats.tukeylambda's zero endpoint density.
+            return f64::NEG_INFINITY;
         }
-
-        let cdf = self.cdf(x);
-        if !cdf.is_finite() {
-            return f64::NAN;
+        if x == 0.0 {
+            return (self.lam - 2.0) * LN_2;
         }
-        if cdf <= 0.0 || cdf >= 1.0 {
-            return 0.0;
+        if self.lam == 0.0 {
+            return -x - 2.0 * (-x).exp().ln_1p();
         }
-
-        1.0 / self.quantile_derivative(cdf)
+        -self.log_quantile_derivative(self.log_small_tail(x))
     }
 
     fn cdf(&self, x: f64) -> f64 {
-        if x.is_nan() {
-            return f64::NAN;
+        let tail = self.log_small_tail(x);
+        if x <= 0.0 { tail.exp() } else { -tail.exp_m1() }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        self.cdf(-x)
+    }
+
+    fn logcdf(&self, x: f64) -> f64 {
+        let tail = self.log_small_tail(x);
+        if x <= 0.0 {
+            tail
+        } else {
+            (-tail.exp()).ln_1p()
         }
+    }
 
-        if self.lam > 0.0 {
-            let bound = 1.0 / self.lam;
-            if x <= -bound {
-                return 0.0;
-            }
-            if x >= bound {
-                return 1.0;
-            }
-        }
-
-        let mut lo = 0.0f64;
-        let mut hi = 1.0f64;
-        let eps = 1e-12;
-        let mut p = Self::logistic_cdf(x).clamp(eps, 1.0 - eps);
-
-        for _ in 0..10 {
-            let q = self.ppf(p);
-            if !q.is_finite() {
-                break;
-            }
-            if q < x {
-                lo = p;
-            } else {
-                hi = p;
-            }
-            if (q - x).abs() <= 1e-14 * (1.0 + x.abs()) {
-                return p;
-            }
-
-            let derivative = self.quantile_derivative(p);
-            if !derivative.is_finite() || derivative <= 0.0 {
-                break;
-            }
-
-            let next = p - (q - x) / derivative;
-            if !next.is_finite() || next <= lo || next >= hi {
-                break;
-            }
-            p = next.clamp(eps, 1.0 - eps);
-        }
-
-        for _ in 0..60 {
-            let mid = (lo + hi) / 2.0;
-            let q = self.ppf(mid);
-            if q < x {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        (lo + hi) / 2.0
+    fn logsf(&self, x: f64) -> f64 {
+        self.logcdf(-x)
     }
 
     fn ppf(&self, q: f64) -> f64 {
-        if !(0.0..=1.0).contains(&q) {
+        if !(0.0..=1.0).contains(&q) || !self.lam.is_finite() {
             return f64::NAN;
         }
-        if q == 0.0 {
-            return f64::NEG_INFINITY;
+        if q == 0.5 {
+            return 0.0;
         }
-        if q == 1.0 {
-            return f64::INFINITY;
+        if q == 0.0 || q == 1.0 {
+            let bound = if self.lam > 0.0 {
+                1.0 / self.lam
+            } else {
+                f64::INFINITY
+            };
+            return if q == 0.0 { -bound } else { bound };
         }
-        let lam = self.lam;
-        if lam.abs() < 1e-15 {
-            // Logistic: Q(p) = ln(p/(1-p))
-            (q / (1.0 - q)).ln()
+        let small_q = q.min(1.0 - q);
+        let log_q = small_q.ln();
+        let magnitude = if self.lam == 0.0 {
+            (-small_q).ln_1p() - log_q
+        } else if self.lam > 0.0 {
+            let log_complement = (-small_q).ln_1p();
+            let difference = if small_q > 0.25 {
+                ((1.0 - 2.0 * small_q) / small_q).ln_1p()
+            } else {
+                log_complement - log_q
+            };
+            let distance = self.lam * difference;
+            let leading = (self.lam * log_complement).exp();
+            if distance < 1.0e-4 {
+                let ratio = if distance == 0.0 {
+                    1.0
+                } else {
+                    -(-distance).exp_m1() / distance
+                };
+                difference * leading * ratio
+            } else {
+                leading * (-(-distance).exp_m1()) / self.lam
+            }
         } else {
-            (q.powf(lam) - (1.0 - q).powf(lam)) / lam
-        }
+            self.log_positive_quantile(log_q).exp()
+        };
+        if q < 0.5 { -magnitude } else { magnitude }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        -self.ppf(q)
     }
 
     fn mean(&self) -> f64 {
-        0.0 // Symmetric
+        // Match SciPy's reported symmetry center, including shapes without
+        // a finite first moment.
+        0.0
     }
 
     fn var(&self) -> f64 {
@@ -31687,7 +31816,7 @@ impl ContinuousDistribution for TukeyLambda {
     }
 
     fn skewness(&self) -> f64 {
-        // Symmetric about 0 for every λ → skew = 0.
+        // SciPy reports zero by symmetry even when the third moment is undefined.
         0.0
     }
 
@@ -31740,40 +31869,13 @@ impl ContinuousDistribution for TukeyLambda {
         m4 / (var * var) - 3.0
     }
 
+    /// Maximum-likelihood shape with location zero and scale one. For explicit
+    /// free or fixed affine parameters, use `fit_mle_location_scale` instead.
+    /// An unbounded likelihood or an unresolved support-boundary supremum
+    /// returns `FitError::NonConvergent`.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        validate_finite_fit_data(data, 2, "TukeyLambda")?;
-        let target_var = sample_population_variance(data);
-        if !target_var.is_finite() || target_var <= 0.0 {
-            return Err(FitError::NonConvergent(
-                "TukeyLambda fit needs positive sample variance".to_owned(),
-            ));
-        }
-
-        let mut lo = -0.49_f64;
-        let mut hi = 20.0_f64;
-        if (Self { lam: lo }).var() < target_var {
-            return Err(FitError::NonConvergent(format!(
-                "TukeyLambda sample variance {target_var} exceeds finite-variance search range"
-            )));
-        }
-        while (Self { lam: hi }).var() > target_var && hi < 1.0e6 {
-            hi *= 2.0;
-        }
-        if (Self { lam: hi }).var() > target_var {
-            return Err(FitError::NonConvergent(format!(
-                "TukeyLambda sample variance {target_var} is too small to bracket"
-            )));
-        }
-        for _ in 0..100 {
-            let mid = 0.5 * (lo + hi);
-            if (Self { lam: mid }).var() > target_var {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
         Ok(Self {
-            lam: 0.5 * (lo + hi),
+            lam: mle::tukey_lambda_shape_mle(data)?,
         })
     }
 }
@@ -105948,9 +106050,9 @@ mod tests {
             "RecipInvGauss reciprocal mean",
         );
 
-        let tukey_std = (1.0_f64 / 3.0).sqrt();
-        let fitted = TukeyLambda::try_fit(&[-tukey_std, tukey_std]).expect("TukeyLambda fit");
-        assert_close(fitted.lam, 1.0, 1e-6, "TukeyLambda variance inversion");
+        let tukey_data = [-10.0, -3.0, -0.5, 0.0, 1.0, 2.0, 4.0, 8.0, 32.0, 100.0];
+        let fitted = TukeyLambda::try_fit(&tukey_data).expect("TukeyLambda likelihood fit");
+        assert!(fitted.lam > -1.5 && fitted.lam < -1.0);
 
         let heavy_tails = [-10.0, -3.0, -0.5, 0.0, 1.0, 2.0, 4.0, 8.0, 32.0, 100.0];
         let fitted = NoncentralT::try_fit(&heavy_tails).expect("NoncentralT fit");

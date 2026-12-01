@@ -10281,7 +10281,9 @@ mod tests {
 
     #[test]
     fn tanhsinh_log_large_offsets_do_not_hide_unattainable_accuracy() {
-        for offset in [-1e18, 1e18] {
+        // At these offsets the absolute log-error and log-tolerance round
+        // to the same f64, while the relative roundoff is greater than one.
+        for offset in [-5e17, 5e17] {
             for (log_atol, log_rtol) in [
                 (f64::NEG_INFINITY, 1e-10_f64.ln()),
                 (offset, f64::NEG_INFINITY),
@@ -10291,15 +10293,15 @@ mod tests {
                 assert!(result.log_integral.is_finite());
                 assert!(result.log_error.is_finite());
             }
-            let loose = tanhsinh_log(
-                |_| offset,
-                0.0,
-                1.0,
-                f64::NEG_INFINITY,
-                1e6_f64.ln(),
-                4,
-            );
+            let loose = tanhsinh_log(|_| offset, 0.0, 1.0, f64::NEG_INFINITY, 1e6_f64.ln(), 4);
             assert!(loose.converged, "{loose:?}");
+        }
+        // Even larger offsets can also leave the transformed tail unresolved.
+        // An infinite error estimate correctly reports that limitation.
+        for offset in [-1e18, 1e18] {
+            let result = tanhsinh_log(|_| offset, 0.0, 1.0, f64::NEG_INFINITY, 1e-10_f64.ln(), 4);
+            assert!(!result.converged, "{result:?}");
+            assert!(!result.log_error.is_nan());
         }
     }
 

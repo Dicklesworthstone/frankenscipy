@@ -1361,6 +1361,135 @@ pub(crate) fn student_t_shape_mle(data: &[f64]) -> Result<f64, FitError> {
     })
 }
 
+/// Fit the Tukey-Lambda shape with location zero and scale one. Quantiles only
+/// initialize the likelihood search: neither existence of a variance nor a
+/// moment-matching solution is required. Multiple starts cover both heavy tails
+/// and concentrated positive-shape families.
+pub(crate) fn tukey_lambda_shape_mle(data: &[f64]) -> Result<f64, FitError> {
+    validate_shape_sample(data, 2, "TukeyLambda")?;
+    let mut magnitudes: Vec<_> = data.iter().map(|x| x.abs()).collect();
+    magnitudes.sort_unstable_by(f64::total_cmp);
+    let largest = magnitudes[magnitudes.len() - 1];
+    if largest == 0.0 {
+        return Err(FitError::NonConvergent(
+            "TukeyLambda likelihood is unbounded for an all-zero sample".into(),
+        ));
+    }
+    let upper = largest.recip();
+
+    // Q(3/4; lambda) decreases strictly with lambda. Its inverse supplies
+    // a scale-appropriate starting shape even when empirical moments overflow.
+    let typical = magnitudes[magnitudes.len() / 2];
+    let target = if typical > 0.0 { typical } else { largest }.ln();
+    let log_quartile =
+        |lam: f64| crate::TukeyLambda { lam }.log_positive_quantile(-2.0 * std::f64::consts::LN_2);
+    let mut lower_start = -1.0;
+    let mut upper_start = 1.0;
+    while log_quartile(lower_start) < target {
+        lower_start *= 2.0;
+    }
+    while log_quartile(upper_start) > target {
+        upper_start *= 2.0;
+    }
+    for _ in 0..80 {
+        let middle = lower_start + 0.5 * (upper_start - lower_start);
+        if log_quartile(middle) > target {
+            lower_start = middle;
+        } else {
+            upper_start = middle;
+        }
+    }
+    let initial = lower_start + 0.5 * (upper_start - lower_start);
+    let mut starts = vec![
+        initial,
+        initial - 2.0,
+        initial + 2.0,
+        -2.0,
+        -0.5,
+        0.0,
+        0.5,
+        1.5,
+        3.0,
+    ];
+    if upper < 64.0 {
+        starts.extend([0.8 * upper, 0.99 * upper]);
+    }
+    for start in &mut starts {
+        if *start >= upper {
+            *start = 0.8 * upper;
+        }
+    }
+    starts.sort_unstable_by(f64::total_cmp);
+    starts.dedup();
+
+    let mut best: Option<(f64, f64)> = None;
+    for initial in starts {
+        let result = fit_mle(
+            data,
+            &[MleParameter::Bounded {
+                initial,
+                lower: f64::NEG_INFINITY,
+                upper,
+            }],
+            |parameters| Some(crate::TukeyLambda { lam: parameters[0] }),
+            MleOptions::default(),
+        );
+        if let Ok(result) = result {
+            let mean_nll = result.negative_log_likelihood / data.len() as f64;
+            if best.is_none_or(|(_, previous)| mean_nll < previous) {
+                best = Some((result.distribution.lam, mean_nll));
+            }
+        }
+    }
+    let (shape, mean_nll) = best.ok_or_else(|| {
+        FitError::NonConvergent(
+            "TukeyLambda shape likelihood did not converge to finite densities".into(),
+        )
+    })?;
+
+    // A bounded-support optimum can be an unattained supremum: the endpoint
+    // density is zero, even when its interior limit is positive. Optimizer
+    // convergence just inside that boundary is not an attained finite MLE.
+    // For upper < 1 the endpoint density tends to zero, so there is no finite
+    // boundary likelihood to compare. At upper = 1 the logistic-power limit
+    // is the uniform density 1/2; for upper > 1 the endpoint limit is one.
+    if upper.is_finite() && upper >= 1.0 {
+        let boundary = crate::TukeyLambda { lam: upper };
+        let boundary_nll = -compensated_mean(
+            data.iter().map(|&x| {
+                if x.abs() == largest {
+                    if upper == 1.0 {
+                        -std::f64::consts::LN_2
+                    } else {
+                        0.0
+                    }
+                } else if x.abs() > 0.5 * largest {
+                    // 1-lambda*abs(x) = (largest-abs(x))/largest at this
+                    // boundary. Form the gap directly: 1/(1/largest) can
+                    // round down onto a distinct, adjacent observation.
+                    let gap = ((largest - x.abs()) / largest).ln();
+                    let log_q = boundary.invert_log_tail(gap, true);
+                    -boundary.log_quantile_derivative(log_q)
+                } else {
+                    boundary.logpdf(x)
+                }
+            }),
+            data.len(),
+        );
+        let tolerance = 256.0 * f64::EPSILON * (1.0 + mean_nll.abs() + boundary_nll.abs());
+        let near_boundary = upper - shape <= 1.0e-7 * upper.max(1.0);
+        if boundary_nll.is_finite()
+            && (boundary_nll < mean_nll - tolerance
+                || (near_boundary && boundary_nll <= mean_nll + tolerance))
+        {
+            return Err(FitError::NonConvergent(
+                "TukeyLambda likelihood has no resolved attained maximum above its support-boundary limit".into(),
+            ));
+        }
+    }
+    Ok(shape)
+}
+
 /// Fit Cauchy location and scale. Quartiles provide only the initial guess;
 /// unlike the former estimator, the returned parameters maximize the actual
 /// likelihood. Work in interquartile-range units so an optimizer's absolute
@@ -4520,6 +4649,228 @@ where
         FitError::NonConvergent("MLE parameters are not finite or are outside their domains".into())
     })?;
     finish(values, result.nit, result.nfev)
+}
+
+#[cfg(test)]
+mod tukey_lambda_tests {
+    use super::{MleOptions, MleParameter, fit_mle};
+    use crate::{ContinuousDistribution, FitError, TukeyLambda};
+
+    #[test]
+    fn tukey_lambda_log_tails_survive_probability_underflow() {
+        let logistic = TukeyLambda::new(0.0);
+        for x in [40.0_f64, 1000.0, 1.0e300] {
+            let expected = -x - 2.0 * (-x).exp().ln_1p();
+            assert_eq!(logistic.logpdf(x), expected);
+            assert_eq!(logistic.logpdf(-x), expected);
+            assert!(logistic.logsf(x).is_finite());
+            assert_eq!(logistic.logcdf(-x), logistic.logsf(x));
+        }
+        let heavy = TukeyLambda::new(-0.5);
+        let x = 1.0e300_f64;
+        let expected_tail = 2.0 * (2.0_f64.ln() - x.ln());
+        assert_eq!(heavy.sf(x), 0.0);
+        assert!((heavy.logsf(x) - expected_tail).abs() < 1.0e-10);
+        assert!((heavy.logpdf(x) - 1.5 * expected_tail).abs() < 1.0e-10);
+        assert_eq!(heavy.logpdf(-x), heavy.logpdf(x));
+
+        // lambda=1/2 and x=next_down(2): the support gap is exactly 2^-53.
+        // The corresponding tail is 2^-106 up to negligible higher terms.
+        let bounded = TukeyLambda::new(0.5);
+        let x = 2.0_f64.next_down();
+        let log_tail = -106.0 * std::f64::consts::LN_2;
+        assert!((bounded.logsf(x) - log_tail).abs() < 1.0e-12);
+        assert!((bounded.logpdf(x) - 0.5 * log_tail).abs() < 1.0e-12);
+        assert!(bounded.sf(x) > 0.0);
+
+        // Independent 90-digit inverse-quantile evaluations. SciPy's CDF
+        // inversion loses several digits in the first two heavy-tail cases.
+        for (shape, x, log_density, log_tail) in [
+            (
+                -10.0,
+                -9.999_999_999_999_953e58,
+                -151.970_616_137_607,
+                -13.815_510_557_964_274,
+            ),
+            (
+                -2.0,
+                -499_999_999_999.499_5,
+                -41.446_531_673_892_82,
+                -13.815_510_557_964_274,
+            ),
+            (
+                -1.0e-12,
+                2.0,
+                -2.253_856_022_086_117,
+                -2.126_928_011_040_987,
+            ),
+            (
+                1.0e-12,
+                2.0,
+                -2.253_856_022_085_773,
+                -2.126_928_011_044_957_8,
+            ),
+            (1.5, 0.66, -0.073_668_637_583_210_35, -5.060_849_900_249_812),
+            (
+                20.0,
+                0.0001,
+                5.903_877_687_197_584,
+                -1.320_174_985_005_262_4,
+            ),
+            (
+                60.0,
+                1.0e-12,
+                23.144_398_611_144_673,
+                -1.125_520_077_311_353_4,
+            ),
+        ] {
+            let distribution = TukeyLambda::new(shape);
+            assert!((distribution.logpdf(x) - log_density).abs() < 1.0e-12);
+            assert!((distribution.logsf(x.abs()) - log_tail).abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn tukey_lambda_quantiles_cover_logistic_limit_and_finite_support() {
+        for shape in [-2.0, -0.5, -1.0e-12, 0.0, 1.0e-12, 0.5, 1.5, 3.0, 20.0] {
+            let distribution = TukeyLambda::new(shape);
+            for q in [1.0e-6, 0.01, 0.1, 0.25, 0.49] {
+                let x = distribution.ppf(q);
+                let recovered = distribution.cdf(x);
+                assert!(
+                    (recovered - q).abs() <= 1.0e-11 * q + 4.0 * f64::EPSILON,
+                    "lambda={shape}, q={q}: {recovered}"
+                );
+                assert_eq!(distribution.isf(q), -x);
+                assert_eq!(distribution.logpdf(x), distribution.logpdf(-x));
+            }
+        }
+        for shape in [-1.0e-12, 1.0e-12] {
+            let distribution = TukeyLambda::new(shape);
+            for q in [1.0e-100_f64, 0.1, 0.49] {
+                let expected = q.ln() - (-q).ln_1p();
+                assert!((distribution.ppf(q) - expected).abs() <= 1.0e-9 * expected.abs());
+            }
+        }
+        for shape in [0.5, 1.0, 1.5, 2.0, 20.0] {
+            let distribution = TukeyLambda::new(shape);
+            let bound = 1.0 / shape;
+            assert_eq!(distribution.ppf(0.0), -bound);
+            assert_eq!(distribution.ppf(1.0), bound);
+            assert_eq!(distribution.cdf(-bound), 0.0);
+            assert_eq!(distribution.cdf(bound), 1.0);
+            assert_eq!(distribution.logpdf(bound), f64::NEG_INFINITY);
+            assert_eq!(distribution.logpdf(-bound), f64::NEG_INFINITY);
+        }
+        assert!(TukeyLambda::new(f64::NAN).cdf(0.0).is_nan());
+        assert!(TukeyLambda::new(f64::INFINITY).logpdf(0.0).is_nan());
+        assert!(TukeyLambda::new(0.0).ppf(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn tukey_lambda_fit_uses_likelihood_for_heavy_tails_and_constant_samples() {
+        let data = [-10.0, -3.0, -0.5, 0.0, 1.0, 2.0, 4.0, 8.0, 32.0, 100.0];
+        let fitted = TukeyLambda::try_fit(&data).expect("heavy-tail shape MLE");
+        assert!(fitted.lam > -1.5 && fitted.lam < -1.0);
+        // The pinned SciPy API reports symmetry center/skew as zero even
+        // when these heavy-tail moments do not exist mathematically.
+        assert_eq!(fitted.mean(), 0.0);
+        assert_eq!(fitted.skewness(), 0.0);
+        let likelihood = |distribution: &TukeyLambda, values: &[f64]| {
+            values.iter().map(|&x| distribution.logpdf(x)).sum::<f64>()
+        };
+        let optimum = likelihood(&fitted, &data);
+        for shape in [-2.0, -1.0, -0.49, 0.0, fitted.lam - 0.01, fitted.lam + 0.01] {
+            assert!(optimum > likelihood(&TukeyLambda::new(shape), &data));
+        }
+
+        // Location and scale stay fixed. Zero sample variance therefore does
+        // not imply a degenerate fitting problem when the observation is nonzero.
+        let constant = [2.0, 2.0, 2.0];
+        let fitted = TukeyLambda::try_fit(&constant).expect("nonzero constant MLE");
+        assert!(fitted.lam > 0.1 && fitted.lam < 0.12);
+        assert!(likelihood(&fitted, &constant) > likelihood(&TukeyLambda::new(0.0), &constant));
+
+        let extreme = [-1.0e200, 1.0, 1.0e200];
+        let fitted = TukeyLambda::try_fit(&extreme).expect("overflowing sample moments");
+        assert!(fitted.lam < -1.0);
+        assert!(likelihood(&fitted, &extreme).is_finite());
+    }
+
+    #[test]
+    fn tukey_lambda_fit_resolves_large_positive_shapes_and_fixed_shape_models() {
+        // Independent inverse-transform construction at lambda=20. The fit
+        // uses the likelihood, with its shape unrestricted by a variance range.
+        let shape = 20.0_f64;
+        let data: Vec<_> = (0..40)
+            .map(|i| {
+                let q = (i as f64 + 0.5) / 40.0;
+                (q.powf(shape) - (1.0 - q).powf(shape)) / shape
+            })
+            .collect();
+        let fitted = TukeyLambda::try_fit(&data).expect("concentrated shape MLE");
+        assert!(fitted.lam > 20.0 && fitted.lam < 20.5);
+        let likelihood = |shape: f64| {
+            data.iter()
+                .map(|&x| TukeyLambda::new(shape).logpdf(x))
+                .sum::<f64>()
+        };
+        assert!(likelihood(fitted.lam) > likelihood(20.0));
+        assert!(likelihood(fitted.lam) > likelihood(fitted.lam - 0.01));
+        assert!(likelihood(fitted.lam) > likelihood(fitted.lam + 0.01));
+
+        let fixed = fit_mle(
+            &data,
+            &[MleParameter::Fixed(20.0)],
+            |p| Some(TukeyLambda::new(p[0])),
+            MleOptions::default(),
+        )
+        .expect("explicit fixed-shape likelihood");
+        assert_eq!(fixed.parameters, [20.0]);
+        assert_eq!(fixed.iterations, 0);
+        assert!(fixed.negative_log_likelihood.is_finite());
+    }
+
+    #[test]
+    fn tukey_lambda_fit_rejects_unattained_and_unbounded_likelihoods() {
+        for data in [
+            &[0.0, 0.0][..],
+            &[-1.0, 1.0],
+            &[-0.9, 0.9],
+            &[-0.5, 0.5],
+            &[-0.1, 0.0, 0.1],
+        ] {
+            assert!(
+                matches!(TukeyLambda::try_fit(data), Err(FitError::NonConvergent(_))),
+                "an optimizer stop must not certify a boundary maximum: {data:?}"
+            );
+        }
+        // A bounded family can also have a true interior optimum.
+        let fitted = TukeyLambda::try_fit(&[-0.1, 0.1]).expect("interior bounded optimum");
+        assert!(fitted.lam > 3.7 && fitted.lam < 3.8);
+        assert!(fitted.logpdf(0.1) > 0.0);
+
+        let maximum = 0.45_f64;
+        let adjacent = maximum.next_down();
+        assert_eq!(1.0 / (1.0 / maximum), adjacent);
+        assert!(matches!(
+            TukeyLambda::try_fit(&[maximum, adjacent, 0.0]),
+            Err(FitError::NonConvergent(_))
+        ));
+
+        assert!(matches!(
+            TukeyLambda::try_fit(&[]),
+            Err(FitError::InsufficientData { .. })
+        ));
+        assert!(matches!(
+            TukeyLambda::try_fit(&[0.0, f64::NAN]),
+            Err(FitError::UnsupportedData(_))
+        ));
+        assert!(matches!(
+            TukeyLambda::try_fit(&[f64::NEG_INFINITY, 1.0]),
+            Err(FitError::UnsupportedData(_))
+        ));
+    }
 }
 
 #[cfg(test)]
