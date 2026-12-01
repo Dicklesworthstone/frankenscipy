@@ -74,7 +74,8 @@ mod generalized_schur;
 
 mod generalized_eigen;
 pub use generalized_eigen::{
-    GeneralizedEigenvalues, eigvals_generalized, eigvals_generalized_homogeneous,
+    GeneralizedEigOptions, GeneralizedEigResult, GeneralizedEigenvalues, eig_generalized,
+    eigvals_generalized, eigvals_generalized_homogeneous,
 };
 
 mod matrix_rhs;
