@@ -23,6 +23,7 @@ mod levy_stable;
 pub mod mle;
 mod permutation;
 pub mod qmc;
+mod tdr_refine;
 
 pub use custom::{ContinuousDistributionSpec, CustomDistribution, make_distribution};
 #[cfg(feature = "exact-counts")]
@@ -70774,7 +70775,7 @@ impl TdrTransform {
     }
 }
 
-/// Transformed density rejection with fixed construction points.
+/// Transformed density rejection with fixed or adaptively refined construction points.
 ///
 /// A concave transform of the density is bounded above by its tangents and
 /// below by the chords connecting construction points. Inverting these lines
@@ -70783,6 +70784,7 @@ impl TdrTransform {
 ///
 /// [`Self::new`] uses the logarithm on the real line. [`Self::with_transform`]
 /// also supports SciPy's inverse-square-root transform and bounded domains.
+/// [`Self::with_adaptive_transform`] adds construction points to improve the acceptance rate.
 /// The caller must supply a density concave after the selected transformation.
 #[derive(Debug, Clone)]
 pub struct TransformedDensityRejection<F> {
