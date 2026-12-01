@@ -21,7 +21,7 @@ use fsci_stats::{
 use fsci_stats::{
     Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenExtreme, GenGamma,
     GenHalfLogistic, GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, NoncentralT,
-    Pearson3, SkewNorm,
+    Pearson3, PowerLognorm, SkewNorm,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -209,6 +209,135 @@ fn genextreme_density_retains_gumbel_limit_tails_and_endpoint_values() {
     }
     assert!(GenExtreme::new(f64::INFINITY).pdf(0.0).is_nan());
     assert!(gumbel.cdf(f64::NAN).is_nan());
+}
+
+#[test]
+fn powerlognorm_mle_profiles_both_shapes_without_grid_caps() {
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            for (c, s) in [(0.03, 0.4), (2.0, 0.7), (25.0, 0.8)] {
+                let original = PowerLognorm::new(c, s);
+                let data: Vec<_> = (0..401)
+                    .map(|i| original.ppf((f64::from(i) + 0.5) / 401.0))
+                    .collect();
+                let fitted = PowerLognorm::try_fit(&data).expect("finite two-shape profile MLE");
+                let nll = likelihood(&fitted, &data);
+                assert!((fitted.c / c - 1.0).abs() < 0.05, "c={}", fitted.c);
+                assert!((fitted.s / s - 1.0).abs() < 0.03, "s={}", fitted.s);
+                assert!(nll.is_finite() && nll <= likelihood(&original, &data) + 1.0e-9);
+                if c < 0.1 {
+                    assert!(fitted.c < 0.1, "must fit below the former shape grid");
+                } else if c > 10.0 {
+                    assert!(fitted.c > 10.0, "must fit above the former shape grid");
+                }
+                for (c, s) in [
+                    (fitted.c * 0.9, fitted.s),
+                    (fitted.c * 1.1, fitted.s),
+                    (fitted.c, fitted.s * 0.9),
+                    (fitted.c, fitted.s * 1.1),
+                ] {
+                    assert!(nll < likelihood(&PowerLognorm::new(c, s), &data));
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn powerlognorm_mle_distinguishes_finite_fits_from_excluded_limits() {
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            // All observations exceed one, yet this sample has a finite
+            // maximum better than the excluded log-Rayleigh limit.
+            let logs = [0.001_f64, 1.0, 2.0, 5.0];
+            let data = logs.map(f64::exp);
+            let fitted = PowerLognorm::try_fit(&data).expect("finite all-X>1 fit");
+            assert!(fitted.c > 0.1 && fitted.c < 0.2);
+            let nll = likelihood(&fitted, &data) / data.len() as f64;
+            // Independent SciPy profile optimization: NLL=3.99699647810;
+            // the boundary gives 5.47329841981 per observation.
+            assert!((nll - 3.996_996_478_101_86).abs() < 1.0e-9);
+            assert!(nll < 5.473_298_419_812_675 - 1.0);
+
+            let boundary = [0.1_f64, 0.2, 0.4, 0.8].map(f64::exp);
+            assert!(matches!(
+                PowerLognorm::try_fit(&boundary),
+                Err(FitError::NonConvergent(_))
+            ));
+            assert!(matches!(
+                PowerLognorm::try_fit(&[1.0; 4]),
+                Err(FitError::NonConvergent(_))
+            ));
+            for data in [
+                [0.0, 1.0, 2.0, 3.0],
+                [-0.1, 1.0, 2.0, 3.0],
+                [1.0, 2.0, 3.0, f64::NAN],
+            ] {
+                assert!(matches!(
+                    PowerLognorm::try_fit(&data),
+                    Err(FitError::UnsupportedData(_))
+                ));
+            }
+            assert!(matches!(
+                PowerLognorm::try_fit(&[1.0, 2.0, 3.0]),
+                Err(FitError::InsufficientData { .. })
+            ));
+        });
+    }
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(3, 3, || {
+            assert!(matches!(
+                PowerLognorm::try_fit(&[0.5, 1.0, 2.0, 3.0]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+        });
+    });
+}
+
+#[test]
+fn powerlognorm_retains_finite_densities_and_inverse_tail_probabilities() {
+    let distribution = PowerLognorm::new(0.001, 0.01);
+    let x = 0.4_f64.exp();
+    // Phi(-40) and phi(40) underflow, but the powered survival and
+    // complete density are ordinary numbers. SciPy log_ndtr/erfcx give:
+    assert!((distribution.pdf(x) - 1.199_986_066_577_725_6).abs() < 2.0e-12);
+    assert!((distribution.sf(x) - 0.447_263_021_685_265_3).abs() < 2.0e-14);
+    assert!((distribution.cdf(x) + distribution.sf(x) - 1.0).abs() < 2.0e-15);
+
+    // Even the logarithm of the unpowered normal tail overflows here.
+    // Its powered lognormal limit is alpha*y*exp(-alpha*y^2/2)/x.
+    let tiny = PowerLognorm::new(1.0e-320, 1.0e-160);
+    let x = 1.0_f64.exp();
+    let alpha = (tiny.c / tiny.s) / tiny.s;
+    let expected_survival = (-0.5 * alpha).exp();
+    let expected_pdf = alpha * expected_survival / x;
+    assert!((tiny.pdf(x) / expected_pdf - 1.0).abs() < 2.0e-12);
+    assert!((tiny.sf(x) / expected_survival - 1.0).abs() < 2.0e-12);
+    assert!((tiny.ppf(1.0 - expected_survival) / x - 1.0).abs() < 2.0e-12);
+    assert!((tiny.isf(expected_survival) / x - 1.0).abs() < 2.0e-12);
+
+    for c in [0.001, 1.0, 1.0e300] {
+        let distribution = PowerLognorm::new(c, 0.01);
+        for q in [f64::from_bits(1), 1.0e-300, 1.0e-30, 0.1, 0.5, 0.99] {
+            let lower = distribution.ppf(q);
+            let upper = distribution.isf(q);
+            assert!(lower > 0.0 && lower.is_finite());
+            assert!(upper > 0.0 && upper.is_finite());
+            assert!((distribution.logcdf(lower) - q.ln()).abs() < 3.0e-10);
+            assert!((distribution.logsf(upper) - q.ln()).abs() < 3.0e-10);
+        }
+    }
+    assert_eq!(distribution.ppf(0.0), 0.0);
+    assert_eq!(distribution.ppf(1.0), f64::INFINITY);
+    assert_eq!(distribution.isf(0.0), f64::INFINITY);
+    assert_eq!(distribution.isf(1.0), 0.0);
+    assert_eq!(distribution.pdf(0.0), 0.0);
+    assert_eq!(distribution.pdf(f64::INFINITY), 0.0);
+    assert_eq!(distribution.cdf(0.0), 0.0);
+    assert_eq!(distribution.sf(0.0), 1.0);
+    assert!(distribution.pdf(f64::NAN).is_nan());
+    assert!(distribution.cdf(f64::NAN).is_nan());
+    assert!(distribution.sf(f64::NAN).is_nan());
 }
 
 #[test]
@@ -5994,11 +6123,13 @@ dist = getattr(stats, name)
 shapes = {'nct': [(0.8, 1.3), (1.5, -0.9), (7.0, 2.0)],
           'pearson3': [(-1.5,), (0.5,), (1.0,)],
           'genextreme': [(0.5,), (0.0,), (-3.0,)],
+          'powerlognorm': [(0.03, 0.4), (2., 0.7), (25., 1.2)],
           'kappa4': [(-1., 0.2), (0., -0.2), (0.5, 0.3)]}[name]
 for index, shape in enumerate(shapes):
     data = dist.rvs(*shape, size=2000, random_state=np.random.default_rng(20261129 + index))
     starts = ([(1., 0.), (5., 1.), shape] if name == 'nct'
               else [(-1., 0.), (0., 0.), (0.5, 0.), shape] if name == 'kappa4'
+              else [(1., 1.), (0.1, 0.5), (10., 1.), shape] if name == 'powerlognorm'
               else [(-1.,), (0.5,), (1.,), shape])
     fits = [dist.fit(data, *start, floc=0., fscale=1.) for start in starts]
     nll = lambda parameters: -np.sum(dist.logpdf(data, *parameters[:-2], loc=0., scale=1.))
@@ -6072,6 +6203,18 @@ for index, shape in enumerate(shapes):
                         vec![fitted.h, fitted.k],
                         likelihood(&fitted, &data),
                         likelihood(&Kappa4::new(parameters[0], parameters[1]), &data),
+                    )
+                } else if family == "powerlognorm" {
+                    let fitted = PowerLognorm::try_fit(&data).expect("two-shape PowerLognorm MLE");
+                    if index == 0 {
+                        assert!(fitted.c < 0.1, "must fit below the former grid");
+                    } else if index == 2 {
+                        assert!(fitted.c > 10.0, "must fit above the former grid");
+                    }
+                    (
+                        vec![fitted.c, fitted.s],
+                        likelihood(&fitted, &data),
+                        likelihood(&PowerLognorm::new(parameters[0], parameters[1]), &data),
                     )
                 } else if family == "genextreme" {
                     let fitted = GenExtreme::try_fit(&data).expect("support-aware GEV MLE");
@@ -6193,6 +6336,11 @@ fn kappa4_mle_matches_live_scipy() {
 #[test]
 fn genextreme_mle_matches_live_scipy() {
     remaining_shape_mle_matches_scipy("genextreme");
+}
+
+#[test]
+fn powerlognorm_mle_matches_live_scipy() {
+    remaining_shape_mle_matches_scipy("powerlognorm");
 }
 
 #[test]

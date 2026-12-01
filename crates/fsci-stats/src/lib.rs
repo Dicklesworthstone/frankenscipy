@@ -1608,11 +1608,6 @@ fn fit_johnson_shapes(
     Ok((a, b))
 }
 
-fn sample_population_variance(data: &[f64]) -> f64 {
-    let mean = sample_mean(data);
-    data.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / data.len() as f64
-}
-
 /// Maximum-likelihood shape `c` for Weibull-shaped data on strictly
 /// positive samples `y_i > 0`. Returns `Err(...)` if the data is empty,
 /// non-finite, non-positive, or numerically unable to bracket a finite
@@ -20302,6 +20297,70 @@ impl PowerLognorm {
         );
         Self { c, s }
     }
+
+    fn valid_shapes(&self) -> bool {
+        self.c.is_finite() && self.c > 0.0 && self.s.is_finite() && self.s > 0.0
+    }
+
+    /// log(-log(SF(x))). Retain the normal tail in logarithms before
+    /// multiplying by c: either factor can underflow or overflow while
+    /// their product, and hence the final probability, remains ordinary.
+    fn log_survival_power(&self, x: f64) -> f64 {
+        if !self.valid_shapes() || x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x == f64::INFINITY {
+            return f64::INFINITY;
+        }
+        let log_x = x.ln();
+        let z = log_x / self.s;
+        let log_normal_survival = fsci_special::log_ndtr_scalar(-z);
+        let log_power = if log_normal_survival == f64::NEG_INFINITY {
+            // -log(Phi(-z)) = z^2/2 to working precision in this range.
+            // log(z) remains representable even if log(x)/s overflows.
+            2.0 * (log_x.ln() - self.s.ln()) - std::f64::consts::LN_2
+        } else if log_normal_survival == 0.0 {
+            // log(1-Phi(z)) = -Phi(z) when the latter underflows.
+            fsci_special::log_ndtr_scalar(z)
+        } else {
+            (-log_normal_survival).ln()
+        };
+        self.c.ln() + log_power
+    }
+
+    /// Invert SF=exp(-t), given log(t) before forming either probability.
+    fn quantile_from_log_power(&self, log_power: f64) -> f64 {
+        let z = if log_power < -36.0 {
+            // 1-exp(-t) rounds to t at this scale.
+            fsci_special::ndtri_exp_scalar(log_power)
+        } else if log_power > f64::MAX.ln() {
+            // The inverse normal tail is sqrt(2*t) to working precision;
+            // t itself need not fit in f64 for its square root to do so.
+            (0.5 * (std::f64::consts::LN_2 + log_power)).exp()
+        } else {
+            let power = log_power.exp();
+            if power < std::f64::consts::LN_2 {
+                fsci_special::ndtri_exp_scalar((-(-power).exp_m1()).ln())
+            } else {
+                let z = -fsci_special::ndtri_exp_scalar(-power);
+                let residual = fsci_special::log_ndtr_scalar(-z) + power;
+                if residual.is_finite() {
+                    // Refine the inverse-normal rational approximation in
+                    // log probability. A tiny relative error in z becomes
+                    // observable after squaring a very large tail quantile.
+                    let inverse_hazard = (0.5 * PI).sqrt()
+                        * fsci_special::convenience::erfcx_scalar(z * FRAC_1_SQRT_2);
+                    z + residual * inverse_hazard
+                } else {
+                    z
+                }
+            }
+        };
+        (self.s * z).exp()
+    }
 }
 
 impl ContinuousDistribution for PowerLognorm {
@@ -20316,82 +20375,52 @@ impl ContinuousDistribution for PowerLognorm {
     }
 
     fn pdf(&self, x: f64) -> f64 {
-        if x <= 0.0 || !x.is_finite() {
-            return 0.0;
-        }
-        let c = self.c;
-        let s = self.s;
-        let z = x.ln() / s;
-        let phi = standard_normal_pdf(z);
-        // Deep-tail guard: φ(z) underflows to 0 for |z| > ~38.
-        // For c < 1, Φ(−z)^(c−1) = 0^negative = +∞, and 0 · +∞ = NaN.
-        // The pdf is effectively 0 there — return that directly.
-        if phi == 0.0 {
-            return 0.0;
-        }
-        let big_phi_neg = standard_normal_cdf(-z);
-        c * phi * big_phi_neg.powf(c - 1.0) / (x * s)
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        // ln(c) + lnφ(z) + (c−1)·logΦ(−z) − ln(x) − ln(s), z = ln(x)/s; the
-        // log-space form stays finite where φ underflows. frankenscipy-p82v7
+        if !self.valid_shapes() || x.is_nan() {
+            return f64::NAN;
+        }
         if x <= 0.0 || !x.is_finite() {
             return f64::NEG_INFINITY;
         }
-        let z = x.ln() / self.s;
-        self.c.ln() - 0.5 * z * z - 0.5 * (2.0 * PI).ln()
-            + (self.c - 1.0) * fsci_special::log_ndtr_scalar(-z)
-            - x.ln()
-            - self.s.ln()
+        let log_x = x.ln();
+        let log_scale = self.s.ln();
+        let z = log_x / self.s;
+        if z == f64::INFINITY {
+            // The normal hazard equals z at this scale. Combining it with
+            // c in logarithms can still give a finite log density.
+            return self.c.ln() + log_x.ln() - log_scale + self.logsf(x) - log_x - log_scale;
+        }
+        // X=exp(s*Y), Y~PowerNorm(c). Its stable hazard-based density
+        // avoids both 0*infinity and cancellation of two z^2 terms.
+        PowerNorm { c: self.c }.logpdf(z) - log_x - log_scale
     }
 
     fn cdf(&self, x: f64) -> f64 {
-        if x <= 0.0 {
-            return 0.0;
-        }
-        if !x.is_finite() {
-            return 1.0;
-        }
-        let c = self.c;
-        let s = self.s;
-        let z = x.ln() / s;
-        let big_phi_neg = standard_normal_cdf(-z);
-        if big_phi_neg <= 0.5 {
-            // Φ(−z) is small (x ≥ median region): the literal
-            // 1 − Φ(−z)^c is precise because we're subtracting
-            // something small from 1.
-            (1.0 - big_phi_neg.powf(c)).clamp(0.0, 1.0)
+        -self.logsf(x).exp_m1()
+    }
+
+    fn logcdf(&self, x: f64) -> f64 {
+        let log_power = self.log_survival_power(x);
+        if log_power < -36.0 {
+            log_power
         } else {
-            // Φ(−z) is close to 1 (x < median region): the
-            // literal form catastrophically cancels. Use the
-            // stable rewrite via ln_1p / expm1:
-            //   1 − Φ(−z)^c = −expm1(c · ln_1p(−Φ(z)))
-            // (caught by [frankenscipy-evspb] fuzz: cdf became
-            // non-monotone at c=1, s=1, x ≈ 1e-3; and
-            // cdf + sf = 1.01 at c=0.1, s=0.1, x=2.5 in the
-            // wrong regime).
-            let big_phi_z = standard_normal_cdf(z);
-            let log_term = (-big_phi_z).ln_1p();
-            (-(c * log_term).exp_m1()).clamp(0.0, 1.0)
+            (-(-log_power.exp()).exp_m1()).ln()
         }
     }
 
     fn sf(&self, x: f64) -> f64 {
-        if x <= 0.0 {
-            return 1.0;
-        }
-        if !x.is_finite() {
-            return 0.0;
-        }
-        let c = self.c;
-        let s = self.s;
-        let z = x.ln() / s;
-        standard_normal_cdf(-z).powf(c).clamp(0.0, 1.0)
+        self.logsf(x).exp()
+    }
+
+    fn logsf(&self, x: f64) -> f64 {
+        -self.log_survival_power(x).exp()
     }
 
     fn ppf(&self, q: f64) -> f64 {
-        if !(0.0..=1.0).contains(&q) {
+        if !self.valid_shapes() || !(0.0..=1.0).contains(&q) {
             return f64::NAN;
         }
         if q == 0.0 {
@@ -20400,11 +20429,20 @@ impl ContinuousDistribution for PowerLognorm {
         if q == 1.0 {
             return f64::INFINITY;
         }
-        let c = self.c;
-        let s = self.s;
-        // x = exp(−s · Φ⁻¹((1 − q)^(1/c)))
-        let inner = (1.0 - q).powf(1.0 / c);
-        (-s * standard_normal_ppf(inner)).exp()
+        self.quantile_from_log_power((-(-q).ln_1p()).ln() - self.c.ln())
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if !self.valid_shapes() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.quantile_from_log_power((-q.ln()).ln() - self.c.ln())
     }
 
     fn mean(&self) -> f64 {
@@ -20476,56 +20514,12 @@ impl ContinuousDistribution for PowerLognorm {
         )
     }
 
+    /// Maximum-likelihood shapes with location zero and scale one. Every
+    /// observation contributes to the profile likelihood, and neither shape
+    /// is restricted to a grid. A maximum attained only at the excluded
+    /// zero-shape limit is a typed error.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        validate_finite_fit_data(data, 4, "PowerLognorm")?;
-        for &x in data {
-            if x <= 0.0 {
-                return Err(FitError::UnsupportedData(format!(
-                    "PowerLognorm support is (0, infinity); got {x}"
-                )));
-            }
-        }
-
-        let qs = quantile(data, &[0.25, 0.5, 0.75]);
-        let spread = qs[2] - qs[0];
-        if !spread.is_finite() || spread <= 0.0 || qs[1] <= 0.0 {
-            return Err(FitError::NonConvergent(
-                "PowerLognorm fit needs positive non-degenerate quartiles".to_owned(),
-            ));
-        }
-
-        let mut best = None::<(f64, f64, f64)>;
-        for step in 0..=990 {
-            let c = 0.1 + 0.01 * step as f64;
-            let inner50 = 0.5_f64.powf(1.0 / c);
-            let z50 = standard_normal_ppf(inner50);
-            if !z50.is_finite() || z50.abs() < 1e-12 {
-                continue;
-            }
-            let s = -qs[1].ln() / z50;
-            if !s.is_finite() || s <= 0.0 {
-                continue;
-            }
-            let dist = Self { c, s };
-            let model_q25 = dist.ppf(0.25);
-            let model_q75 = dist.ppf(0.75);
-            if !model_q25.is_finite() || !model_q75.is_finite() {
-                continue;
-            }
-            let error =
-                ((model_q25 - qs[0]) / spread).powi(2) + ((model_q75 - qs[2]) / spread).powi(2);
-            if best.is_none_or(|(_, _, best_error)| error < best_error) {
-                best = Some((c, s, error));
-            }
-        }
-
-        if let Some((c, s, _)) = best {
-            Ok(Self { c, s })
-        } else {
-            Err(FitError::NonConvergent(
-                "PowerLognorm quantile fit did not find finite c/s".to_owned(),
-            ))
-        }
+        mle::powerlognorm_mle(data)
     }
 }
 
@@ -106217,8 +106211,11 @@ mod tests {
         let power_lognorm = PowerLognorm::new(2.0, 0.7);
         let data = [0.1, 0.25, 0.5, 0.75, 0.9].map(|q| power_lognorm.ppf(q));
         let fitted = PowerLognorm::try_fit(&data).expect("PowerLognorm fit");
+        // Independent profile-likelihood maximum for these five quantiles;
+        // the generating parameters need not maximize a finite sample's LL.
         assert!(
-            (fitted.c - 2.0).abs() <= 0.02 && (fitted.s - 0.7).abs() <= 0.02,
+            (fitted.c - 2.103_456_024_107_417_4).abs() <= 2e-6
+                && (fitted.s - 0.650_701_140_778_487_7).abs() <= 2e-6,
             "PowerLognorm fit got c={}, s={}",
             fitted.c,
             fitted.s

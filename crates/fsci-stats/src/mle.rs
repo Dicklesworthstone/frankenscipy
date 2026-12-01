@@ -832,6 +832,93 @@ pub(crate) fn pearson3_log_density(skew: f64, x: f64) -> f64 {
     }
 }
 
+/// The PowerLognorm likelihood score in log-scale coordinates. In the
+/// positive normal tail, combine the quadratic terms before rounding:
+/// z^2 + (c-1) z hazard(z) = c z^2 + (c-1) z(hazard(z)-z).
+fn powerlognorm_scale_score(logs: &[f64], c: f64, s: f64) -> (f64, f64) {
+    let contribution = |&log_x: &f64| {
+        let z = log_x / s;
+        let (quadratic, correction) = if z >= 20.0 {
+            let inverse_squared = z.recip().powi(2);
+            // Asymptotic inverse Mills ratio, with error below 3e-11 at
+            // z=20 and decreasing rapidly. Direct subtraction loses this
+            // O(1) remainder once z is large enough that z+1/z rounds to z.
+            let remainder = 1.0
+                + inverse_squared
+                    * (-2.0
+                        + inverse_squared
+                            * (10.0
+                                + inverse_squared
+                                    * (-74.0
+                                        + inverse_squared * (706.0 - 8162.0 * inverse_squared))));
+            ((c * z) * z, (c - 1.0) * remainder)
+        } else {
+            let correction = if c == 1.0 || z == 0.0 {
+                0.0
+            } else {
+                // Multiplication by a large c can rescue an underflowing
+                // normal density in the negative tail.
+                let log_magnitude = (c - 1.0).abs().ln() + z.abs().ln()
+                    - 0.5 * z * z
+                    - 0.5 * std::f64::consts::TAU.ln()
+                    - fsci_special::log_ndtr_scalar(-z);
+                (c - 1.0).signum() * z.signum() * log_magnitude.exp()
+            };
+            (z * z, correction)
+        };
+        (quadratic + correction, quadratic.abs() + correction.abs())
+    };
+    (
+        -1.0 + compensated_mean(logs.iter().map(|x| contribution(x).0), logs.len()),
+        1.0 + compensated_mean(logs.iter().map(|x| contribution(x).1), logs.len()),
+    )
+}
+
+/// Fit both PowerLognorm shapes with location zero and scale one. For a
+/// fixed s, the transformed PowerNorm sample has the exact MLE
+/// c = -1 / mean(log(Phi(-log(x)/s))); only log(s) needs numerical search.
+pub(crate) fn powerlognorm_mle(data: &[f64]) -> Result<crate::PowerLognorm, FitError> {
+    validate_shape_sample(data, 4, "PowerLognorm")?;
+    validate_positive_sample(data, "PowerLognorm")?;
+    let logs: Vec<_> = data.iter().map(|x| x.ln()).collect();
+    let largest_log = logs.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    let scaled_square_mean =
+        compensated_mean(logs.iter().map(|&x| (x / largest_log).powi(2)), logs.len());
+    let initial = largest_log * scaled_square_mean.sqrt();
+    let profile = |s: f64| {
+        let standardized: Vec<_> = logs.iter().map(|&x| x / s).collect();
+        let normal = crate::PowerNorm::try_fit(&standardized).ok()?;
+        let nll = -compensated_mean(
+            logs.iter().map(|&x| normal.logpdf(x / s) - x - s.ln()),
+            logs.len(),
+        );
+        Some((normal.c, nll))
+    };
+    let (c, s) =
+        crate::fit_positive_shape_profile(initial, "PowerLognorm", data.len(), profile, |c, s| {
+            powerlognorm_scale_score(&logs, c, s)
+        })?;
+
+    if logs.iter().all(|&x| x > 0.0) {
+        // For c,s -> 0 with c/s^2 fixed, log(X) has a Rayleigh limit.
+        // That excluded boundary can beat a finite local maximum. Compare
+        // its optimized likelihood rather than declaring a tiny positive
+        // shape to be an MLE, or rejecting every all-X>1 sample outright.
+        let boundary_nll = 1.0 + 2.0 * largest_log.ln() + scaled_square_mean.ln()
+            - std::f64::consts::LN_2
+            - compensated_mean(logs.iter().map(|x| x.ln()), logs.len())
+            + compensated_mean(logs.iter().copied(), logs.len());
+        let fitted_nll = profile(s).map_or(f64::INFINITY, |(_, nll)| nll);
+        let roundoff = 128.0 * f64::EPSILON * boundary_nll.abs().max(fitted_nll.abs()).max(1.0);
+        if !fitted_nll.is_finite() || fitted_nll >= boundary_nll - roundoff {
+            return Err(FitError::NonConvergent(
+                "PowerLognorm likelihood reaches only the excluded zero-shape limit".into(),
+            ));
+        }
+    }
+    Ok(crate::PowerLognorm { c, s })
+}
+
 /// Fixed-location, unit-scale GEV fitting in the extreme-value shape
 /// convention xi=-c_scipy. The whole sample determines the feasible support,
 /// rather than only the quartiles that initialized the former grid fit.
