@@ -17062,7 +17062,7 @@ fn csr_to_dense(a: &CsrMatrix) -> Vec<f64> {
     let data = a.data();
     for i in 0..n {
         for idx in indptr[i]..indptr[i + 1] {
-            dense[i * m + indices[idx]] = data[idx];
+            dense[i * m + indices[idx]] += data[idx];
         }
     }
     dense
@@ -17079,7 +17079,7 @@ fn csc_to_dense(a: &CscMatrix) -> Vec<f64> {
     let data = a.data();
     for j in 0..m {
         for idx in indptr[j]..indptr[j + 1] {
-            dense[indices[idx] * m + j] = data[idx];
+            dense[indices[idx] * m + j] += data[idx];
         }
     }
     dense
@@ -19859,6 +19859,52 @@ mod tests {
     use crate::ops::FormatConvertible;
 
     static SPLU_CUBIC_SPECTRAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn dense_solve_paths_sum_duplicate_coordinates() {
+        // A = [[4, 1], [0, 2]], assembled without coalescing the split pivot.
+        let shape = Shape2D::new(2, 2);
+        let a = CsrMatrix::from_components(
+            shape,
+            vec![1.0, 1.0, 3.0, 2.0],
+            vec![0, 1, 0, 1],
+            vec![0, 3, 4],
+            false,
+        )
+        .unwrap();
+        let csc = CscMatrix::from_components(
+            shape,
+            vec![1.0, 3.0, 2.0, 1.0],
+            vec![0, 0, 1, 0],
+            vec![0, 2, 4],
+            false,
+        )
+        .unwrap();
+        let rhs = [6.0, 4.0];
+        let direct = spsolve(&a, &rhs, SolveOptions::default()).unwrap();
+        let factor = splu(&csc, LuOptions::default()).unwrap();
+        assert_eq!(direct.solution, [1.0, 2.0]);
+        assert_eq!(splu_solve(&factor, &rhs).unwrap(), [1.0, 2.0]);
+    }
+
+    #[test]
+    fn sparse_expm_sums_duplicate_entries_before_exponentiation() {
+        // A^2 = 0, so exp(A) = I + A exactly.
+        let a = CsrMatrix::from_components(
+            Shape2D::new(2, 2),
+            vec![3.0, -1.0],
+            vec![1, 1],
+            vec![0, 2, 2],
+            false,
+        )
+        .unwrap();
+        let result = expm(&a, ExpmOptions::default()).unwrap();
+        for (row, expected) in result.iter().zip([[1.0, 2.0], [0.0, 1.0]]) {
+            for (value, target) in row.iter().zip(expected) {
+                assert!((value - target).abs() < 1e-12);
+            }
+        }
+    }
 
     fn splu_dirichlet_laplacian_3d(side: usize) -> CsrMatrix {
         let n = side * side * side;
