@@ -1105,15 +1105,19 @@ pub struct QzResult {
     pub bb: Vec<Vec<f64>>,
 }
 
-/// Ordering selector for `ordqz` (SciPy's `sort='lhp'` / `sort='iuc'`).
+/// Spectral regions supported by SciPy's `ordqz`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrdQzSort {
     /// Stable generalized eigenvalues first for continuous-time systems:
     /// λ = α/β with λ < 0.
     LeftHalfPlane,
+    /// Finite eigenvalues with positive real part (`rhp`).
+    RightHalfPlane,
     /// Stable generalized eigenvalues first for discrete-time systems:
     /// λ = α/β with |λ| < 1.
     InsideUnitCircle,
+    /// Eigenvalues of modulus greater than one, including infinity (`ouc`).
+    OutsideUnitCircle,
 }
 
 /// Result of polar decomposition: A = U * P.
@@ -11953,36 +11957,28 @@ pub fn qz(a: &[Vec<f64>], b: &[Vec<f64>], options: DecompOptions) -> Result<QzRe
 /// still returns ratios [0.25, 2.0, -3.0] and we returned [2.0, 0.25, -3.0]
 /// (frankenscipy-i8gy5).
 ///
-/// `beta == 0.0` is the incumbent's own predicate — `_lhp`, `_rhp`, `_iuc` and
-/// `_ouc` in scipy/linalg/_decomp_qz.py each compute `nonzero = (y != 0)`, mark
-/// those entries unselected, and form the ratio only for the rest. It is also
-/// the honest one: β = 0 is an infinite eigenvalue, genuinely neither inside the
-/// unit circle nor in the left half plane, while any nonzero β yields a finite
-/// ratio that decides its own membership without help from a threshold.
+/// Infinity belongs only to the exterior of the unit circle. The indeterminate
+/// pair (0, 0) belongs to none of the four regions.
+#[cfg(test)]
 fn ordqz_selected(alpha: f64, beta: f64, sort: OrdQzSort) -> bool {
-    if !alpha.is_finite() || !beta.is_finite() || beta == 0.0 {
-        return false;
-    }
-    let lambda = alpha / beta;
-    match sort {
-        OrdQzSort::LeftHalfPlane => lambda < 0.0,
-        OrdQzSort::InsideUnitCircle => lambda.abs() < 1.0,
-    }
+    ordqz_block_selected(alpha, 0.0, beta, sort)
 }
 
-/// [`ordqz_selected`] for a block's eigenvalue `(alpha_re + i·alpha_im)/beta`; for a complex
-/// pair SciPy's `_lhp` tests the real part and `_iuc` the modulus.
+/// Classify in homogeneous coordinates so an overflowing or underflowing
+/// quotient cannot change a finite eigenvalue's half-plane.
 fn ordqz_block_selected(alpha_re: f64, alpha_im: f64, beta: f64, sort: OrdQzSort) -> bool {
-    if alpha_im == 0.0 {
-        return ordqz_selected(alpha_re, beta, sort);
-    }
-    if !alpha_re.is_finite() || !alpha_im.is_finite() || !beta.is_finite() || beta == 0.0 {
+    if !alpha_re.is_finite() || !alpha_im.is_finite() || !beta.is_finite() {
         return false;
     }
-    let (re, im) = (alpha_re / beta, alpha_im / beta);
     match sort {
-        OrdQzSort::LeftHalfPlane => re < 0.0,
-        OrdQzSort::InsideUnitCircle => re.hypot(im) < 1.0,
+        OrdQzSort::LeftHalfPlane => {
+            alpha_re != 0.0 && beta != 0.0 && alpha_re.is_sign_negative() != beta.is_sign_negative()
+        }
+        OrdQzSort::RightHalfPlane => {
+            alpha_re != 0.0 && beta != 0.0 && alpha_re.is_sign_negative() == beta.is_sign_negative()
+        }
+        OrdQzSort::InsideUnitCircle => alpha_re.hypot(alpha_im) < beta.abs(),
+        OrdQzSort::OutsideUnitCircle => alpha_re.hypot(alpha_im) > beta.abs(),
     }
 }
 
@@ -12004,16 +12000,35 @@ pub fn ordqz(
     sort: OrdQzSort,
     options: DecompOptions,
 ) -> Result<QzResult, LinalgError> {
+    ordqz_by(
+        a,
+        b,
+        |re, im, beta| ordqz_block_selected(re, im, beta, sort),
+        options,
+    )
+}
+
+/// Reorder a real QZ decomposition with a custom spectral selection rule.
+///
+/// The predicate receives `(alpha_re, alpha_im, beta)`, representing
+/// `(alpha_re + i alpha_im) / beta`. It is called once per real Schur block
+/// before reordering. A non-real conjugate pair is represented by its member
+/// with positive imaginary part and is moved as one block. A zero denominator
+/// represents an infinite or indeterminate eigenvalue.
+pub fn ordqz_by(
+    a: &[Vec<f64>],
+    b: &[Vec<f64>],
+    select: impl Fn(f64, f64, f64) -> bool,
+    options: DecompOptions,
+) -> Result<QzResult, LinalgError> {
     let QzResult {
         mut q,
         mut z,
         mut aa,
         mut bb,
     } = qz(a, b, options)?;
-    generalized_schur::reorder_selected_first(&mut aa, &mut bb, &mut q, &mut z, |re, im, beta| {
-        ordqz_block_selected(re, im, beta, sort)
-    })
-    .map_err(|detail| LinalgError::ConvergenceFailure { detail })?;
+    generalized_schur::reorder_selected_first(&mut aa, &mut bb, &mut q, &mut z, select)
+        .map_err(|detail| LinalgError::ConvergenceFailure { detail })?;
     Ok(QzResult { q, z, aa, bb })
 }
 
@@ -42867,6 +42882,61 @@ mod tests {
                 "at 2^-{exponent} the unstable ratios must follow; got {ratios:?}"
             );
         }
+    }
+
+    #[test]
+    fn ordqz_custom_band_moves_a_complex_pair_together() {
+        let a = [
+            vec![4.0, 0.0, 0.0],
+            vec![0.0, 0.0, -2.0],
+            vec![0.0, 2.0, 0.0],
+        ];
+        let b = [
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 1.0],
+        ];
+        let calls = std::cell::Cell::new(0);
+        let result = ordqz_by(
+            &a,
+            &b,
+            |re, im, beta| {
+                calls.set(calls.get() + 1);
+                let modulus = re.hypot(im);
+                modulus > beta.abs() && modulus < 3.0 * beta.abs()
+            },
+            DecompOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_ne!(result.aa[1][0], 0.0);
+        assert!((result.aa[2][2] / result.bb[2][2] - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ordqz_named_regions_respect_boundaries_and_infinity() {
+        use OrdQzSort::{InsideUnitCircle, LeftHalfPlane, OutsideUnitCircle, RightHalfPlane};
+        for region in [
+            LeftHalfPlane,
+            RightHalfPlane,
+            InsideUnitCircle,
+            OutsideUnitCircle,
+        ] {
+            assert!(!ordqz_block_selected(0.0, 0.0, 0.0, region));
+            assert_eq!(
+                ordqz_block_selected(2.0, 0.0, 0.0, region),
+                region == OutsideUnitCircle
+            );
+        }
+        for region in [InsideUnitCircle, OutsideUnitCircle] {
+            assert!(!ordqz_block_selected(0.0, 2.0, 2.0, region));
+        }
+        assert!(ordqz_block_selected(
+            -f64::MIN_POSITIVE,
+            0.0,
+            -f64::MAX,
+            RightHalfPlane
+        ));
     }
 
     /// Negative cases for frankenscipy-i8gy5.

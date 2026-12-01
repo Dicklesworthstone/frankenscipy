@@ -71,7 +71,9 @@ struct Answer {
     case_id: String,
     eigenvalues: Vec<Eig>,
     lhp_selected: usize,
+    rhp_selected: usize,
     iuc_selected: usize,
+    ouc_selected: usize,
     complex_pairs: usize,
 }
 
@@ -280,11 +282,12 @@ fn multiset_distance(fsci: &[Eig], scipy: &[Eig], metric: fn(&Eig, &Eig) -> f64)
 }
 
 fn selected(eig: &Eig, sort: OrdQzSort) -> bool {
-    eig.re.is_finite()
-        && match sort {
-            OrdQzSort::LeftHalfPlane => eig.re < 0.0,
-            OrdQzSort::InsideUnitCircle => eig.re.hypot(eig.im) < 1.0,
-        }
+    match sort {
+        OrdQzSort::LeftHalfPlane => eig.re.is_finite() && eig.re < 0.0,
+        OrdQzSort::RightHalfPlane => eig.re.is_finite() && eig.re > 0.0,
+        OrdQzSort::InsideUnitCircle => eig.re.hypot(eig.im) < 1.0,
+        OrdQzSort::OutsideUnitCircle => eig.re.hypot(eig.im) > 1.0,
+    }
 }
 
 /// Checks one decomposition; returns (failure reasons, fsci eigenvalues in block order).
@@ -346,18 +349,23 @@ for p in json.load(sys.stdin):
         re, im = (float("inf"), 0.0) if beta == 0 else (float((alpha / beta).real), float((alpha / beta).imag))
         eigs.append({"re": re if np.isfinite(re) else 1e308, "im": im, "beta_rel": float(abs(beta) / b_norm)})
     selected = {}
-    for sort in ("lhp", "iuc"):
+    for sort in ("lhp", "rhp", "iuc", "ouc"):
         AA, BB, alpha, beta, Q, Z = ordqz(A, B, sort=sort, output="real")
         nz = beta != 0
         lam = np.where(nz, alpha / np.where(nz, beta, 1), np.inf)
         if sort == "lhp":
             sel = nz & (np.real(lam) < 0)
-        else:
+        elif sort == "rhp":
+            sel = nz & (np.real(lam) > 0)
+        elif sort == "iuc":
             sel = nz & (np.abs(lam) < 1)
+        else:
+            sel = np.abs(alpha) > np.abs(beta)
         selected[sort] = int(np.sum(sel))
     out.append({
         "case_id": p["case_id"], "eigenvalues": eigs,
         "lhp_selected": selected["lhp"], "iuc_selected": selected["iuc"],
+        "rhp_selected": selected["rhp"], "ouc_selected": selected["ouc"],
         "complex_pairs": int(sum(1 for e in eigs if e["im"] > 0)),
     })
 print(json.dumps(out))
@@ -415,10 +423,11 @@ fn diff_linalg_qz_ordqz() {
     let options = DecompOptions::default();
     let mut compared = 0;
     let mut failures = Vec::new();
-    let mut ledger = CompareLedger::new("diff_linalg_qz_ordqz", &["qz", "ordqz_lhp", "ordqz_iuc"]);
+    let arms = ["qz", "ordqz_lhp", "ordqz_rhp", "ordqz_iuc", "ordqz_ouc"];
+    let mut ledger = CompareLedger::new("diff_linalg_qz_ordqz", &arms);
     for (pencil, answer) in pencils.iter().zip(&answers) {
         assert_eq!(pencil.case_id, answer.case_id);
-        compared += 3;
+        compared += arms.len();
         let (metric, bound): (fn(&Eig, &Eig) -> f64, f64) = if pencil.chordal {
             (chordal, EIGENVALUE_CHORDAL_TOL)
         } else {
@@ -464,6 +473,18 @@ fn diff_linalg_qz_ordqz() {
                 "iuc",
                 "ordqz_iuc",
                 answer.iuc_selected,
+            ),
+            (
+                OrdQzSort::RightHalfPlane,
+                "rhp",
+                "ordqz_rhp",
+                answer.rhp_selected,
+            ),
+            (
+                OrdQzSort::OutsideUnitCircle,
+                "ouc",
+                "ordqz_ouc",
+                answer.ouc_selected,
             ),
         ] {
             let result = match ordqz(&pencil.a, &pencil.b, sort, options) {
@@ -512,7 +533,7 @@ fn diff_linalg_qz_ordqz() {
             .any(|a| a.eigenvalues.iter().any(Eig::infinite)),
         "no pencil has an infinite eigenvalue"
     );
-    assert_eq!(compared, 3 * pencils.len());
+    assert_eq!(compared, arms.len() * pencils.len());
     assert!(failures.is_empty(), "qz/ordqz disagree: {failures:#?}");
     ledger.finish(pencils.len());
 }

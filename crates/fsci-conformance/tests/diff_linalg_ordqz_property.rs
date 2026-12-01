@@ -149,7 +149,7 @@ fn block_selected(
 ) -> bool {
     let (re, modulus) = if size == 1 {
         if bb[start][start] == 0.0 {
-            return false;
+            return aa[start][start] != 0.0 && sort == OrdQzSort::OutsideUnitCircle;
         }
         let lambda = aa[start][start] / bb[start][start];
         (lambda, lambda.abs())
@@ -161,7 +161,9 @@ fn block_selected(
     };
     match sort {
         OrdQzSort::LeftHalfPlane => re < 0.0,
+        OrdQzSort::RightHalfPlane => re > 0.0,
         OrdQzSort::InsideUnitCircle => modulus < 1.0,
+        OrdQzSort::OutsideUnitCircle => modulus > 1.0,
     }
 }
 
@@ -323,7 +325,9 @@ fn diff_linalg_ordqz_property() -> Result<(), String> {
 
     let sorts = [
         (OrdQzSort::LeftHalfPlane, "lhp"),
+        (OrdQzSort::RightHalfPlane, "rhp"),
         (OrdQzSort::InsideUnitCircle, "iuc"),
+        (OrdQzSort::OutsideUnitCircle, "ouc"),
     ];
     let mut ledger = CompareLedger::new("diff_linalg_ordqz_property", &ARMS);
 
@@ -411,7 +415,7 @@ fn diff_linalg_ordqz_property() -> Result<(), String> {
 
     assert_eq!(
         diffs.len(),
-        2 * probes.len(),
+        sorts.len() * probes.len(),
         "every probe and sort must be compared"
     );
     assert!(

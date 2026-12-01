@@ -46,7 +46,7 @@ pub fn solve_continuous_are_generalized(
     s: Option<&[Vec<f64>]>,
     options: DecompOptions,
 ) -> Result<Vec<Vec<f64>>, LinalgError> {
-    solve_generalized(a, b, q, r, e, s, OrdQzSort::LeftHalfPlane, options)
+    solve_generalized(a, b, q, r, e, s, TimeDomain::Continuous, options)
 }
 
 /// Solve a generalized discrete-time algebraic Riccati equation.
@@ -80,7 +80,7 @@ pub fn solve_discrete_are_generalized(
     s: Option<&[Vec<f64>]>,
     options: DecompOptions,
 ) -> Result<Vec<Vec<f64>>, LinalgError> {
-    solve_generalized(a, b, q, r, e, s, OrdQzSort::InsideUnitCircle, options)
+    solve_generalized(a, b, q, r, e, s, TimeDomain::Discrete, options)
 }
 
 /// Test symmetry in normalized coordinates, so finite costs of very large or
@@ -138,6 +138,21 @@ struct RiccatiProblem {
     s: DMatrix<f64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeDomain {
+    Continuous,
+    Discrete,
+}
+
+impl TimeDomain {
+    fn stable_region(self) -> OrdQzSort {
+        match self {
+            Self::Continuous => OrdQzSort::LeftHalfPlane,
+            Self::Discrete => OrdQzSort::InsideUnitCircle,
+        }
+    }
+}
+
 fn solve_generalized(
     a: &[Vec<f64>],
     b: &[Vec<f64>],
@@ -145,7 +160,7 @@ fn solve_generalized(
     r: &[Vec<f64>],
     e: Option<&[Vec<f64>]>,
     s: Option<&[Vec<f64>]>,
-    sort: OrdQzSort,
+    domain: TimeDomain,
     options: DecompOptions,
 ) -> Result<Vec<Vec<f64>>, LinalgError> {
     let (n, columns) = matrix_shape(a)?;
@@ -200,26 +215,26 @@ fn solve_generalized(
     validate_symmetry(&problem.q, "Q")?;
     validate_symmetry(&problem.r, "R")?;
     validate_nonsingular(&problem.e, options)?;
-    if sort == OrdQzSort::LeftHalfPlane {
+    if domain == TimeDomain::Continuous {
         validate_nonsingular(&problem.r, options)?;
     }
     if e.is_none() && s.is_none() {
-        return match sort {
-            OrdQzSort::LeftHalfPlane => solve_continuous_are(a, b, q, r, options),
-            OrdQzSort::InsideUnitCircle => solve_discrete_are(a, b, q, r, options),
+        return match domain {
+            TimeDomain::Continuous => solve_continuous_are(a, b, q, r, options),
+            TimeDomain::Discrete => solve_discrete_are(a, b, q, r, options),
         };
     }
-    let x = problem.stable_subspace(sort, options)?;
+    let x = problem.stable_subspace(domain, options)?;
     let x = &x * 0.5 + x.transpose() * 0.5;
-    if !problem.stabilizes(&x, sort, options)? {
+    if !problem.stabilizes(&x, domain, options)? {
         return Err(LinalgError::ConvergenceFailure {
             detail: "failed to find a finite stabilizing generalized Riccati solution".into(),
         });
     }
     emit_trace(LinalgTrace {
-        operation: match sort {
-            OrdQzSort::LeftHalfPlane => "solve_continuous_are_generalized",
-            OrdQzSort::InsideUnitCircle => "solve_discrete_are_generalized",
+        operation: match domain {
+            TimeDomain::Continuous => "solve_continuous_are_generalized",
+            TimeDomain::Discrete => "solve_discrete_are_generalized",
         },
         matrix_size: (n, n),
         mode: options.mode,
@@ -233,7 +248,7 @@ fn solve_generalized(
 impl RiccatiProblem {
     fn stable_subspace(
         &self,
-        sort: OrdQzSort,
+        domain: TimeDomain,
         options: DecompOptions,
     ) -> Result<DMatrix<f64>, LinalgError> {
         let (n, m) = self.b.shape();
@@ -247,14 +262,14 @@ impl RiccatiProblem {
         h.view_mut((2 * n, 0), (m, n))
             .copy_from(&self.s.transpose());
         j.view_mut((0, 0), (n, n)).copy_from(&self.e);
-        match sort {
-            OrdQzSort::InsideUnitCircle => {
+        match domain {
+            TimeDomain::Discrete => {
                 h.view_mut((n, n), (n, n)).copy_from(&self.e.transpose());
                 j.view_mut((n, n), (n, n)).copy_from(&self.a.transpose());
                 j.view_mut((2 * n, n), (m, n))
                     .copy_from(&(-self.b.transpose()));
             }
-            OrdQzSort::LeftHalfPlane => {
+            TimeDomain::Continuous => {
                 h.view_mut((n, n), (n, n)).copy_from(&(-self.a.transpose()));
                 h.view_mut((2 * n, n), (m, n))
                     .copy_from(&self.b.transpose());
@@ -271,6 +286,7 @@ impl RiccatiProblem {
         }
         let h = rows_from_dmatrix(&h.rows(m, 2 * n).into_owned());
         let j = rows_from_dmatrix(&j.rows(m, 2 * n).into_owned());
+        let sort = domain.stable_region();
         let ordered = ordqz(&h, &j, sort, options)?;
         let stable_dim = generalized_schur::diagonal_blocks(&ordered.aa)
             .into_iter()
@@ -314,16 +330,16 @@ impl RiccatiProblem {
     fn stabilizes(
         &self,
         x: &DMatrix<f64>,
-        sort: OrdQzSort,
+        domain: TimeDomain,
         options: DecompOptions,
     ) -> Result<bool, LinalgError> {
         if !x.iter().all(|value| value.is_finite()) {
             return Ok(false);
         }
         let btx = self.b.transpose() * x;
-        let (gain_matrix, gain_rhs) = match sort {
-            OrdQzSort::LeftHalfPlane => (self.r.clone(), &btx * &self.e + self.s.transpose()),
-            OrdQzSort::InsideUnitCircle => (
+        let (gain_matrix, gain_rhs) = match domain {
+            TimeDomain::Continuous => (self.r.clone(), &btx * &self.e + self.s.transpose()),
+            TimeDomain::Discrete => (
                 &self.r + &btx * &self.b,
                 &btx * &self.a + self.s.transpose(),
             ),
@@ -332,12 +348,12 @@ impl RiccatiProblem {
             return Ok(false);
         };
         let closed_loop = &self.a - &self.b * &gain;
-        let (left, right) = match sort {
-            OrdQzSort::LeftHalfPlane => (
+        let (left, right) = match domain {
+            TimeDomain::Continuous => (
                 self.e.transpose() * x * &self.a,
                 self.a.transpose() * x * &self.e,
             ),
-            OrdQzSort::InsideUnitCircle => (
+            TimeDomain::Discrete => (
                 self.a.transpose() * x * &self.a,
                 -(self.e.transpose() * x * &self.e),
             ),
@@ -375,7 +391,7 @@ impl RiccatiProblem {
             .all(|(i, len)| {
                 let (re, im, beta) =
                     generalized_schur::block_eigenvalue(&poles.aa, &poles.bb, i, len);
-                ordqz_block_selected(re, im, beta, sort)
+                ordqz_block_selected(re, im, beta, domain.stable_region())
             }))
     }
 }

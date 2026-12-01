@@ -612,19 +612,32 @@ fn swap_adjacent_blocks(fx: &mut Factors<'_>, k: usize, p: usize, q: usize) -> R
             reflect_cols(&mut w, c, &v, 0..m);
         }
     }
-    // V from the QR of T·W, so Vᵀ·T·W is upper triangular.
-    let mut tw: Mat = (0..m)
+    // For a real eigenvector beta·S·w = alpha·T·w. Use the larger image for
+    // the leading left vector: T·w can vanish for an infinite eigenvalue or
+    // lose accuracy for a large finite eigenvalue. The remaining columns
+    // come from T·W to triangularize the trailing T block.
+    let moving_infinite = q == 1 && t_sub[p][p] == 0.0;
+    let use_s_vector = q == 1 && s_sub[p][p].abs() >= t_sub[p][p].abs();
+    let displaced_infinite = p == 1 && t_sub[0][0] == 0.0;
+    let mut left_basis: Mat = (0..m)
         .map(|i| {
             (0..m)
-                .map(|j| (0..m).map(|l| t_sub[i][l] * w[l][j]).sum())
+                .map(|j| {
+                    let matrix = if use_s_vector && j == 0 {
+                        &s_sub
+                    } else {
+                        &t_sub
+                    };
+                    (0..m).map(|l| matrix[i][l] * w[l][j]).sum()
+                })
                 .collect()
         })
         .collect();
     let mut v_acc = identity(m);
     for c in 0..m.saturating_sub(1) {
-        let x: Vec<f64> = (c..m).map(|i| tw[i][c]).collect();
+        let x: Vec<f64> = (c..m).map(|i| left_basis[i][c]).collect();
         if let Some(v) = householder_first(&x) {
-            reflect_rows(&mut tw, c, &v, 0..m);
+            reflect_rows(&mut left_basis, c, &v, 0..m);
             reflect_cols(&mut v_acc, c, &v, 0..m);
         }
     }
@@ -677,6 +690,14 @@ fn swap_adjacent_blocks(fx: &mut Factors<'_>, k: usize, p: usize, q: usize) -> R
             }
         }
     }
+    // An exactly infinite eigenvalue must keep beta = 0 when the factors are
+    // rounded. Include the discarded roundoff in the same backward-error test.
+    if moving_infinite {
+        residual = nan_max(residual, fx.t[k][k].abs());
+    }
+    if displaced_infinite {
+        residual = nan_max(residual, fx.t[k + q][k + q].abs());
+    }
     if residual.is_nan() || residual > 1e3 * f64::EPSILON * scale.max(f64::MIN_POSITIVE) {
         return Err(format!(
             "ordqz: swapping the blocks at {k} is too ill-conditioned (residual {residual:e})"
@@ -689,6 +710,12 @@ fn swap_adjacent_blocks(fx: &mut Factors<'_>, k: usize, p: usize, q: usize) -> R
                 fx.h[k + i][k + j] = 0.0;
             }
         }
+    }
+    if moving_infinite {
+        fx.t[k][k] = 0.0;
+    }
+    if displaced_infinite {
+        fx.t[k + q][k + q] = 0.0;
     }
     if q == 2 {
         standardize_2x2(fx, k);
@@ -848,6 +875,37 @@ mod tests {
         for (a, b) in pencils() {
             let (s, t, q, z) = real_qz(&a, &b).expect("qz converges");
             assert_generalized_schur(&a, &b, &s, &t, &q, &z);
+        }
+    }
+
+    #[test]
+    fn infinite_eigenvalue_swaps_across_real_and_complex_blocks() {
+        // A finite conjugate pair, a finite negative root, and an infinite root.
+        // Upper couplings give the infinite root a non-coordinate right vector.
+        let a = vec![
+            vec![0.5, -1.25, 0.25, 0.1],
+            vec![1.25, 0.5, 0.3, 0.2],
+            vec![0.0, 0.0, -2.0, 0.4],
+            vec![0.0, 0.0, 0.0, 3.0],
+        ];
+        let b = vec![
+            vec![1.0, 0.0, 0.2, 0.3],
+            vec![0.0, 1.0, 0.1, -0.1],
+            vec![0.0, 0.0, 1.0, 0.4],
+            vec![0.0, 0.0, 0.0, 0.0],
+        ];
+        let (mut s, mut t, mut q, mut z) = real_qz(&a, &b).unwrap();
+        for select_infinite in [true, false] {
+            reorder_selected_first(&mut s, &mut t, &mut q, &mut z, |_, _, beta| {
+                (beta == 0.0) == select_infinite
+            })
+            .unwrap();
+            assert_generalized_schur(&a, &b, &s, &t, &q, &z);
+            let slot = if select_infinite { 0 } else { 3 };
+            assert!(s[slot][slot] != 0.0);
+            for (i, row) in t.iter().enumerate() {
+                assert_eq!(row[i] == 0.0, i == slot, "T = {t:?}");
+            }
         }
     }
 
