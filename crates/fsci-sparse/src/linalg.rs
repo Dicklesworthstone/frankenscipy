@@ -6883,35 +6883,51 @@ fn canonical_csc_columns(a: &CscMatrix) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
     if meta.sorted_indices && meta.deduplicated {
         return (a.indptr().to_vec(), a.indices().to_vec(), a.data().to_vec());
     }
-    let n = a.shape().cols;
-    let mut colptr = Vec::with_capacity(n + 1);
-    let mut rowind = Vec::with_capacity(a.nnz());
-    let mut values = Vec::with_capacity(a.nnz());
-    let mut entries: Vec<(usize, f64)> = Vec::new();
-    colptr.push(0);
-    for col in 0..n {
-        let range = a.indptr()[col]..a.indptr()[col + 1];
+    coalesce_compressed(a.indptr(), a.indices(), a.data())
+}
+
+/// Stably group equal indices within each row (CSR) or column (CSC).
+/// Preserve explicit zeros, including cancellations that sum exactly to zero.
+fn coalesce_compressed(
+    indptr: &[usize],
+    indices: &[usize],
+    data: &[f64],
+) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    let mut pointers = Vec::with_capacity(indptr.len());
+    let mut inner = Vec::with_capacity(indices.len());
+    let mut values = Vec::with_capacity(data.len());
+    let mut entries = Vec::new();
+    pointers.push(0);
+    for bounds in indptr.windows(2) {
+        let range = bounds[0]..bounds[1];
         entries.clear();
-        entries.extend(
-            a.indices()[range.clone()]
-                .iter()
-                .copied()
-                .zip(a.data()[range].iter().copied()),
-        );
-        entries.sort_by_key(|&(row, _)| row);
-        for &(row, value) in &entries {
-            if rowind.len() > colptr[col] && rowind.last() == Some(&row) {
-                if let Some(last) = values.last_mut() {
-                    *last += value;
-                }
-            } else {
-                rowind.push(row);
-                values.push(value);
+        entries.extend(indices[range.clone()].iter().copied().zip(&data[range]));
+        entries.sort_by_key(|&(index, _)| index);
+        let mut run = entries.iter().copied().peekable();
+        while let Some((index, &first)) = run.next() {
+            let mut sum = first;
+            while let Some((_, &value)) = run.next_if(|&(next, _)| next == index) {
+                sum += value;
             }
+            inner.push(index);
+            values.push(sum);
         }
-        colptr.push(rowind.len());
+        pointers.push(inner.len());
     }
-    (colptr, rowind, values)
+    (pointers, inner, values)
+}
+
+fn summed_csr(a: &CsrMatrix) -> std::borrow::Cow<'_, CsrMatrix> {
+    if a.canonical_meta().deduplicated {
+        return std::borrow::Cow::Borrowed(a);
+    }
+    let (indptr, indices, data) = coalesce_compressed(a.indptr(), a.indices(), a.data());
+    std::borrow::Cow::Owned(CsrMatrix::from_components_trusted_canonical(
+        a.shape(),
+        data,
+        indices,
+        indptr,
+    ))
 }
 
 /// Row lists of the pattern whose column lists are `colptr`/`rowind` (square, order `n`).
@@ -18210,6 +18226,7 @@ fn augment(graph: &CsrMatrix, row: usize, match_col: &mut [usize], visited: &mut
 ///
 /// Matches `scipy.sparse.linalg.norm` for every ord listed above.
 pub fn sparse_norm(a: &CsrMatrix, kind: &str) -> SparseResult<f64> {
+    let a = &*summed_csr(a);
     let n = a.shape().rows;
     match kind {
         "fro" | "frobenius" => Ok(a.data().iter().map(|&v| v * v).sum::<f64>().sqrt()),
@@ -18367,16 +18384,7 @@ pub fn sparse_norm(a: &CsrMatrix, kind: &str) -> SparseResult<f64> {
 pub fn sparse_diagonal(a: &CsrMatrix) -> Vec<f64> {
     let n = a.shape().rows.min(a.shape().cols);
     let mut diag = vec![0.0; n];
-    let read = |i: usize| {
-        let start = a.indptr()[i];
-        let end = a.indptr()[i + 1];
-        for idx in start..end {
-            if a.indices()[idx] == i {
-                return a.data()[idx];
-            }
-        }
-        0.0
-    };
+    let read = |i: usize| a.get(i, i).expect("diagonal coordinate is in bounds");
     if SPARSE_ROW_MINMAX_FORCE_SERIAL.load(std::sync::atomic::Ordering::Relaxed) || n < 512 {
         for (i, d) in diag.iter_mut().enumerate() {
             *d = read(i);
@@ -18447,7 +18455,7 @@ pub fn sparse_transpose(a: &CsrMatrix) -> CsrMatrix {
 /// This includes explicitly stored zeros, matching `scipy.sparse.csr_matrix.nnz`.
 /// Use [`sparse_count_nonzero`] for the NUMERICAL count, which is SciPy's
 /// `.count_nonzero()`. The two differ exactly when the matrix holds an explicit
-/// zero, and conflating them is frankenscipy-sg4qi:
+/// zero or duplicate coordinates, as illustrated for frankenscipy-sg4qi:
 ///
 /// ```text
 /// scipy 1.17.1, csr_matrix(data=[0.0, 0.0, 3.0], indices=[0,1,2], indptr=[0,1,2,3])
@@ -18945,6 +18953,8 @@ pub fn sparse_add(a: &CsrMatrix, b: &CsrMatrix) -> CsrMatrix {
 
 /// Compute the Frobenius inner product of two sparse matrices: <A, B> = Σ A_ij * B_ij.
 pub fn sparse_frobenius_inner(a: &CsrMatrix, b: &CsrMatrix) -> f64 {
+    let a = &*summed_csr(a);
+    let b = &*summed_csr(b);
     let n = a.shape().rows;
     let mut sum = 0.0;
 
@@ -18973,6 +18983,7 @@ pub fn sparse_frobenius_inner(a: &CsrMatrix, b: &CsrMatrix) -> f64 {
 
 /// Check if a sparse matrix is symmetric.
 pub fn sparse_is_symmetric(a: &CsrMatrix, tol: f64) -> bool {
+    let a = &*summed_csr(a);
     let n = a.shape().rows;
     if n != a.shape().cols {
         return false;
@@ -19615,12 +19626,12 @@ where
 
 /// Compute the absolute value of all entries in a CSR matrix.
 pub fn sparse_abs(a: &CsrMatrix) -> CsrMatrix {
-    sparse_map(a, |v| v.abs())
+    sparse_map(&summed_csr(a), |v| v.abs())
 }
 
 /// Compute the element-wise power of a CSR matrix.
 pub fn sparse_power(a: &CsrMatrix, p: f64) -> CsrMatrix {
-    sparse_map(a, |v| v.powf(p))
+    sparse_map(&summed_csr(a), |v| v.powf(p))
 }
 
 /// Compute the sum of all elements in a CSR matrix.
@@ -19679,6 +19690,7 @@ fn csr_row_has_implicit_zero(a: &CsrMatrix, row: usize) -> bool {
 
 /// Compute the row-wise maximum of a CSR matrix.
 pub fn sparse_row_max(a: &CsrMatrix) -> Vec<f64> {
+    let a = &*summed_csr(a);
     let n = a.shape().rows;
     let row_max = |i: usize| {
         let start = a.indptr()[i];
@@ -19722,6 +19734,7 @@ pub fn sparse_row_max(a: &CsrMatrix) -> Vec<f64> {
 
 /// Compute the row-wise minimum of a CSR matrix.
 pub fn sparse_row_min(a: &CsrMatrix) -> Vec<f64> {
+    let a = &*summed_csr(a);
     let n = a.shape().rows;
     (0..n)
         .map(|i| {
@@ -19859,6 +19872,41 @@ mod tests {
     use crate::ops::FormatConvertible;
 
     static SPLU_CUBIC_SPECTRAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn reductions_use_logical_csr_entries_after_duplicate_cancellation() {
+        let a = CsrMatrix::from_components(
+            Shape2D::new(3, 3),
+            vec![7.0, -3.0, -3.0, 2.0, -1.0, 9.0, -9.0, -3.0],
+            vec![0, 1, 0, 1, 0, 1, 1, 2],
+            vec![0, 4, 7, 8],
+            false,
+        )
+        .unwrap();
+        // [[4, -1, 0], [-1, 0, 0], [0, 0, -3]].
+        assert_eq!(sparse_nnz(&a), 8);
+        assert_eq!(sparse_count_nonzero(&a), 4);
+        assert_eq!(sparse_diagonal(&a), [4.0, 0.0, -3.0]);
+        assert_eq!(sparse_trace(&a), 1.0);
+        assert_eq!(sparse_row_max(&a), [4.0, 0.0, 0.0]);
+        assert_eq!(sparse_row_min(&a), [-1.0, -1.0, -3.0]);
+        assert_eq!(sparse_frobenius_inner(&a, &a), 27.0);
+        assert!(sparse_is_symmetric(&a, 0.0));
+        for (kind, expected) in [
+            ("1", 5.0),
+            ("inf", 5.0),
+            ("-1", 1.0),
+            ("-inf", 1.0),
+            ("fro", 27.0_f64.sqrt()),
+        ] {
+            assert_eq!(sparse_norm(&a, kind).unwrap(), expected);
+        }
+        assert_eq!(sparse_abs(&a).matvec(&[1.0; 3]).unwrap(), [5.0, 1.0, 3.0]);
+        assert_eq!(
+            sparse_power(&a, 2.0).matvec(&[1.0; 3]).unwrap(),
+            [17.0, 1.0, 9.0]
+        );
+    }
 
     #[test]
     fn dense_solve_paths_sum_duplicate_coordinates() {
@@ -49174,9 +49222,10 @@ pub static SPLU_PERIODIC_CUBOID_SPECTRAL_FACTOR_HITS: std::sync::atomic::AtomicU
 pub static SPLU_PERIODIC_CUBOID_SPECTRAL_SOLVE_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Count numerically nonzero stored entries, excluding explicitly stored zeros.
+/// Count numerically nonzero coordinates after summing duplicate entries.
 #[must_use]
 pub fn sparse_count_nonzero(a: &CsrMatrix) -> usize {
+    let a = &*summed_csr(a);
     let force_serial = SPARSE_COUNT_NONZERO_FORCE_SERIAL.load(std::sync::atomic::Ordering::Relaxed);
     if force_serial || a.data().len() < 65_536 {
         return a.data().iter().filter(|&&value| value != 0.0).count();
