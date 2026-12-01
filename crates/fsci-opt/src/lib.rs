@@ -2571,7 +2571,7 @@ where
     let scored = |x: &[f64]| {
         let mut violations = Vec::new();
         for (index, constraint) in prepared.iter().enumerate() {
-            let values = constraint.values(x);
+            let values = constraint.values(x)?;
             let expected = constraint.bounds().map(|(lower, _)| lower.len());
             {
                 let mut dimensions = dimensions.borrow_mut();
@@ -2636,22 +2636,18 @@ where
 enum DeConstraint<'a> {
     Residual {
         kind: ConstraintType,
-        fun: &'a (dyn Fn(&[f64]) -> Vec<f64> + Send + Sync),
+        fun: &'a (dyn Fn(&[f64]) -> Result<Vec<f64>, OptError> + Send + Sync),
     },
     Linear(&'a LinearConstraint),
     Nonlinear(&'a NonlinearConstraint),
 }
 
 impl DeConstraint<'_> {
-    fn values(&self, x: &[f64]) -> Vec<f64> {
+    fn values(&self, x: &[f64]) -> Result<Vec<f64>, OptError> {
         match self {
             Self::Residual { fun, .. } => fun(x),
-            Self::Linear(constraint) => constraint
-                .a
-                .iter()
-                .map(|row| row.iter().zip(x).map(|(a, x)| a * x).sum())
-                .collect(),
-            Self::Nonlinear(constraint) => (constraint.fun)(x),
+            Self::Linear(constraint) => constraint.evaluate(x),
+            Self::Nonlinear(constraint) => constraint.evaluate(x),
         }
     }
 
@@ -2832,7 +2828,8 @@ where
 /// General constraints are handled by the local solver. The returned objective
 /// and maximum constraint violation belong to the reported local minimum.
 /// An error starting the initial fit is returned. After initialization, a trial
-/// that fails to produce a local result is rejected. Objective evaluations
+/// with a numerical local-solver failure is rejected; malformed constraints
+/// and errors returned by a constraint model terminate the search. Objective evaluations
 /// include these rejected attempts. Derivative counts sum the counts reported
 /// by the local solver when it returns a result. An explicit local `tol` takes
 /// precedence over [`BasinhoppingOptions::minimizer_tol`].
@@ -2911,8 +2908,15 @@ where
             detail: format!("basinhopping: local method {method:?} cannot enforce box bounds"),
         });
     }
+    let constraint_error = std::sync::OnceLock::new();
+    let constraints: Vec<Constraint<'_>> = minimizer
+        .constraints
+        .iter()
+        .map(|constraint| constraint.track_errors(&constraint_error))
+        .collect();
     let minimizer = MinimizeOptions {
         tol: minimizer.tol.or(opts.minimizer_tol),
+        constraints: &constraints,
         ..minimizer
     };
     let total_nfev = std::cell::Cell::new(0_usize);
@@ -2965,10 +2969,21 @@ where
             .map(|&xi| xi + stepsize * rng.random_range(-1.0..1.0))
             .collect();
 
-        // The initial fit above used the same options. An error at a perturbed
-        // point rejects that proposal and leaves the incumbent available.
-        let Ok(result) = run_local(&mut x_perturbed) else {
-            continue;
+        // Numerical failures at perturbed points reject that proposal. A model
+        // failure must terminate before the next proposal calls it again.
+        let local = run_local(&mut x_perturbed);
+        if let Some(error) = constraint_error.get() {
+            return Err(error.clone());
+        }
+        let result = match local {
+            Ok(result) => result,
+            Err(
+                OptError::NonFiniteInput { .. }
+                | OptError::EvaluationBudgetExceeded { .. }
+                | OptError::NotConverged { .. }
+                | OptError::NoConvergence { .. },
+            ) => continue,
+            Err(error) => return Err(error),
         };
         total_njev += result.njev;
         total_nhev += result.nhev;
@@ -3425,6 +3440,17 @@ where
     }
     shgo_complex_size(ndim, options.initial_subdivisions, options)?;
 
+    // Numerical failures of an individual local solve remain recoverable, but
+    // an error returned by the user's constraint model must end the whole
+    // search. Track its origin without changing the error or calling the model
+    // again to discover why the local solve failed.
+    let local_constraint_error = std::sync::OnceLock::new();
+    let local_constraints: Vec<Constraint<'_>> = options
+        .constraints
+        .iter()
+        .map(|constraint| constraint.track_errors(&local_constraint_error))
+        .collect();
+
     let evaluations = std::cell::Cell::new(0usize);
     let evaluation_limit = std::cell::Cell::new(false);
     let evaluate = |point: &[f64]| {
@@ -3575,7 +3601,7 @@ where
                     OptimizeMethod::Slsqp
                 }),
                 bounds: Some(&local_bounds),
-                constraints: options.constraints,
+                constraints: &local_constraints,
                 tol: Some(options.local_tolerance),
                 maxiter: Some(options.local_max_iterations),
                 maxfev: Some(options.local_max_evaluations),
@@ -3623,6 +3649,9 @@ where
                 local_minimizations += 1;
             }
             nlfev += evaluations.get() - before;
+            if let Some(error) = local_constraint_error.get() {
+                return Err(error.clone());
+            }
             let local = match local {
                 Ok(local) => local,
                 Err(error) => {
@@ -3855,7 +3884,7 @@ fn shgo_constraint_state(
     let mut inequality_violation = 0.0_f64;
     let mut violation = 0.0_f64;
     for (index, constraint) in constraints.iter().enumerate() {
-        let values = (constraint.fun)(point);
+        let values = (constraint.fun)(point)?;
         if let Some(expected) = sizes[index] {
             if values.len() != expected {
                 return Err(OptError::InvalidArgument {
@@ -7509,17 +7538,17 @@ mod tests {
     }
 
     use crate::{
-        BasinhoppingOptions, Bounds, ConvergenceStatus, DifferentialEvolutionOptions,
+        BasinhoppingOptions, Bounds, Constraint, ConvergenceStatus, DifferentialEvolutionOptions,
         DifferentiateOptions, Integrality, LinearConstraint, LinprogOptions, MilpOptions,
         MilpProblem, MinimizeOptions, NonlinearConstraint, OptError, OptimizeMethod, RootOptions,
-        approx_fprime, basinhopping, bracket, brent_minimize, brute, check_grad,
+        ShgoOptions, approx_fprime, basinhopping, bracket, brent_minimize, brute, check_grad,
         cholesky_solve_spd, cobyla, derivative, differential_evolution,
-        differential_evolution_constrained, dual_annealing, fixed_point, fixed_point_many, golden,
-        gradient_descent, hessian, isotonic_regression, jacobian, linear_sum_assignment, linprog,
-        milp, minimize_scalar_bounded, minimize_trisection, nnls, numerical_gradient,
-        numerical_hessian, numerical_jacobian, projected_gradient_descent, pso,
-        quadratic_assignment, rosen, rosen_der, rosen_hess, rosen_hess_prod, shgo,
-        transpose_matrix,
+        differential_evolution_constrained, differential_evolution_with_constraints,
+        dual_annealing, fixed_point, fixed_point_many, golden, gradient_descent, hessian,
+        isotonic_regression, jacobian, linear_sum_assignment, linprog, milp, minimize,
+        minimize_scalar_bounded, minimize_trisection, nnls, numerical_gradient, numerical_hessian,
+        numerical_jacobian, projected_gradient_descent, pso, quadratic_assignment, rosen,
+        rosen_der, rosen_hess, rosen_hess_prod, shgo, shgo_with_options, transpose_matrix,
     };
 
     #[test]
@@ -7921,7 +7950,7 @@ mod tests {
     #[test]
     fn bounds_project() {
         let b = Bounds::new(vec![0.0, -1.0], vec![1.0, 1.0]).expect("bounds");
-        let projected = b.project(&[2.0, -3.0]);
+        let projected = b.project(&[2.0, -3.0]).unwrap();
         assert_eq!(projected, vec![1.0, -1.0]);
     }
 
@@ -7940,7 +7969,7 @@ mod tests {
     #[test]
     fn bounds_to_tuples() {
         let b = Bounds::new(vec![0.0, f64::NEG_INFINITY], vec![f64::INFINITY, 1.0]).unwrap();
-        let tuples = b.to_bound_tuples();
+        let tuples = b.to_bound_tuples().unwrap();
         assert_eq!(tuples[0], (Some(0.0), None));
         assert_eq!(tuples[1], (None, Some(1.0)));
     }
@@ -7962,7 +7991,7 @@ mod tests {
             vec![10.0, 5.0],
         )
         .expect("linear constraint");
-        let ax = lc.evaluate(&[1.0, 2.0]);
+        let ax = lc.evaluate(&[1.0, 2.0]).expect("valid matrix dimensions");
         assert!((ax[0] - 8.0).abs() < 1e-12); // 2*1 + 3*2 = 8
         assert!((ax[1] - (-1.0)).abs() < 1e-12); // 1*1 + (-1)*2 = -1
     }
@@ -7978,10 +8007,184 @@ mod tests {
     }
 
     #[test]
+    fn constraint_metadata_and_feasibility_do_not_silently_truncate() {
+        for (lower, upper) in [(f64::NAN, 1.0), (0.0, f64::NAN)] {
+            assert!(matches!(
+                Bounds::new(vec![lower], vec![upper]),
+                Err(OptError::InvalidBounds { .. })
+            ));
+            assert!(matches!(
+                LinearConstraint::new(vec![vec![1.0]], vec![lower], vec![upper]),
+                Err(OptError::InvalidBounds { .. })
+            ));
+            assert!(matches!(
+                NonlinearConstraint::new(|x| x.to_vec(), vec![lower], vec![upper]),
+                Err(OptError::InvalidBounds { .. })
+            ));
+        }
+        assert!(matches!(
+            LinearConstraint::new(vec![vec![1.0], vec![1.0, 2.0]], vec![0.0; 2], vec![1.0; 2]),
+            Err(OptError::InvalidArgument { .. })
+        ));
+
+        // Public metadata can be edited after construction; entry points must
+        // check it again rather than zip away the malformed row or bound.
+        let mut linear = LinearConstraint::new(
+            vec![vec![1.0, 1.0], vec![2.0, 3.0]],
+            vec![0.0; 2],
+            vec![10.0; 2],
+        )
+        .unwrap();
+        linear.a[1].pop();
+        assert!(linear.evaluate(&[1.0, 1.0]).is_err());
+        assert!(!linear.is_feasible(&[1.0, 1.0]));
+        assert!(Constraint::from_linear(&linear).is_err());
+        let broken_bounds = Bounds {
+            lb: vec![0.0],
+            ub: Vec::new(),
+        };
+        assert!(!broken_bounds.is_feasible(&[0.0]));
+        assert!(broken_bounds.project(&[0.0]).is_err());
+        assert!(broken_bounds.to_bound_tuples().is_err());
+        let invalid_interval = Bounds {
+            lb: vec![f64::NAN],
+            ub: vec![1.0],
+        };
+        assert!(invalid_interval.project(&[0.0]).is_err());
+        assert!(invalid_interval.to_bound_tuples().is_err());
+        assert!(
+            Bounds::new(vec![0.0], vec![1.0])
+                .unwrap()
+                .project(&[])
+                .is_err()
+        );
+
+        for callback in [
+            (|_: &[f64]| Vec::new()) as fn(&[f64]) -> Vec<f64>,
+            (|_: &[f64]| vec![0.0, 0.0]) as fn(&[f64]) -> Vec<f64>,
+        ] {
+            let nonlinear = NonlinearConstraint::new(callback, vec![0.0], vec![1.0]).unwrap();
+            assert!(!nonlinear.is_feasible(&[0.0]));
+            assert!(matches!(
+                nonlinear.evaluate(&[0.0]),
+                Err(OptError::InvalidArgument { .. })
+            ));
+            let converted = Constraint::from_nonlinear(&nonlinear).unwrap();
+            assert!(matches!(
+                (converted[0].fun)(&[0.0]),
+                Err(OptError::InvalidArgument { .. })
+            ));
+        }
+
+        let linear = LinearConstraint::new(
+            vec![vec![1.0, 1.0]],
+            vec![f64::NEG_INFINITY],
+            vec![f64::INFINITY],
+        )
+        .unwrap();
+        assert!(linear.is_feasible(&[1e100, -1e100]));
+        assert!(linear.evaluate(&[1.0]).is_err());
+        assert!(Constraint::from_linear(&linear).unwrap().is_empty());
+    }
+
+    #[test]
+    fn constraint_conversion_validates_bounds_without_evaluating_the_model() {
+        fn never_called(_: &[f64]) -> Vec<f64> {
+            panic!("conversion must not evaluate the model");
+        }
+        for (lower, upper) in [
+            (vec![0.0], vec![]),
+            (vec![], vec![1.0]),
+            (vec![f64::NAN], vec![1.0]),
+        ] {
+            let nonlinear = NonlinearConstraint {
+                fun: never_called,
+                lb: lower,
+                ub: upper,
+            };
+            assert!(Constraint::from_nonlinear(&nonlinear).is_err());
+            assert!(!nonlinear.is_feasible(&[0.0]));
+        }
+        let nonlinear = NonlinearConstraint::new(never_called, vec![0.0], vec![1.0]).unwrap();
+        assert_eq!(Constraint::from_nonlinear(&nonlinear).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn global_optimizers_propagate_constraint_callback_errors() {
+        let expected = OptError::InvalidArgument {
+            detail: String::from("model unavailable"),
+        };
+        let constraints = [Constraint::try_ineq(|_| Err(expected.clone()))];
+        assert_eq!(
+            differential_evolution_with_constraints(
+                |_| panic!("invalid constraint reached objective"),
+                &[(0.0, 1.0)],
+                &constraints,
+                DifferentialEvolutionOptions::default(),
+            )
+            .unwrap_err(),
+            expected,
+        );
+        assert_eq!(
+            shgo_with_options(
+                |_| panic!("invalid constraint reached objective"),
+                &[(0.0, 1.0)],
+                ShgoOptions {
+                    constraints: &constraints,
+                    ..ShgoOptions::default()
+                },
+            )
+            .unwrap_err(),
+            expected,
+        );
+    }
+
+    #[test]
+    fn shgo_preserves_model_errors_from_local_finite_differences() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for expected in [
+            OptError::EvaluationBudgetExceeded {
+                detail: String::from("constraint model exhausted its own budget"),
+            },
+            OptError::NonFiniteInput {
+                detail: String::from("constraint model cannot evaluate this point"),
+            },
+        ] {
+            let failed = AtomicBool::new(false);
+            let constraints = [Constraint::try_ineq(|x| {
+                assert!(
+                    !failed.load(Ordering::Relaxed),
+                    "called model after failure"
+                );
+                if x[0] != 0.0 && x[0].abs() < 1e-6 {
+                    failed.store(true, Ordering::Relaxed);
+                    Err(expected.clone())
+                } else {
+                    Ok(vec![1.0])
+                }
+            })];
+            let error = shgo_with_options(
+                |x| (x[0] - 0.1).powi(2),
+                &[(-1.0, 1.0)],
+                ShgoOptions {
+                    constraints: &constraints,
+                    ..ShgoOptions::default()
+                },
+            )
+            .expect_err("a failed model must terminate the global solve");
+            assert!(
+                failed.load(Ordering::Relaxed),
+                "local derivative was not probed"
+            );
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[test]
     fn bounds_with_lbfgsb() {
         // Minimize x^2 + y^2 subject to x >= 1, y >= 2
         let bounds = Bounds::new(vec![1.0, 2.0], vec![f64::INFINITY, f64::INFINITY]).unwrap();
-        let bound_tuples = bounds.to_bound_tuples();
+        let bound_tuples = bounds.to_bound_tuples().unwrap();
 
         let options = MinimizeOptions {
             method: Some(OptimizeMethod::LBfgsB),
@@ -10337,6 +10540,88 @@ mod tests {
 
         // The same error on the initial fit has no incumbent and is returned.
         assert!(super::basinhopping_with_minimizer(objective, &[1.0], opts, minimizer).is_err());
+    }
+
+    #[test]
+    fn basinhopping_preserves_constraint_errors_after_the_initial_fit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failed = AtomicBool::new(false);
+        let expected = OptError::EvaluationBudgetExceeded {
+            detail: String::from("constraint model exhausted its own budget"),
+        };
+        let constraints = [Constraint::try_ineq(|x| {
+            assert!(
+                !failed.load(Ordering::Relaxed),
+                "called model after failure"
+            );
+            if x[0].abs() > 1e-6 {
+                failed.store(true, Ordering::Relaxed);
+                Err(expected.clone())
+            } else {
+                Ok(vec![1.0])
+            }
+        })];
+        let error = super::basinhopping_with_minimizer(
+            |x| x[0] * x[0],
+            &[0.0],
+            BasinhoppingOptions {
+                niter: 5,
+                seed: Some(42),
+                ..BasinhoppingOptions::default()
+            },
+            MinimizeOptions {
+                constraints: &constraints,
+                ..MinimizeOptions::default()
+            },
+        )
+        .expect_err("a model failure after initialization must terminate basin hopping");
+        assert!(
+            failed.load(Ordering::Relaxed),
+            "no perturbed point was evaluated"
+        );
+        assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn basinhopping_rejects_native_constraint_shape_errors_in_trials() {
+        fn model(x: &[f64]) -> Vec<f64> {
+            if x[0].abs() > 2.0 {
+                Vec::new()
+            } else {
+                vec![1.0]
+            }
+        }
+        let nonlinear = NonlinearConstraint::new(model, vec![0.0], vec![f64::INFINITY])
+            .expect("valid constraint metadata");
+        let constraints = Constraint::from_nonlinear(&nonlinear).unwrap();
+        let minimizer = MinimizeOptions {
+            method: Some(OptimizeMethod::Cobyla),
+            constraints: &constraints,
+            ..MinimizeOptions::default()
+        };
+        // COBYLA evaluates the original native object, preserving its linear
+        // and nonlinear paths rather than using the converted callback wrapper.
+        assert!(
+            minimize(|x| x[0] * x[0], &[0.0], minimizer)
+                .unwrap()
+                .success
+        );
+        let error = super::basinhopping_with_minimizer(
+            |x| x[0] * x[0],
+            &[0.0],
+            BasinhoppingOptions {
+                niter: 5,
+                stepsize: 100.0,
+                seed: Some(42),
+                ..BasinhoppingOptions::default()
+            },
+            minimizer,
+        )
+        .expect_err("native shape errors must not be treated as rejected proposals");
+        assert!(
+            matches!(error, OptError::InvalidArgument { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

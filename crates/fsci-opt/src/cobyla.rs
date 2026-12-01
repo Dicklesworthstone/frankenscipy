@@ -2054,28 +2054,32 @@ enum NlPiece<'a> {
 }
 
 /// The nonlinear constraint values in PRIMA's sign (`lb - c(x)`, `c(x) - ub`; feasible `<= 0`).
-fn eval_nonlinear(pieces: &[NlPiece<'_>], x: &[f64]) -> Result<Vec<f64>, OptError> {
+fn eval_nonlinear(
+    pieces: &[NlPiece<'_>],
+    x: &[f64],
+    sizes: &mut [Option<usize>],
+) -> Result<Vec<f64>, OptError> {
     let mut out = Vec::new();
-    for piece in pieces {
+    for (index, piece) in pieces.iter().enumerate() {
         match piece {
             NlPiece::Dict(c) => {
-                let v = (c.fun)(x);
+                let v = (c.fun)(x)?;
+                let expected = sizes[index].get_or_insert(v.len());
+                if v.len() != *expected {
+                    return Err(OptError::InvalidArgument {
+                        detail: format!(
+                            "constraint {index} returned {} values, {expected} at x0",
+                            v.len()
+                        ),
+                    });
+                }
                 out.extend(v.iter().map(|&vi| 0.0 - vi));
                 if c.kind == ConstraintType::Eq {
                     out.extend(v.iter().map(|&vi| vi - 0.0));
                 }
             }
             NlPiece::Object(nlc) => {
-                let v = (nlc.fun)(x);
-                for (bound, len) in [("lower", nlc.lb.len()), ("upper", nlc.ub.len())] {
-                    if v.len() != len {
-                        return Err(OptError::InvalidArgument {
-                            detail: format!(
-                                "The number of elements in the constraint function's output does not match the number of elements in the {bound} bound."
-                            ),
-                        });
-                    }
-                }
+                let v = nlc.evaluate(x)?;
                 for (&lb, &vi) in nlc.lb.iter().zip(&v) {
                     if lb > f64::NEG_INFINITY {
                         out.push(lb - vi);
@@ -2110,6 +2114,7 @@ fn combine_linear(cons: &[&LinearConstraint], n: usize) -> Result<Option<Linear>
     let mut ub = Vec::with_capacity(rows);
     let mut r = 0;
     for c in cons {
+        c.validate()?;
         for (i, row) in c.a.iter().enumerate() {
             if row.len() != n {
                 return Err(OptError::InvalidArgument {
@@ -2467,10 +2472,11 @@ where
         None => (None, Vec::new(), None, Vec::new()),
     };
 
+    let mut constraint_sizes = vec![None; fe.nonlinear.len()];
     let mut calcfc = |x: &[f64]| -> Result<(f64, Vec<f64>), OptError> {
         let full = expand(x);
         let f = fun(&full);
-        let c = eval_nonlinear(&fe.nonlinear, x)?;
+        let c = eval_nonlinear(&fe.nonlinear, x, &mut constraint_sizes)?;
         Ok((f, c))
     };
     let (f0, nlconstr0) = calcfc(&x0r)?;
@@ -3010,7 +3016,7 @@ mod tests {
             vec![0.8, 0.3],
         )
         .expect("linear constraint");
-        let cons = Constraint::from_linear(&lc);
+        let cons = Constraint::from_linear(&lc).unwrap();
         let f = |x: &[f64]| sq(x[0] - 1.0) + sq(x[1] - 1.0);
         let r = crate::minimize(f, &[0.0, 0.0], cobyla_opts(&cons)).expect("cobyla");
         assert_bits(&r.x, &[0.8, 0.300_000_000_000_000_04]);
@@ -3020,7 +3026,7 @@ mod tests {
 
         let nlc = NonlinearConstraint::new(disc, vec![f64::NEG_INFINITY], vec![1.0])
             .expect("nonlinear constraint");
-        let cons = Constraint::from_nonlinear(&nlc);
+        let cons = Constraint::from_nonlinear(&nlc).unwrap();
         let r = crate::minimize(|x: &[f64]| -(x[0] * x[1]), &[0.5, 0.5], cobyla_opts(&cons))
             .expect("cobyla");
         assert_bits(&r.x, &[0.707_000_517_625_467_9, 0.707_212_984_654_440_3]);
@@ -3032,10 +3038,42 @@ mod tests {
     fn nonlinear_constraint_output_length_is_checked() {
         let nlc = NonlinearConstraint::new(two_outputs, vec![0.0], vec![1.0])
             .expect("nonlinear constraint");
-        let cons = Constraint::from_nonlinear(&nlc);
+        let cons = Constraint::from_nonlinear(&nlc).unwrap();
         let err =
             crate::minimize(quad21, &[0.0, 0.0], cobyla_opts(&cons)).expect_err("length mismatch");
         assert!(matches!(err, OptError::InvalidArgument { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn individual_constraint_shapes_cannot_trade_components() {
+        // The concatenated output always has two components. Only checking
+        // that total would silently replace the second constraint with a new
+        // component of the first as soon as COBYLA leaves its starting point.
+        let constraints = [
+            Constraint::ineq(|x| {
+                if x[0] == 0.0 {
+                    vec![1.0]
+                } else {
+                    vec![1.0, 1.0]
+                }
+            }),
+            Constraint::ineq(|x| if x[0] == 0.0 { vec![1.0] } else { Vec::new() }),
+        ];
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let error = crate::minimize(
+                |x| sq(x[0] - 1.0),
+                &[0.0],
+                MinimizeOptions {
+                    mode,
+                    ..cobyla_opts(&constraints)
+                },
+            )
+            .expect_err("each callback must preserve its own shape");
+            assert!(
+                matches!(error, OptError::InvalidArgument { .. }),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -3057,7 +3095,7 @@ mod tests {
         assert!(minimize_cobyla(&quad21, &[0.5, 0.0], opts).is_err());
         let lc = LinearConstraint::new(vec![vec![1.0, 1.0, 1.0]], vec![0.0], vec![1.0])
             .expect("linear constraint");
-        let cons = Constraint::from_linear(&lc);
+        let cons = Constraint::from_linear(&lc).unwrap();
         assert!(matches!(
             minimize_cobyla(&quad21, &[0.0, 0.0], cobyla_opts(&cons)),
             Err(OptError::InvalidArgument { .. })

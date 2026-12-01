@@ -170,6 +170,28 @@ pub type HessFunc = fn(&[f64]) -> Vec<Vec<f64>>;
 /// `None` means unbounded in that direction.
 pub type Bound = (Option<f64>, Option<f64>);
 
+/// Validate interval metadata without evaluating a constraint callback. Infinite
+/// endpoints remain supported; NaN must never silently remove a constraint.
+pub(crate) fn validate_interval_bounds(lb: &[f64], ub: &[f64]) -> Result<(), OptError> {
+    if lb.len() != ub.len() {
+        return Err(OptError::InvalidBounds {
+            detail: format!(
+                "lb and ub must have same length (got {} and {})",
+                lb.len(),
+                ub.len()
+            ),
+        });
+    }
+    for (i, (&lo, &hi)) in lb.iter().zip(ub).enumerate() {
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(OptError::InvalidBounds {
+                detail: format!("invalid interval {i}: lower={lo}, upper={hi}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// SciPy's `minimize(..., options={...})`: the per-method solver options, with SciPy's names
 /// and defaults (frankenscipy-6ycp2). `None` is the method's default; each method reads the
 /// fields it accepts. As in SciPy, an option given here wins over `tol`, which only fills the
@@ -411,22 +433,7 @@ impl Bounds {
     /// Create bounds from lower and upper bound vectors.
     /// Validates that `lb[i] <= ub[i]` for all i.
     pub fn new(lb: Vec<f64>, ub: Vec<f64>) -> Result<Self, OptError> {
-        if lb.len() != ub.len() {
-            return Err(OptError::InvalidBounds {
-                detail: format!(
-                    "lb and ub must have same length (got {} and {})",
-                    lb.len(),
-                    ub.len()
-                ),
-            });
-        }
-        for (i, (&lo, &hi)) in lb.iter().zip(ub.iter()).enumerate() {
-            if lo > hi {
-                return Err(OptError::InvalidBounds {
-                    detail: format!("lb[{i}]={lo} > ub[{i}]={hi}"),
-                });
-            }
-        }
+        validate_interval_bounds(&lb, &ub)?;
         Ok(Self { lb, ub })
     }
 
@@ -455,7 +462,7 @@ impl Bounds {
     /// Returns false if x has different length than bounds.
     #[must_use]
     pub fn is_feasible(&self, x: &[f64]) -> bool {
-        if x.len() != self.lb.len() {
+        if x.len() != self.lb.len() || validate_interval_bounds(&self.lb, &self.ub).is_err() {
             return false;
         }
         x.iter()
@@ -464,26 +471,30 @@ impl Bounds {
     }
 
     /// Project a point onto the feasible set (clip to bounds).
-    /// Panics if x has different length than bounds.
-    #[must_use]
-    pub fn project(&self, x: &[f64]) -> Vec<f64> {
-        assert_eq!(
-            x.len(),
-            self.lb.len(),
-            "project: x length {} != bounds length {}",
-            x.len(),
-            self.lb.len()
-        );
-        x.iter()
+    /// Rejects malformed interval metadata or a mismatched point dimension.
+    pub fn project(&self, x: &[f64]) -> Result<Vec<f64>, OptError> {
+        validate_interval_bounds(&self.lb, &self.ub)?;
+        if x.len() != self.lb.len() {
+            return Err(OptError::InvalidArgument {
+                detail: format!(
+                    "project: x length {} != bounds length {}",
+                    x.len(),
+                    self.lb.len()
+                ),
+            });
+        }
+        Ok(x.iter()
             .zip(self.lb.iter().zip(self.ub.iter()))
             .map(|(&xi, (&lo, &hi))| xi.clamp(lo, hi))
-            .collect()
+            .collect())
     }
 
     /// Convert to the legacy `Bound` tuple format used by lbfgsb.
-    #[must_use]
-    pub fn to_bound_tuples(&self) -> Vec<(Option<f64>, Option<f64>)> {
-        self.lb
+    /// Revalidates the public metadata so no interval can be silently omitted.
+    pub fn to_bound_tuples(&self) -> Result<Vec<Bound>, OptError> {
+        validate_interval_bounds(&self.lb, &self.ub)?;
+        Ok(self
+            .lb
             .iter()
             .zip(self.ub.iter())
             .map(|(&lo, &hi)| {
@@ -495,7 +506,7 @@ impl Bounds {
                 let ub = if hi == f64::INFINITY { None } else { Some(hi) };
                 (lb, ub)
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -516,29 +527,39 @@ pub struct LinearConstraint {
 impl LinearConstraint {
     /// Create a linear constraint. Validates dimensions.
     pub fn new(a: Vec<Vec<f64>>, lb: Vec<f64>, ub: Vec<f64>) -> Result<Self, OptError> {
-        let m = a.len();
+        let constraint = Self { a, lb, ub };
+        constraint.validate()?;
+        Ok(constraint)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), OptError> {
+        let m = self.a.len();
         if m == 0 {
             return Err(OptError::InvalidArgument {
                 detail: "constraint matrix A must have at least one row".to_string(),
             });
         }
-        if lb.len() != m || ub.len() != m {
+        if self.lb.len() != m || self.ub.len() != m {
             return Err(OptError::InvalidArgument {
                 detail: format!(
                     "lb/ub length ({}/{}) must match number of constraint rows ({m})",
-                    lb.len(),
-                    ub.len()
+                    self.lb.len(),
+                    self.ub.len()
                 ),
             });
         }
-        for (i, (&lo, &hi)) in lb.iter().zip(ub.iter()).enumerate() {
-            if lo > hi {
-                return Err(OptError::InvalidBounds {
-                    detail: format!("constraint {i}: lb={lo} > ub={hi}"),
+        let n = self.n_vars();
+        for (i, row) in self.a.iter().enumerate() {
+            if row.len() != n {
+                return Err(OptError::InvalidArgument {
+                    detail: format!(
+                        "constraint matrix row {i} has {} columns, expected {n}",
+                        row.len()
+                    ),
                 });
             }
         }
-        Ok(Self { a, lb, ub })
+        validate_interval_bounds(&self.lb, &self.ub)
     }
 
     /// Number of variables (columns of A).
@@ -547,29 +568,29 @@ impl LinearConstraint {
         self.a.first().map_or(0, Vec::len)
     }
 
-    /// Evaluate A @ x. Panics if x length doesn't match columns of A.
-    pub fn evaluate(&self, x: &[f64]) -> Vec<f64> {
+    /// Evaluate A @ x, rejecting malformed metadata or a wrong input dimension.
+    pub fn evaluate(&self, x: &[f64]) -> Result<Vec<f64>, OptError> {
+        self.validate()?;
         let n = self.n_vars();
-        assert_eq!(
-            x.len(),
-            n,
-            "evaluate: x length {} != A column count {n}",
-            x.len()
-        );
-        self.a
+        if x.len() != n {
+            return Err(OptError::InvalidArgument {
+                detail: format!("x length {} != A column count {n}", x.len()),
+            });
+        }
+        Ok(self
+            .a
             .iter()
             .map(|row| row.iter().zip(x.iter()).map(|(&ai, &xi)| ai * xi).sum())
-            .collect()
+            .collect())
     }
 
     /// Check if x satisfies all constraints.
     /// Returns false if x has wrong dimension.
     #[must_use]
     pub fn is_feasible(&self, x: &[f64]) -> bool {
-        if x.len() != self.n_vars() {
+        let Ok(ax) = self.evaluate(x) else {
             return false;
-        }
-        let ax = self.evaluate(x);
+        };
         ax.iter()
             .zip(self.lb.iter().zip(self.ub.iter()))
             .all(|(&v, (&lo, &hi))| v >= lo - 1e-10 && v <= hi + 1e-10)
@@ -592,25 +613,33 @@ pub struct NonlinearConstraint {
 impl NonlinearConstraint {
     /// Create a nonlinear constraint.
     pub fn new(fun: fn(&[f64]) -> Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> Result<Self, OptError> {
-        if lb.len() != ub.len() {
+        validate_interval_bounds(&lb, &ub)?;
+        Ok(Self { fun, lb, ub })
+    }
+
+    /// Evaluate every declared component exactly once. A callback must return
+    /// one value for each bound, including components with two infinite bounds.
+    pub fn evaluate(&self, x: &[f64]) -> Result<Vec<f64>, OptError> {
+        validate_interval_bounds(&self.lb, &self.ub)?;
+        let values = (self.fun)(x);
+        if values.len() != self.lb.len() {
             return Err(OptError::InvalidArgument {
-                detail: "lb and ub must have same length".to_string(),
+                detail: format!(
+                    "constraint returned {} values, expected {} bounds",
+                    values.len(),
+                    self.lb.len()
+                ),
             });
         }
-        for (i, (&lo, &hi)) in lb.iter().zip(ub.iter()).enumerate() {
-            if lo > hi {
-                return Err(OptError::InvalidBounds {
-                    detail: format!("constraint {i}: lb={lo} > ub={hi}"),
-                });
-            }
-        }
-        Ok(Self { fun, lb, ub })
+        Ok(values)
     }
 
     /// Evaluate fun(x) and check feasibility.
     #[must_use]
     pub fn is_feasible(&self, x: &[f64]) -> bool {
-        let values = (self.fun)(x);
+        let Ok(values) = self.evaluate(x) else {
+            return false;
+        };
         values
             .iter()
             .zip(self.lb.iter().zip(self.ub.iter()))
@@ -637,8 +666,9 @@ pub enum ConstraintType {
     Ineq,
 }
 
-/// Vector-valued constraint function.
-pub type ConstraintFn<'a> = Box<dyn Fn(&[f64]) -> Vec<f64> + Send + Sync + 'a>;
+/// Vector-valued constraint function. Errors terminate the optimizer unchanged,
+/// including errors during finite differences or new-style object conversion.
+pub type ConstraintFn<'a> = Box<dyn Fn(&[f64]) -> Result<Vec<f64>, OptError> + Send + Sync + 'a>;
 /// Constraint Jacobian: one row per constraint component, one column per variable.
 pub type ConstraintJacFn<'a> = Box<dyn Fn(&[f64]) -> Vec<Vec<f64>> + Send + Sync + 'a>;
 
@@ -677,6 +707,11 @@ pub struct ConstraintOrigin<'a> {
 impl<'a> Constraint<'a> {
     /// `fun(x) == 0`.
     pub fn eq(fun: impl Fn(&[f64]) -> Vec<f64> + Send + Sync + 'a) -> Self {
+        Self::try_eq(move |x| Ok(fun(x)))
+    }
+
+    /// A fallible equality constraint, with callback errors propagated by the solver.
+    pub fn try_eq(fun: impl Fn(&[f64]) -> Result<Vec<f64>, OptError> + Send + Sync + 'a) -> Self {
         Self {
             kind: ConstraintType::Eq,
             fun: Box::new(fun),
@@ -687,6 +722,11 @@ impl<'a> Constraint<'a> {
 
     /// `fun(x) >= 0`.
     pub fn ineq(fun: impl Fn(&[f64]) -> Vec<f64> + Send + Sync + 'a) -> Self {
+        Self::try_ineq(move |x| Ok(fun(x)))
+    }
+
+    /// A fallible inequality constraint, with callback errors propagated by the solver.
+    pub fn try_ineq(fun: impl Fn(&[f64]) -> Result<Vec<f64>, OptError> + Send + Sync + 'a) -> Self {
         Self {
             kind: ConstraintType::Ineq,
             fun: Box::new(fun),
@@ -702,40 +742,59 @@ impl<'a> Constraint<'a> {
         self
     }
 
+    /// Let a global solver distinguish a callback failure from a recoverable
+    /// numerical failure of its local solver, without repeating a model call.
+    pub(crate) fn track_errors<'b>(
+        &'b self,
+        error: &'b std::sync::OnceLock<OptError>,
+    ) -> Constraint<'b> {
+        Constraint {
+            kind: self.kind,
+            fun: Box::new(move |point| {
+                (self.fun)(point).inspect_err(|failure| {
+                    let _ = error.set(failure.clone());
+                })
+            }),
+            jac: self.jac.as_ref().map(|jac| {
+                let forwarded: ConstraintJacFn<'_> = Box::new(move |point| jac(point));
+                forwarded
+            }),
+            origin: self.origin,
+        }
+    }
+
     /// SciPy `new_constraint_to_old` for `LinearConstraint(A, lb, ub)`: the rows with
     /// `lb == ub` become one equality constraint `A_eq·x − lb_eq`, the finite sides of the rest
     /// one inequality constraint `[A_lo·x − lb_lo, ub_hi − A_hi·x]`, both with the exact
     /// Jacobian.
-    #[must_use]
-    pub fn from_linear(con: &'a LinearConstraint) -> Vec<Self> {
-        let rows = |x: &[f64]| -> Vec<f64> {
-            con.a
-                .iter()
-                .map(|row| row.iter().zip(x).map(|(a, xi)| a * xi).sum())
-                .collect()
-        };
-        let jac = |_: &[f64]| con.a.clone();
-        split_constraint(
+    /// Malformed matrix or bound metadata is rejected before conversion.
+    pub fn from_linear(con: &'a LinearConstraint) -> Result<Vec<Self>, OptError> {
+        con.validate()?;
+        let rows = move |x: &[f64]| con.evaluate(x);
+        let jac = move |_: &[f64]| con.a.clone();
+        Ok(split_constraint(
             &con.lb,
             &con.ub,
             rows,
             Some(jac),
             NewConstraint::Linear(con),
-        )
+        ))
     }
 
     /// SciPy `new_constraint_to_old` for `NonlinearConstraint(fun, lb, ub)` (finite-difference
     /// Jacobian, as SciPy uses when `jac` is not callable).
-    #[must_use]
-    pub fn from_nonlinear(con: &'a NonlinearConstraint) -> Vec<Self> {
-        let fun = con.fun;
-        split_constraint(
+    /// Bounds are checked without calling the model. Each later evaluation
+    /// validates the original output before selecting equality or inequality rows.
+    pub fn from_nonlinear(con: &'a NonlinearConstraint) -> Result<Vec<Self>, OptError> {
+        validate_interval_bounds(&con.lb, &con.ub)?;
+        let fun = move |x: &[f64]| con.evaluate(x);
+        Ok(split_constraint(
             &con.lb,
             &con.ub,
             fun,
             None::<fn(&[f64]) -> Vec<Vec<f64>>>,
             NewConstraint::Nonlinear(con),
-        )
+        ))
     }
 }
 
@@ -749,7 +808,7 @@ fn split_constraint<'a, F, J>(
     object: NewConstraint<'a>,
 ) -> Vec<Constraint<'a>>
 where
-    F: Fn(&[f64]) -> Vec<f64> + Clone + Send + Sync + 'a,
+    F: Fn(&[f64]) -> Result<Vec<f64>, OptError> + Clone + Send + Sync + 'a,
     J: Fn(&[f64]) -> Vec<Vec<f64>> + Clone + Send + Sync + 'a,
 {
     let is_eq: Vec<bool> = lb.iter().zip(ub).map(|(l, u)| l == u).collect();
@@ -766,8 +825,8 @@ where
         let mut c = Constraint {
             kind: ConstraintType::Eq,
             fun: Box::new(move |x: &[f64]| {
-                let y = f(x);
-                rows.iter().map(|&i| y[i] - lo[i]).collect()
+                let y = f(x)?;
+                Ok(rows.iter().map(|&i| y[i] - lo[i]).collect())
             }),
             jac: None,
             origin: Some(ConstraintOrigin { object, piece: 0 }),
@@ -788,11 +847,12 @@ where
         let mut c = Constraint {
             kind: ConstraintType::Ineq,
             fun: Box::new(move |x: &[f64]| {
-                let y = fun(x);
-                b1.iter()
+                let y = fun(x)?;
+                Ok(b1
+                    .iter()
                     .map(|&i| y[i] - lo[i])
                     .chain(a1.iter().map(|&i| hi[i] - y[i]))
-                    .collect()
+                    .collect())
             }),
             jac: None,
             origin: Some(ConstraintOrigin { object, piece }),

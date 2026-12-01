@@ -91,7 +91,7 @@ fn linear_constraints_see_integer_coordinates() {
         vec![1.0, 2.2],
     )
     .unwrap();
-    let constraints = Constraint::from_linear(&linear);
+    let constraints = Constraint::from_linear(&linear).unwrap();
     assert_eq!(constraints.len(), 2, "mixed equality/inequality conversion");
     let calls = Cell::new(0);
     let result = differential_evolution_with_constraints(
@@ -131,7 +131,7 @@ fn converted_native_object_is_evaluated_once_per_candidate() {
     let nonlinear =
         NonlinearConstraint::new(counted_native_constraint, vec![1.0, 2.0], vec![1.0, 2.2])
             .unwrap();
-    let constraints = Constraint::from_nonlinear(&nonlinear);
+    let constraints = Constraint::from_nonlinear(&nonlinear).unwrap();
     assert_eq!(constraints.len(), 2);
     NATIVE_CALLS.with(|calls| calls.set(0));
     let objective_calls = Cell::new(0);
@@ -240,7 +240,7 @@ fn malformed_constraint_shapes_fail_before_objective_evaluation() {
         differential_evolution_with_constraints(
             |_| panic!("wrong native dimension reached objective"),
             &[(0.0, 1.0)],
-            &Constraint::from_nonlinear(&nonlinear),
+            &Constraint::from_nonlinear(&nonlinear).unwrap(),
             options(),
         ),
         Err(OptError::InvalidArgument { .. })
@@ -251,7 +251,7 @@ fn malformed_constraint_shapes_fail_before_objective_evaluation() {
         differential_evolution_with_constraints(
             |_| panic!("wrong linear dimension reached objective"),
             &[(0.0, 1.0)],
-            &Constraint::from_linear(&linear),
+            &Constraint::from_linear(&linear).unwrap(),
             options(),
         ),
         Err(OptError::InvalidArgument { .. })
@@ -263,12 +263,7 @@ fn malformed_constraint_shapes_fail_before_objective_evaluation() {
         ub: vec![1.0],
     };
     assert!(matches!(
-        differential_evolution_with_constraints(
-            |_| panic!("NaN bound reached objective"),
-            &[(0.0, 1.0)],
-            &Constraint::from_nonlinear(&malformed),
-            options(),
-        ),
+        Constraint::from_nonlinear(&malformed),
         Err(OptError::InvalidBounds { .. })
     ));
 }
@@ -398,8 +393,8 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
         .unwrap();
         let cap = 0.6;
         let constraints = match case {
-            0 => Constraint::from_linear(&linear),
-            1 => Constraint::from_nonlinear(&nonlinear),
+            0 => Constraint::from_linear(&linear).unwrap(),
+            1 => Constraint::from_nonlinear(&nonlinear).unwrap(),
             2 => vec![Constraint::ineq(|x| vec![1.0 - x[0] - x[1], cap - x[0]])],
             3 => vec![
                 Constraint::eq(|x| vec![x[0] - 1.0]),

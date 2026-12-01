@@ -5121,7 +5121,10 @@ where
                 .filter(|c| c.kind == ConstraintType::Ineq),
         )
         .collect();
-    let sizes: Vec<usize> = ordered.iter().map(|c| (c.fun)(&x).len()).collect();
+    let sizes: Vec<usize> = ordered
+        .iter()
+        .map(|c| (c.fun)(&x).map(|values| values.len()))
+        .collect::<Result<_, _>>()?;
     let meq: usize = ordered
         .iter()
         .zip(&sizes)
@@ -5155,10 +5158,21 @@ where
         nfev: 0,
         njev: 0,
         last_f: f64::NAN,
+        constraint_error: RefCell::new(None),
     };
     let outcome = crate::slsqp::run(&mut driver, &mut x, &xl, &xu, m, meq, acc, maxiter);
+    // A user constraint may itself report EvaluationBudgetExceeded. Preserve
+    // that callback error rather than treating it as our objective budget.
+    if let Some(error) = driver.constraint_error.borrow_mut().take() {
+        return Err(error);
+    }
+    let outcome = match outcome {
+        Err(error @ OptError::EvaluationBudgetExceeded { .. }) => Err(error),
+        Err(error) => return Err(error),
+        Ok(outcome) => Ok(outcome),
+    };
     let maxcv = if m > 0 {
-        Some(driver.max_violation(&x))
+        Some(driver.max_violation(&x)?)
     } else {
         None
     };
@@ -5232,6 +5246,7 @@ struct SlsqpDriver<'a, F> {
     nfev: usize,
     njev: usize,
     last_f: f64,
+    constraint_error: RefCell<Option<OptError>>,
 }
 
 impl<F> SlsqpDriver<'_, F>
@@ -5258,23 +5273,37 @@ where
     fn eval_constraints(&self, x: &[f64]) -> Result<Vec<f64>, OptError> {
         let mut out = Vec::with_capacity(self.m);
         for (k, (con, &size)) in self.constraints.iter().zip(&self.sizes).enumerate() {
-            let values = (con.fun)(x);
-            if values.len() != size {
-                return Err(OptError::InvalidArgument {
-                    detail: format!(
-                        "constraint {k} returned {} values, {size} at x0",
-                        values.len()
-                    ),
-                });
-            }
-            if self.mode == RuntimeMode::Hardened && values.iter().any(|v| !v.is_finite()) {
-                return Err(OptError::NonFiniteInput {
-                    detail: format!("hardened mode rejects non-finite values of constraint {k}"),
-                });
-            }
-            out.extend(values);
+            out.extend(self.eval_constraint(con, k, size, x)?);
         }
         Ok(out)
+    }
+
+    /// Use the same shape and finite-value contract for iterates, numerical
+    /// derivatives, and the final feasibility report.
+    fn eval_constraint(
+        &self,
+        con: &Constraint<'_>,
+        index: usize,
+        size: usize,
+        x: &[f64],
+    ) -> Result<Vec<f64>, OptError> {
+        let values = (con.fun)(x).inspect_err(|error| {
+            *self.constraint_error.borrow_mut() = Some(error.clone());
+        })?;
+        if values.len() != size {
+            return Err(OptError::InvalidArgument {
+                detail: format!(
+                    "constraint {index} returned {} values, {size} at x0",
+                    values.len()
+                ),
+            });
+        }
+        if self.mode == RuntimeMode::Hardened && values.iter().any(|v| !v.is_finite()) {
+            return Err(OptError::NonFiniteInput {
+                detail: format!("hardened mode rejects non-finite values of constraint {index}"),
+            });
+        }
+        Ok(values)
     }
 
     /// SciPy `approx_derivative(method='2-point', abs_step=eps, bounds=(lb, ub))` steps.
@@ -5282,10 +5311,8 @@ where
         fd_steps_2point(x, self.eps, Some((&self.lb, &self.ub)))
     }
 
-    fn max_violation(&self, x: &[f64]) -> f64 {
-        let Ok(values) = self.eval_constraints(x) else {
-            return f64::NAN;
-        };
+    fn max_violation(&self, x: &[f64]) -> Result<f64, OptError> {
+        let values = self.eval_constraints(x)?;
         let meq: usize = self
             .constraints
             .iter()
@@ -5295,7 +5322,7 @@ where
             .sum();
         // NaN-propagating: `(-v).max(0.0)` and `f64::max` both drop a NaN, which reported a
         // constraint that had gone NaN as maxcv 0.
-        values
+        Ok(values
             .iter()
             .enumerate()
             .map(|(i, &v)| if i < meq { v.abs() } else { -v })
@@ -5305,7 +5332,7 @@ where
                 } else {
                     worst.max(v)
                 }
-            })
+            }))
     }
 }
 
@@ -5353,7 +5380,7 @@ where
             let jac: Vec<Vec<f64>> = if let Some(jac) = &con.jac {
                 jac(x)
             } else {
-                let c0 = (con.fun)(x);
+                let c0 = self.eval_constraint(con, k, size, x)?;
                 let mut cols = vec![vec![0.0; n]; size];
                 let mut xp = x.to_vec();
                 for i in 0..n {
@@ -5363,8 +5390,8 @@ where
                     }
                     xp[i] = x[i] + steps[i];
                     let dx = xp[i] - x[i];
-                    let c1 = (con.fun)(&xp);
-                    for r in 0..size.min(c1.len()).min(c0.len()) {
+                    let c1 = self.eval_constraint(con, k, size, &xp)?;
+                    for r in 0..size {
                         cols[r][i] = (c1[r] - c0[r]) / dx;
                     }
                     xp[i] = x[i];
@@ -5374,6 +5401,13 @@ where
             if jac.len() != size || jac.iter().any(|r| r.len() != n) {
                 return Err(OptError::InvalidArgument {
                     detail: format!("jacobian of constraint {k} must be {size}x{n}"),
+                });
+            }
+            if self.mode == RuntimeMode::Hardened
+                && jac.iter().flatten().any(|value| !value.is_finite())
+            {
+                return Err(OptError::NonFiniteInput {
+                    detail: format!("hardened mode rejects non-finite Jacobian of constraint {k}"),
                 });
             }
             for (r, jrow) in jac.iter().enumerate() {
@@ -9686,7 +9720,11 @@ mod tests {
         }
         // lb == ub: one equality constraint.
         let lin_eq = LinearConstraint::new(vec![vec![1.0, 1.0]], vec![1.0], vec![1.0]).unwrap();
-        let r = run(&sphere2, &[2.0, -1.0], &Constraint::from_linear(&lin_eq));
+        let r = run(
+            &sphere2,
+            &[2.0, -1.0],
+            &Constraint::from_linear(&lin_eq).unwrap(),
+        );
         assert!(r.success);
         assert!(
             (r.x[0] - 0.5).abs() < 1e-8 && (r.x[1] - 0.5).abs() < 1e-8,
@@ -9700,13 +9738,13 @@ mod tests {
             vec![0.8, 0.3],
         )
         .unwrap();
-        let converted = Constraint::from_linear(&lin_box);
+        let converted = Constraint::from_linear(&lin_box).unwrap();
         assert_eq!(
             converted.len(),
             1,
             "no lb == ub row: a single inequality constraint"
         );
-        assert_eq!((converted[0].fun)(&[0.6, 0.1]).len(), 3);
+        assert_eq!((converted[0].fun)(&[0.6, 0.1]).unwrap().len(), 3);
         let r = run(
             &|v: &[f64]| (v[0] - 1.0).powi(2) + (v[1] - 1.0).powi(2),
             &[0.0, 0.0],
@@ -9727,7 +9765,7 @@ mod tests {
         let r = run(
             &|v: &[f64]| -(v[0] * v[1]),
             &[0.5, 0.5],
-            &Constraint::from_nonlinear(&nl),
+            &Constraint::from_nonlinear(&nl).unwrap(),
         );
         assert!(r.success);
         let h = std::f64::consts::FRAC_1_SQRT_2;
@@ -9737,6 +9775,132 @@ mod tests {
             r.x
         );
         assert!((r.fun.unwrap() + 0.5).abs() < 1e-8);
+    }
+
+    #[test]
+    fn constrained_methods_reject_original_output_shape_before_conversion() {
+        for callback in [
+            (|_: &[f64]| Vec::new()) as fn(&[f64]) -> Vec<f64>,
+            (|_: &[f64]| vec![0.0, 0.0]) as fn(&[f64]) -> Vec<f64>,
+        ] {
+            for (lower, upper) in [(0.0, 0.0), (f64::NEG_INFINITY, 1.0)] {
+                let nonlinear =
+                    NonlinearConstraint::new(callback, vec![lower], vec![upper]).unwrap();
+                let constraints = Constraint::from_nonlinear(&nonlinear).unwrap();
+                for method in [
+                    OptimizeMethod::Slsqp,
+                    OptimizeMethod::TrustConstr,
+                    OptimizeMethod::Cobyla,
+                ] {
+                    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                        let error = minimize(
+                            |x| x[0] * x[0] + x[1] * x[1],
+                            &[1.0, 1.0],
+                            MinimizeOptions {
+                                method: Some(method),
+                                mode,
+                                constraints: &constraints,
+                                ..MinimizeOptions::default()
+                            },
+                        )
+                        .unwrap_err();
+                        assert!(
+                            matches!(error, OptError::InvalidArgument { .. }),
+                            "{method:?}/{mode:?}: {error:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slsqp_rejects_constraint_shape_changes_at_finite_difference_points() {
+        for wrong_size in [0, 2] {
+            let constraints = [Constraint::ineq(move |x| {
+                if x[0] != 0.0 && x[0].abs() < 1e-6 {
+                    vec![1.0; wrong_size]
+                } else {
+                    vec![1.0 - x[0]]
+                }
+            })];
+            let error = minimize(
+                |x| (x[0] - 2.0).powi(2),
+                &[0.0],
+                MinimizeOptions {
+                    constraints: &constraints,
+                    gradient: Some(|x| vec![2.0 * (x[0] - 2.0)]),
+                    ..MinimizeOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, OptError::InvalidArgument { .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn constrained_methods_propagate_model_errors_without_later_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for method in [
+            OptimizeMethod::Slsqp,
+            OptimizeMethod::TrustConstr,
+            OptimizeMethod::Cobyla,
+        ] {
+            let calls = AtomicUsize::new(0);
+            let expected = OptError::InvalidArgument {
+                detail: String::from("constraint model failed"),
+            };
+            let constraints = [Constraint::try_ineq(|_| {
+                assert_eq!(calls.fetch_add(1, Ordering::Relaxed), 0);
+                Err(expected.clone())
+            })];
+            assert_eq!(
+                minimize(
+                    |x| x[0] * x[0],
+                    &[1.0],
+                    MinimizeOptions {
+                        method: Some(method),
+                        constraints: &constraints,
+                        ..MinimizeOptions::default()
+                    },
+                )
+                .unwrap_err(),
+                expected
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+
+        // A callback's own budget error must not become the optimizer's normal
+        // maxfev result, nor trigger a final feasibility callback after failure.
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let expected = OptError::EvaluationBudgetExceeded {
+            detail: String::from("inner solver budget"),
+        };
+        let constraints = [Constraint::try_ineq(|x| {
+            assert!(!failed.load(Ordering::Relaxed));
+            if x[0] != 0.0 && x[0].abs() < 1e-6 {
+                failed.store(true, Ordering::Relaxed);
+                Err(expected.clone())
+            } else {
+                Ok(vec![1.0 - x[0]])
+            }
+        })];
+        assert_eq!(
+            minimize(
+                |x| (x[0] - 2.0).powi(2),
+                &[0.0],
+                MinimizeOptions {
+                    constraints: &constraints,
+                    ..MinimizeOptions::default()
+                },
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert!(failed.load(Ordering::Relaxed));
     }
 
     // SciPy exit modes carry through: maxiter=1 is "Iteration limit reached" (mode 9, never

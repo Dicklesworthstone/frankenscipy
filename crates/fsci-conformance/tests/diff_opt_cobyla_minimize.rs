@@ -285,12 +285,14 @@ fn constraints_of<'a>(
             vec![v[0] + 2.0 * v[1] + 3.0 * v[2] - 6.0]
         })],
         "linear_eq" | "linear_box" | "linear_projection_3d" | "linear_eq_projection_4d" => {
-            Constraint::from_linear(&linear[id])
+            Constraint::from_linear(&linear[id]).expect("valid linear constraint")
         }
-        "nonlinear_disc" => Constraint::from_nonlinear(nonlinear),
+        "nonlinear_disc" => {
+            Constraint::from_nonlinear(nonlinear).expect("valid nonlinear constraint")
+        }
         "linear_nonlinear_bounds" => {
-            let mut cons = Constraint::from_linear(&linear[id]);
-            cons.extend(Constraint::from_nonlinear(nonlinear));
+            let mut cons = Constraint::from_linear(&linear[id]).expect("valid linear constraint");
+            cons.extend(Constraint::from_nonlinear(nonlinear).expect("valid nonlinear constraint"));
             cons
         }
         "maxiter_5" => vec![Constraint::ineq(|v: &[f64]| {

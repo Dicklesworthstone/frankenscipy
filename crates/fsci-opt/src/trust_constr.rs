@@ -114,11 +114,30 @@ pub struct TrustConstraint<'a> {
 enum TrustConstraintKind<'a> {
     Linear(Vec<Vec<f64>>),
     Nonlinear {
-        fun: &'a TrustConstraintFn<'a>,
+        fun: ConstraintEvaluation<'a>,
         jac: Option<&'a TrustConstraintJacFn<'a>>,
         hess: Option<&'a TrustConstraintHessFn<'a>>,
         rel_step: Option<f64>,
     },
+}
+
+/// Keep native infallible functions and checked converted constraints on the
+/// same numerical path without a second model call or nonfinite sentinels.
+#[derive(Clone, Copy)]
+enum ConstraintEvaluation<'a> {
+    Native(&'a TrustConstraintFn<'a>),
+    Checked(&'a (dyn Fn(&[f64]) -> Result<Vec<f64>, OptError> + Send + Sync + 'a)),
+    Object(&'a NonlinearConstraint),
+}
+
+impl ConstraintEvaluation<'_> {
+    fn evaluate(self, x: &[f64]) -> Result<Vec<f64>, OptError> {
+        match self {
+            Self::Native(fun) => Ok(fun(x)),
+            Self::Checked(fun) => fun(x),
+            Self::Object(constraint) => constraint.evaluate(x),
+        }
+    }
 }
 
 impl<'a> TrustConstraint<'a> {
@@ -144,7 +163,7 @@ impl<'a> TrustConstraint<'a> {
     pub fn nonlinear(fun: &'a TrustConstraintFn<'a>, lb: Vec<f64>, ub: Vec<f64>) -> Self {
         Self {
             kind: TrustConstraintKind::Nonlinear {
-                fun,
+                fun: ConstraintEvaluation::Native(fun),
                 jac: None,
                 hess: None,
                 rel_step: None,
@@ -158,7 +177,17 @@ impl<'a> TrustConstraint<'a> {
     /// The crate's [`NonlinearConstraint`] as a native trust-constr constraint.
     #[must_use]
     pub fn from_nonlinear(con: &'a NonlinearConstraint) -> Self {
-        Self::nonlinear(&con.fun, con.lb.clone(), con.ub.clone())
+        Self {
+            kind: TrustConstraintKind::Nonlinear {
+                fun: ConstraintEvaluation::Object(con),
+                jac: None,
+                hess: None,
+                rel_step: None,
+            },
+            lb: con.lb.clone(),
+            ub: con.ub.clone(),
+            keep_feasible: vec![false],
+        }
     }
 
     /// SciPy's `old_constraint_to_new`: `{'type': 'eq', ...}` is `0 <= fun(x) <= 0` and
@@ -170,7 +199,7 @@ impl<'a> TrustConstraint<'a> {
             ConstraintType::Eq => 0.0,
             ConstraintType::Ineq => f64::INFINITY,
         };
-        let fun: &'a TrustConstraintFn<'a> = &*con.fun;
+        let fun = ConstraintEvaluation::Checked(&*con.fun);
         let jac: Option<&'a TrustConstraintJacFn<'a>> = match &con.jac {
             Some(jac) => Some(&**jac),
             None => None,
@@ -893,7 +922,7 @@ enum VecHessKind<'a> {
 
 /// SciPy's `VectorFunction` for a `NonlinearConstraint`.
 struct VectorFunction<'a> {
-    fun: &'a TrustConstraintFn<'a>,
+    fun: ConstraintEvaluation<'a>,
     jac: Option<&'a TrustConstraintJacFn<'a>>,
     hess: VecHessKind<'a>,
     h_dense: Mat,
@@ -919,7 +948,7 @@ struct VectorFunction<'a> {
 impl<'a> VectorFunction<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        fun: &'a TrustConstraintFn<'a>,
+        fun: ConstraintEvaluation<'a>,
         jac: Option<&'a TrustConstraintJacFn<'a>>,
         hess: Option<&'a TrustConstraintHessFn<'a>>,
         rel_step: Option<f64>,
@@ -928,7 +957,7 @@ impl<'a> VectorFunction<'a> {
         mode: RuntimeMode,
     ) -> Result<Self, OptError> {
         let n = x0.len();
-        let f0 = fun(x0);
+        let f0 = fun.evaluate(x0)?;
         check_finite(&f0, mode, "constraint values")?;
         let m = f0.len();
         if m == 0 {
@@ -978,7 +1007,7 @@ impl<'a> VectorFunction<'a> {
 
     fn call_fun(&mut self, x: &[f64]) -> Result<Vec<f64>, OptError> {
         self.nfev += 1;
-        let y = (self.fun)(x);
+        let y = self.fun.evaluate(x)?;
         if y.len() != self.m {
             return Err(invalid(format!(
                 "constraint returned {} values, {} at x0",
@@ -3169,6 +3198,11 @@ fn prepare_constraint<'a>(
     mode: RuntimeMode,
 ) -> Result<Prepared<'a>, OptError> {
     let n = x0.len();
+    if con.lb.iter().chain(&con.ub).any(|value| value.is_nan()) {
+        return Err(OptError::InvalidBounds {
+            detail: String::from("constraint bounds must not be NaN"),
+        });
+    }
     let fun = match &con.kind {
         TrustConstraintKind::Linear(a) => {
             let a = dense_from_user(a.clone(), a.len(), n, "LinearConstraint A")?;
@@ -3193,9 +3227,6 @@ fn prepare_constraint<'a>(
     };
     let lb = broadcast(&con.lb, m, "constraint lb")?;
     let ub = broadcast(&con.ub, m, "constraint ub")?;
-    if lb.iter().chain(&ub).any(|v| v.is_nan()) {
-        return Err(invalid("constraint bounds must not be NaN"));
-    }
     let keep_feasible = broadcast(&con.keep_feasible, m, "constraint keep_feasible")?;
     finish_prepared(fun, lb, ub, keep_feasible)
 }

@@ -213,8 +213,12 @@ fn constraints_of<'a>(
         "rosen_ineq_disc" => vec![Constraint::ineq(|v: &[f64]| {
             vec![1.5 - v[0] * v[0] - v[1] * v[1]]
         })],
-        "linear_eq" | "linear_box" => Constraint::from_linear(&linear[id]),
-        "nonlinear_disc" => Constraint::from_nonlinear(nonlinear),
+        "linear_eq" | "linear_box" => {
+            Constraint::from_linear(&linear[id]).expect("valid linear constraint")
+        }
+        "nonlinear_disc" => {
+            Constraint::from_nonlinear(nonlinear).expect("valid nonlinear constraint")
+        }
         _ => Vec::new(),
     }
 }
