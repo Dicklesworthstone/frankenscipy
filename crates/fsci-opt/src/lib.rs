@@ -2771,9 +2771,9 @@ fn select_three(rng: &mut impl Rng, n: usize, exclude: usize) -> (usize, usize, 
 pub struct BasinhoppingOptions {
     /// Number of basin-hopping iterations.
     pub niter: usize,
-    /// Temperature for Metropolis acceptance criterion.
+    /// Temperature for Metropolis acceptance. Zero selects monotonic basin hopping.
     pub temperature: f64,
-    /// Step size for random perturbation.
+    /// Initial displacement radius. Every 50 hops it adapts toward 50% acceptance.
     pub stepsize: f64,
     /// Random seed for reproducibility.
     pub seed: Option<u64>,
@@ -2829,10 +2829,10 @@ where
             detail: "niter must be greater than zero".to_string(),
         });
     }
-    if !opts.temperature.is_finite() || opts.temperature <= 0.0 {
+    if !opts.temperature.is_finite() || opts.temperature < 0.0 {
         return Err(OptError::InvalidArgument {
             detail: format!(
-                "temperature must be a positive finite value, got {}",
+                "temperature must be a nonnegative finite value, got {}",
                 opts.temperature
             ),
         });
@@ -2883,14 +2883,26 @@ where
     let mut f_current = local_result.fun.unwrap_or(f64::INFINITY);
     let mut x_best = x_current.clone();
     let mut f_best = f_current;
+    let mut current_success = local_result.success;
     let mut total_nfev = local_result.nfev;
+    let mut total_njev = local_result.njev;
     let mut total_nit = 0;
+    let mut accepted = 0_usize;
+    let mut stepsize = opts.stepsize;
 
-    for _iter in 0..opts.niter {
-        // Random perturbation.
+    for step in 1..=opts.niter {
+        // SciPy's AdaptiveStepsize counts the upcoming proposal in the denominator
+        // and adjusts before drawing it. Acceptance is cumulative across intervals.
+        if step.is_multiple_of(50) {
+            stepsize = if accepted > step / 2 {
+                (stepsize / 0.9).min(f64::MAX)
+            } else {
+                stepsize * 0.9
+            };
+        }
         let x_perturbed: Vec<f64> = x_current
             .iter()
-            .map(|&xi| xi + rng.random_range(-opts.stepsize..opts.stepsize))
+            .map(|&xi| xi + stepsize * rng.random_range(-1.0..1.0))
             .collect();
 
         // Local minimization from perturbed point.
@@ -2899,33 +2911,32 @@ where
 
         if let Ok(result) = local {
             total_nfev += result.nfev;
+            total_njev += result.njev;
             let f_new = result.fun.unwrap_or(f64::INFINITY);
+            let draw = rng.random_range(0.0..1.0);
+            if !basinhopping_accept(
+                f_new - f_current,
+                opts.temperature,
+                draw,
+                result.success,
+                current_success,
+            ) {
+                continue;
+            }
 
-            // Metropolis acceptance criterion.
-            let delta = f_new - f_current;
-            let accept = if delta < 0.0 {
-                true
-            } else {
-                let prob = (-delta / opts.temperature).exp();
-                rng.random_range(0.0..1.0) < prob
-            };
-
-            // SciPy's `Storage.update`: only a SUCCESSFUL local minimisation becomes the new
-            // lowest (or replaces a stored one that failed). A run that ends in precision loss
-            // often stops LOWER than the successful ones — 27-34% of SciPy's own BFGS runs at
-            // tol 1e-8 by finite differences do — and must not be reported as the minimum.
+            // Only accepted, converged local minima enter SciPy's Storage.
             if result.success && (f_new < f_best || !best_success) {
                 f_best = f_new;
                 x_best.clone_from(&result.x);
-                best_success = result.success;
+                best_success = true;
                 best_status = result.status;
                 best_message.clone_from(&result.message);
             }
 
-            if accept {
-                x_current = result.x;
-                f_current = f_new;
-            }
+            accepted += 1;
+            current_success = result.success;
+            x_current = result.x;
+            f_current = f_new;
         }
     }
 
@@ -2943,13 +2954,24 @@ where
             )
         },
         nfev: total_nfev,
-        njev: 0,
+        njev: total_njev,
         nhev: 0,
         nit: total_nit,
         jac: None,
         hess_inv: None,
         maxcv: None,
     })
+}
+
+fn basinhopping_accept(
+    delta: f64,
+    temperature: f64,
+    draw: f64,
+    new_success: bool,
+    current_success: bool,
+) -> bool {
+    (new_success || !current_success)
+        && (delta <= 0.0 || (temperature > 0.0 && draw <= (-delta / temperature).exp()))
 }
 
 /// Dual annealing global optimization: `scipy.optimize.dual_annealing(func, bounds,
@@ -10114,6 +10136,59 @@ mod tests {
             (fun - -2.618_556).abs() < 1e-5,
             "stepsize 1 stays in the start basin as SciPy's does, got f={fun}"
         );
+    }
+
+    #[test]
+    fn basinhopping_metropolis_respects_temperature_and_local_status() {
+        use super::basinhopping_accept;
+
+        assert!(basinhopping_accept(-2.0, 0.0, 0.99, true, true));
+        assert!(basinhopping_accept(0.0, 0.0, 0.99, true, true));
+        assert!(!basinhopping_accept(1.0, 0.0, 0.0, true, true));
+        assert!(basinhopping_accept(1.0, 1.0, 0.3, true, true));
+        assert!(!basinhopping_accept(1.0, 1.0, 0.4, true, true));
+        assert!(!basinhopping_accept(-2.0, 1.0, 0.1, false, true));
+        assert!(basinhopping_accept(-2.0, 1.0, 0.1, false, false));
+    }
+
+    #[test]
+    fn basinhopping_adapts_on_a_flat_landscape_at_zero_temperature() {
+        use rand::{RngExt, SeedableRng};
+        use std::cell::RefCell;
+
+        let evaluations = RefCell::new(Vec::new());
+        let opts = BasinhoppingOptions {
+            temperature: 0.0,
+            stepsize: 1.0,
+            seed: Some(71),
+            niter: 100,
+            ..Default::default()
+        };
+        let result = basinhopping(
+            |x| {
+                evaluations.borrow_mut().push(x[0]);
+                5.0
+            },
+            &[0.0],
+            opts,
+        )
+        .unwrap();
+        // BFGS on a flat objective takes the base value and one gradient probe.
+        let evaluations = evaluations.into_inner();
+        assert_eq!(evaluations.len(), 202);
+        assert_eq!((result.nfev, result.njev), (202, 101));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(71);
+        let mut x = 0.0_f64;
+        for step in 1..=100 {
+            let radius = match step {
+                1..=49 => 1.0,
+                50..=99 => 1.0 / 0.9,
+                _ => (1.0 / 0.9) / 0.9,
+            };
+            x += radius * rng.random_range(-1.0..1.0);
+            let _: f64 = rng.random_range(0.0..1.0);
+            assert_eq!(evaluations[2 * step], x);
+        }
     }
 
     #[test]
