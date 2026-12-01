@@ -114,9 +114,9 @@ fn reflect_cols(m: &mut Mat, c0: usize, v: &[f64], rows: std::ops::Range<usize>)
 
 /// Hessenberg–triangular reduction: `(H, T, Q, Z)` with `Qᵀ·A·Z = H` upper Hessenberg and
 /// `Qᵀ·B·Z = T` upper triangular.
-fn hessenberg_triangular(a: &[Vec<f64>], b: &[Vec<f64>]) -> (Mat, Mat, Mat, Mat) {
-    let n = a.len();
-    let (mut h, mut t, mut q, mut z) = (a.to_vec(), b.to_vec(), identity(n), identity(n));
+fn hessenberg_triangular(mut h: Mat, mut t: Mat) -> (Mat, Mat, Mat, Mat) {
+    let n = h.len();
+    let (mut q, mut z) = (identity(n), identity(n));
     // QR of B by Householder reflections.
     for k in 0..n.saturating_sub(1) {
         let x: Vec<f64> = (k..n).map(|i| t[i][k]).collect();
@@ -258,27 +258,32 @@ fn standardize_2x2(fx: &mut Factors<'_>, j: usize) -> bool {
     let n = h.len();
     let (a11, a12, a21, a22) = (h[j][j], h[j][j + 1], h[j + 1][j], h[j + 1][j + 1]);
     let (b11, b12, b22) = (t[j][j], t[j][j + 1], t[j + 1][j + 1]);
-    // det(A − λB) = (b11·b22)·λ² − (a11·b22 + a22·b11 − a21·b12)·λ + det(A).
+    // Compute the discriminant from diagonal differences. Subtracting
+    // trace squared and four times the determinant erases small conjugate
+    // pairs near a repeated real root.
+    let half_trace = 0.5 * (a11 * b22 + a22 * b11 - a21 * b12);
+    let half_difference = 0.5 * (a11 * b22 - a22 * b11 - a21 * b12);
+    let left = a21 * b11;
+    let right = a12 * b22 - a22 * b12;
+    let radius = left.abs().sqrt() * right.abs().sqrt();
+    let opposite = (left < 0.0) != (right < 0.0);
+    let real_pair = !opposite || half_difference.abs() >= radius;
     let qa = b11 * b22;
-    let qb = -(a11 * b22 + a22 * b11 - a21 * b12);
-    let qc = a11 * a22 - a12 * a21;
-    let disc = qb * qb - 4.0 * qa * qc;
-    if disc >= 0.0 && qa != 0.0 {
-        // Real λ: the first column of Z becomes the null vector of A − λB (larger root first
-        // for accuracy); a row rotation then restores T's triangularity and H[j+1][j] → 0.
-        let sq = disc.sqrt();
-        let root = if qb >= 0.0 {
-            (-qb - sq) / (2.0 * qa)
+    if real_pair && qa != 0.0 {
+        let root_discriminant = if opposite && half_difference != 0.0 {
+            let ratio = radius / half_difference.abs();
+            half_difference.abs() * ((1.0 - ratio) * (1.0 + ratio)).max(0.0).sqrt()
         } else {
-            (-qb + sq) / (2.0 * qa)
+            half_difference.abs().hypot(radius)
         };
-        let lambda = if root.is_finite() {
-            root
-        } else {
-            qc / (qa * root)
-        };
-        let (m11, m12) = (a11 - lambda * b11, a12 - lambda * b12);
-        let (m21, m22) = (a21, a22 - lambda * b22);
+        // Use homogeneous coordinates for the larger-magnitude root. Forming
+        // alpha/beta first could overflow even when both factors are finite.
+        let alpha = half_trace + root_discriminant.copysign(half_trace);
+        let scale = alpha.abs().max(qa.abs());
+        let alpha = alpha / scale;
+        let beta = qa / scale;
+        let (m11, m12) = (beta * a11 - alpha * b11, beta * a12 - alpha * b12);
+        let (m21, m22) = (beta * a21, beta * a22 - alpha * b22);
         let (u0, u1) = if m11.hypot(m12) >= m21.hypot(m22) {
             (m12, -m11)
         } else {
@@ -291,10 +296,15 @@ fn standardize_2x2(fx: &mut Factors<'_>, j: usize) -> bool {
         rot_cols(h, j, j + 1, c, s, 0..n);
         rot_cols(t, j, j + 1, c, s, 0..n);
         rot_cols(z, j, j + 1, c, s, 0..n);
-        let (c, s, r) = givens(t[j][j], t[j + 1][j]);
+        // The chosen column can almost annihilate T for a large eigenvalue.
+        // Derive the row rotation from whichever pencil column is larger.
+        let (c, s, _) = if h[j][j].hypot(h[j + 1][j]) >= t[j][j].hypot(t[j + 1][j]) {
+            givens(h[j][j], h[j + 1][j])
+        } else {
+            givens(t[j][j], t[j + 1][j])
+        };
         rot_rows(h, j, j + 1, c, s, 0..n);
         rot_rows(t, j, j + 1, c, s, 0..n);
-        t[j][j] = r;
         t[j + 1][j] = 0.0;
         rot_cols(q, j, j + 1, c, s, 0..n);
         h[j + 1][j] = 0.0;
@@ -335,6 +345,33 @@ fn clear_bottom(fx: &mut Factors<'_>, il: usize) {
 /// # Errors
 /// When the QZ iteration has not deflated after `30·max(n, 10)` sweeps.
 pub(crate) fn real_qz(a: &[Vec<f64>], b: &[Vec<f64>]) -> Result<(Mat, Mat, Mat, Mat), String> {
+    // QZ uses products up to degree four. Independently scaling the pencil
+    // matrices keeps those products finite and preserves generalized roots.
+    // The original units are restored in the Schur factors below.
+    let magnitude = |matrix: &[Vec<f64>]| {
+        matrix.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()))
+    };
+    let a_scale = magnitude(a);
+    let b_scale = magnitude(b);
+    let a_scale = if a_scale == 0.0 { 1.0 } else { a_scale };
+    let b_scale = if b_scale == 0.0 { 1.0 } else { b_scale };
+    let a: Mat = a.iter().map(|row| row.iter().map(|x| x / a_scale).collect()).collect();
+    let b: Mat = b.iter().map(|row| row.iter().map(|x| x / b_scale).collect()).collect();
+    let (mut s, mut t, q, z) = real_qz_scaled(a, b)?;
+    for row in &mut s {
+        for value in row {
+            *value *= a_scale;
+        }
+    }
+    for row in &mut t {
+        for value in row {
+            *value *= b_scale;
+        }
+    }
+    Ok((s, t, q, z))
+}
+
+fn real_qz_scaled(a: Mat, b: Mat) -> Result<(Mat, Mat, Mat, Mat), String> {
     let n = a.len();
     let (mut h, mut t, mut q, mut z) = hessenberg_triangular(a, b);
     if n == 0 {
@@ -500,14 +537,25 @@ pub(crate) fn block_eigenvalue(s: &Mat, t: &Mat, start: usize, size: usize) -> (
     if size == 1 {
         return (s[start][start], 0.0, t[start][start]);
     }
-    // T block is diagonal and positive: eigenvalues of diag(1/t)·S_block.
-    let (b1, b2) = (t[start][start], t[start + 1][start + 1]);
-    let (m11, m12) = (s[start][start] / b1, s[start][start + 1] / b1);
-    let (m21, m22) = (s[start + 1][start] / b2, s[start + 1][start + 1] / b2);
-    let half_trace = 0.5 * (m11 + m22);
-    let det = m11 * m22 - m12 * m21;
-    let im = (det - half_trace * half_trace).max(0.0).sqrt();
-    (half_trace, im, 1.0)
+    // T is diagonal and positive. Work with a separately scaled pencil so
+    // alpha and beta remain representable even when their quotient overflows.
+    let j = start + 1;
+    let a_scale = s[start][start].abs().max(s[start][j].abs())
+        .max(s[j][start].abs()).max(s[j][j].abs());
+    let b_scale = t[start][start].max(t[j][j]);
+    let (a11, a12) = (s[start][start] / a_scale, s[start][j] / a_scale);
+    let (a21, a22) = (s[j][start] / a_scale, s[j][j] / a_scale);
+    let (b1, b2) = (t[start][start] / b_scale, t[j][j] / b_scale);
+    let re = 0.5 * (a11 * b2 + a22 * b1);
+    let half_difference = (0.5 * a11 * b2 - 0.5 * a22 * b1).abs();
+    let radius = a12.abs().sqrt() * a21.abs().sqrt() * b1.sqrt() * b2.sqrt();
+    let im = if (a12 < 0.0) != (a21 < 0.0) && radius > half_difference {
+        let ratio = half_difference / radius;
+        radius * ((1.0 - ratio) * (1.0 + ratio)).sqrt()
+    } else {
+        0.0
+    };
+    (re * a_scale, im * a_scale, (b1 * b2) * b_scale)
 }
 
 type Cx = (f64, f64);
@@ -746,7 +794,39 @@ pub(crate) fn reorder_selected_first(
             (size, select(re, im, beta))
         })
         .collect();
-    let mut fx = Factors { h: s, t, q, z };
+    // Block swaps also form products and solve small coupled systems. Normalize
+    // their work matrices after recording the caller's selection in original units.
+    let magnitude = |matrix: &Mat| {
+        let largest = matrix.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
+        if largest == 0.0 { 1.0 } else { largest }
+    };
+    let s_scale = magnitude(s);
+    let t_scale = magnitude(t);
+    for row in s.iter_mut() {
+        for value in row {
+            *value /= s_scale;
+        }
+    }
+    for row in t.iter_mut() {
+        for value in row {
+            *value /= t_scale;
+        }
+    }
+    let result = reorder_selected_blocks(&mut Factors { h: s, t, q, z }, &mut order);
+    for row in s {
+        for value in row {
+            *value *= s_scale;
+        }
+    }
+    for row in t {
+        for value in row {
+            *value *= t_scale;
+        }
+    }
+    result
+}
+
+fn reorder_selected_blocks(fx: &mut Factors<'_>, order: &mut [(usize, bool)]) -> Result<(), String> {
     let mut next_slot = 0;
     for i in 0..order.len() {
         if !order[i].1 {
@@ -755,13 +835,13 @@ pub(crate) fn reorder_selected_first(
         let mut pos = i;
         while pos > next_slot {
             let start: usize = order[..pos - 1].iter().map(|b| b.0).sum();
-            swap_adjacent_blocks(&mut fx, start, order[pos - 1].0, order[pos].0)?;
+            swap_adjacent_blocks(fx, start, order[pos - 1].0, order[pos].0)?;
             order.swap(pos - 1, pos);
             pos -= 1;
         }
         next_slot += 1;
     }
-    make_t_diagonal_nonnegative(&mut fx);
+    make_t_diagonal_nonnegative(fx);
     Ok(())
 }
 
@@ -943,4 +1023,63 @@ mod tests {
             "the fixtures must exercise real reorders ({reordered})"
         );
     }
+    #[test]
+    fn qz_preserves_small_complex_pairs_near_a_repeated_real_root() {
+        let a = vec![vec![1.0, -1e-9], vec![1e-9, 1.0]];
+        let b = identity(2);
+        let (s, t, q, z) = real_qz(&a, &b).unwrap();
+        assert_generalized_schur(&a, &b, &s, &t, &q, &z);
+        assert_eq!(diagonal_blocks(&s), vec![(0, 2)]);
+        let (re, im, beta) = block_eigenvalue(&s, &t, 0, 2);
+        assert!((re / beta - 1.0).abs() < 1e-14);
+        assert!((im / beta - 1e-9).abs() < 1e-22);
+    }
+
+    #[test]
+    fn qz_preserves_pencils_under_independent_extreme_scaling() {
+        let base_a = vec![
+            vec![0.5, -1.25, 0.25],
+            vec![1.25, 0.5, 0.3],
+            vec![0.2, 0.1, -2.0],
+        ];
+        let base_b = vec![
+            vec![1.0, 0.2, 0.1],
+            vec![0.0, 1.0, 0.2],
+            vec![0.0, 0.0, 0.0],
+        ];
+        for sa in [1e-200, 1.0, 1e200] {
+            for sb in [1e-200, 1.0, 1e200] {
+                let scale = |a: &Mat, c: f64| -> Mat {
+                    a.iter().map(|r| r.iter().map(|v| v * c).collect()).collect()
+                };
+                let (mut s, mut t, mut q, mut z) = real_qz(&scale(&base_a, sa), &scale(&base_b, sb)).unwrap();
+                reorder_selected_first(&mut s, &mut t, &mut q, &mut z, |re, _, beta| {
+                    re < 0.0 && beta != 0.0
+                }).unwrap();
+                let s = scale(&s, 1.0 / sa);
+                let t = scale(&t, 1.0 / sb);
+                assert_generalized_schur(&base_a, &base_b, &s, &t, &q, &z);
+                assert_eq!(diagonal_blocks(&s).iter().map(|&(_, n)| n).sum::<usize>(), 3);
+                let finite = diagonal_blocks(&s).iter().filter(|&&(k, n)| {
+                    block_eigenvalue(&s, &t, k, n).2 != 0.0
+                }).count();
+                assert!(finite > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn qz_nearly_singular_b_keeps_reconstruction() {
+        let a = vec![
+            vec![0.6425482868216932, 0.15925782453268766],
+            vec![-0.897483782377094, 0.27927471324801445],
+        ];
+        let b = vec![
+            vec![0.2142050969414413, 0.21112239826470613],
+            vec![0.9821075056679547, 0.9680078979581594],
+        ];
+        let (s, t, q, z) = real_qz(&a, &b).unwrap();
+        assert_generalized_schur(&a, &b, &s, &t, &q, &z);
+    }
+
 }

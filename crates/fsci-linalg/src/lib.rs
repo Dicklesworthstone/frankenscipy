@@ -72,6 +72,11 @@ mod cholesky_tiled;
 // `qz` / `ordqz` (frankenscipy-szq1n.5). See generalized_schur.rs.
 mod generalized_schur;
 
+mod generalized_eigen;
+pub use generalized_eigen::{
+    GeneralizedEigenvalues, eigvals_generalized, eigvals_generalized_homogeneous,
+};
+
 mod matrix_rhs;
 pub use matrix_rhs::{MatrixSolveResult, cho_solve_matrix, lu_solve_matrix, solve_triangular_matrix};
 
