@@ -20,7 +20,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use fsci_conformance::{ArmCounts, CompareLedger};
 use fsci_opt::{
     CurveFitNanPolicy, CurveFitOptions, CurveFitSigma, LeastSquaresJacobian, LeastSquaresMethod,
-    LeastSquaresOptions, curve_fit, curve_fit_bounded,
+    LeastSquaresOptions, curve_fit, curve_fit_bounded, curve_fit_multivariate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -719,4 +719,60 @@ print(json.dumps(out, allow_nan=False))
         "every missing-data method/weight/Jacobian/covariance arm must compare"
     );
     ledger.finish(8);
+}
+
+#[test]
+fn diff_opt_curve_fit_multivariate_dose_decay() {
+    // The second predictor changes independently of time. The small deterministic
+    // measurement errors make both the optimum and its covariance nontrivial.
+    let x: Vec<[f64; 2]> = (0..24)
+        .map(|i| [f64::from(i / 3) / 2.0, f64::from(i % 3) - 1.0])
+        .collect();
+    let model = |r: &[f64], p: &[f64]| p[0] * (-p[1] * r[0]).exp() + p[2] * r[1];
+    let y: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, r)| model(r, &[1.3, 0.55, 0.4]) + 0.01 * ((i % 5) as f64 - 2.0))
+        .collect();
+    let sigma: Vec<f64> = (0..x.len()).map(|i| 0.4 + 0.1 * (i % 4) as f64).collect();
+
+    let script = r#"
+import json, sys
+import numpy as np
+from scipy.optimize import curve_fit
+x, y, sigma = json.load(sys.stdin)
+def model(r, a, k, b):
+    return a * np.exp(-k * r[0]) + b * r[1]
+p, cov = curve_fit(model, np.asarray(x).T, y, p0=[0.9, 0.3, 0.2],
+                   sigma=sigma, absolute_sigma=True, bounds=([0, 0, -2], [3, 2, 2]))
+print(json.dumps([p.tolist(), cov.tolist()]))
+"#;
+    let oracle: Option<(Vec<f64>, Vec<Vec<f64>>)> = run_scipy_or_skip(&(&x, &y, &sigma), script);
+    let Some((p, cov)) = oracle else {
+        return;
+    };
+    let fit = curve_fit_multivariate(
+        model,
+        &x,
+        &y,
+        Some((&[0.0, 0.0, -2.0], &[3.0, 2.0, 2.0])),
+        CurveFitOptions {
+            p0: Some(vec![0.9, 0.3, 0.2]),
+            sigma: Some(CurveFitSigma::StandardDeviations(sigma)),
+            absolute_sigma: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fit.popt.len(), p.len());
+    assert_eq!(fit.pcov.len(), cov.len());
+    for (actual, expected) in fit.popt.iter().zip(p) {
+        assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+    }
+    for (actual_row, expected_row) in fit.pcov.iter().zip(cov) {
+        assert_eq!(actual_row.len(), expected_row.len());
+        for (actual, expected) in actual_row.iter().zip(expected_row) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
+    }
 }

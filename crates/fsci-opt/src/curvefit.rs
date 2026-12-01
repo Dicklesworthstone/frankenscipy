@@ -5,7 +5,6 @@
 //! batched variants.
 
 use fsci_runtime::RuntimeMode;
-use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, Mutex};
@@ -641,65 +640,65 @@ pub struct CurveFitOptions {
     pub check_finite: Option<bool>,
 }
 
-struct FitObservations<'a> {
-    x: Cow<'a, [f64]>,
-    y: Cow<'a, [f64]>,
-    retained: Option<Vec<usize>>,
-}
+fn retained_curve_fit_rows<X>(
+    x: &[X],
+    y: &[f64],
+    options: &CurveFitOptions,
+    coordinates: impl Fn(&X) -> &[f64],
+) -> Result<Option<Vec<usize>>, OptError> {
+    if x.len() != y.len() {
+        return Err(OptError::InvalidArgument {
+            detail: format!(
+                "xdata and ydata must have same length (got {} and {})",
+                x.len(),
+                y.len()
+            ),
+        });
+    }
+    if x.is_empty() {
+        return Err(OptError::InvalidArgument {
+            detail: String::from("xdata must not be empty"),
+        });
+    }
 
-impl<'a> FitObservations<'a> {
-    fn new(x: &'a [f64], y: &'a [f64], options: &CurveFitOptions) -> Result<Self, OptError> {
-        if x.len() != y.len() {
-            return Err(OptError::InvalidArgument {
-                detail: format!(
-                    "xdata and ydata must have same length (got {} and {})",
-                    x.len(),
-                    y.len()
-                ),
-            });
-        }
-        if x.is_empty() {
-            return Err(OptError::InvalidArgument {
-                detail: String::from("xdata must not be empty"),
-            });
-        }
-        if options.check_finite.unwrap_or(options.nan_policy.is_none())
-            && x.iter().chain(y).any(|value| !value.is_finite())
-        {
+    if options.check_finite.unwrap_or(options.nan_policy.is_none()) {
+        if x.iter().zip(y).any(|(xi, yi)| {
+            !yi.is_finite() || coordinates(xi).iter().any(|v| !v.is_finite())
+        }) {
             return Err(OptError::NonFiniteInput {
                 detail: String::from("xdata and ydata must not contain NaN or Inf"),
             });
         }
-        let has_nan = x.iter().chain(y).any(|value| value.is_nan());
-        if has_nan && options.nan_policy == Some(CurveFitNanPolicy::Raise) {
-            return Err(OptError::NonFiniteInput {
-                detail: String::from("nan_policy='raise' rejects NaNs in xdata or ydata"),
-            });
-        }
-        if has_nan && options.nan_policy == Some(CurveFitNanPolicy::Omit) {
-            let retained: Vec<usize> = x
-                .iter()
-                .zip(y)
-                .enumerate()
-                .filter_map(|(i, (x, y))| (!x.is_nan() && !y.is_nan()).then_some(i))
-                .collect();
-            if retained.is_empty() {
-                return Err(OptError::InvalidArgument {
-                    detail: String::from("no observations remain after omitting NaNs"),
-                });
-            }
-            return Ok(Self {
-                x: Cow::Owned(retained.iter().map(|&i| x[i]).collect()),
-                y: Cow::Owned(retained.iter().map(|&i| y[i]).collect()),
-                retained: Some(retained),
-            });
-        }
-        Ok(Self {
-            x: Cow::Borrowed(x),
-            y: Cow::Borrowed(y),
-            retained: None,
-        })
+        return Ok(None);
     }
+    let Some(policy) = options.nan_policy else {
+        return Ok(None);
+    };
+
+    let mut retained: Option<Vec<usize>> = None;
+    for (i, (xi, yi)) in x.iter().zip(y).enumerate() {
+        if yi.is_nan() || coordinates(xi).iter().any(|v| v.is_nan()) {
+            match policy {
+                CurveFitNanPolicy::Raise => {
+                    return Err(OptError::NonFiniteInput {
+                        detail: String::from("nan_policy='raise' rejects NaNs in xdata or ydata"),
+                    });
+                }
+                CurveFitNanPolicy::Omit => {
+                    // Most fits retain all rows and require no index vector.
+                    retained.get_or_insert_with(|| (0..i).collect());
+                }
+            }
+        } else if let Some(keep) = &mut retained {
+            keep.push(i);
+        }
+    }
+    if retained.as_ref().is_some_and(Vec::is_empty) {
+        return Err(OptError::InvalidArgument {
+            detail: String::from("no observations remain after omitting NaNs"),
+        });
+    }
+    Ok(retained)
 }
 
 /// A batch reuses its latest covariance factorization for the same mask. Keeping
@@ -2216,9 +2215,49 @@ where
     curve_fit_impl(&f, xdata, ydata, None, options, &whitening)
 }
 
-/// Shared scalar/batched and bounded/unbounded curve fitting. Select observations
-/// before preparing their measurement-error transform, then use that transform
-/// consistently for residuals and analytic/numerical Jacobians.
+/// Fit a nonlinear model with several independent variables per observation.
+///
+/// Each row of `xdata` holds the predictors for one value in `ydata`, so
+/// `f(&xdata[i], params)` predicts `ydata[i]`. For SciPy's `(k, M)`
+/// predictor array, pass its transpose as `M` rows of `k` coordinates.
+/// Fixed-size arrays, borrowed slices and vectors can all hold the rows.
+///
+/// Pass `None` for unconstrained parameters or `Some((lower, upper))` for
+/// box constraints. Weighting and parameter covariance follow [`curve_fit`].
+/// With [`CurveFitNanPolicy::Omit`], a NaN in any predictor or in the
+/// response removes the entire observation, including its covariance row and
+/// column. Analytic Jacobians describe the model on the original rows.
+pub fn curve_fit_multivariate<F, X>(
+    f: F,
+    xdata: &[X],
+    ydata: &[f64],
+    bounds: Option<(&[f64], &[f64])>,
+    mut options: CurveFitOptions,
+) -> Result<CurveFitResult, OptError>
+where
+    F: Fn(&[f64], &[f64]) -> f64 + Sync,
+    X: AsRef<[f64]> + Sync,
+{
+    if let Some(first) = xdata.first() {
+        let width = first.as_ref().len();
+        if width == 0 || xdata.iter().any(|row| row.as_ref().len() != width) {
+            return Err(OptError::InvalidArgument {
+                detail: String::from("predictor rows must have the same nonzero length"),
+            });
+        }
+    }
+    let whitening = FitWhiteningCache::new(options.sigma.take(), xdata.len());
+    curve_fit_records(
+        |row, params| f(row.as_ref(), params),
+        xdata,
+        ydata,
+        bounds,
+        options,
+        &whitening,
+        |row| row.as_ref(),
+    )
+}
+
 fn curve_fit_impl<F>(
     f: &F,
     xdata: &[f64],
@@ -2230,11 +2269,31 @@ fn curve_fit_impl<F>(
 where
     F: Fn(f64, &[f64]) -> f64 + Sync,
 {
+    curve_fit_records(
+        |&xi, params| f(xi, params),
+        xdata,
+        ydata,
+        bounds,
+        options,
+        whitening,
+        std::slice::from_ref,
+    )
+}
+
+// Share observation selection and whitening across scalar, multivariate and batched fits.
+fn curve_fit_records<X: Sync>(
+    f: impl Fn(&X, &[f64]) -> f64 + Sync,
+    xdata: &[X],
+    ydata: &[f64],
+    bounds: Option<(&[f64], &[f64])>,
+    options: CurveFitOptions,
+    whitening: &FitWhiteningCache,
+    coordinates: impl Fn(&X) -> &[f64],
+) -> Result<CurveFitResult, OptError> {
     let original_observations = xdata.len();
-    let observations = FitObservations::new(xdata, ydata, &options)?;
-    let xdata = observations.x.as_ref();
-    let ydata = observations.y.as_ref();
-    let whitening = whitening.get(observations.retained.as_deref())?;
+    let retained = retained_curve_fit_rows(xdata, ydata, &options, coordinates)?;
+    let count = retained.as_ref().map_or(original_observations, Vec::len);
+    let whitening = whitening.get(retained.as_deref())?;
 
     let p0 = match (options.p0, bounds) {
         (Some(guess), _) => guess,
@@ -2265,11 +2324,10 @@ where
         LeastSquaresMethod::Lm
     });
 
-    if method == LeastSquaresMethod::Lm && xdata.len() < n_params {
+    if method == LeastSquaresMethod::Lm && count < n_params {
         return Err(OptError::InvalidArgument {
             detail: format!(
-                "number of data points ({}) must be >= number of parameters ({n_params})",
-                xdata.len()
+                "number of data points ({count}) must be >= number of parameters ({n_params})"
             ),
         });
     }
@@ -2290,11 +2348,11 @@ where
     // Differentiate the weighted residuals when no analytic Jacobian is supplied.
     // Analytic model Jacobians need the identical linear transform below.
     let residuals = |params: &[f64]| -> Vec<f64> {
-        let mut values: Vec<f64> = xdata
-            .iter()
-            .zip(ydata.iter())
-            .map(|(&xi, &yi)| f(xi, params) - yi)
-            .collect();
+        let residual = |i: usize| f(&xdata[i], params) - ydata[i];
+        let mut values: Vec<f64> = match &retained {
+            Some(keep) => keep.iter().copied().map(residual).collect(),
+            None => (0..original_observations).map(residual).collect(),
+        };
         whitening.residuals(&mut values);
         values
     };
@@ -2312,7 +2370,7 @@ where
         && let Some(pattern) = &ls_options.jac_sparsity
     {
         let selected;
-        let pattern = if let Some(retained) = &observations.retained {
+        let pattern = if let Some(retained) = &retained {
             if pattern.shape != Shape2D::new(original_observations, n_params) {
                 return Err(OptError::InvalidArgument {
                     detail: String::from(
@@ -2333,11 +2391,11 @@ where
         };
         ls_options.jac_sparsity = Some(whitening.sparsity(pattern)?);
     }
-    if (observations.retained.is_some() || !matches!(whitening.as_ref(), FitWhitening::Identity))
+    if (retained.is_some() || !matches!(whitening.as_ref(), FitWhitening::Identity))
         && let Some(jacobian) = ls_options.jac.take()
     {
         let whitening = Arc::clone(&whitening);
-        let retained = observations.retained.clone();
+        let retained = retained.clone();
         ls_options.jac = Some(LeastSquaresJacobian {
             callback: Arc::new(move |params| {
                 let matrix = (jacobian.callback)(params)?;
@@ -3365,6 +3423,104 @@ mod tests {
     use fsci_sparse::{SparseError, SparseResult};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn multivariate_curve_fit_omits_whole_rows_and_whitens_their_covariance() {
+        let x = [
+            [0.0, 0.0],
+            [2.0, f64::NAN],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [f64::NAN, 2.0],
+            [1.0, 1.0],
+            [9.0, 9.0],
+        ];
+        let y = [1.0, 20.0, 4.0, 0.0, 30.0, 5.0, f64::NAN];
+        let variances = [1.0, 5.0, 2.0, 3.0, 6.0, 4.0, 7.0];
+        let covariance = (0..x.len())
+            .map(|i| {
+                (0..x.len())
+                    .map(|j| 0.25 + if i == j { variances[i] } else { 0.0 })
+                    .collect()
+            })
+            .collect();
+        let fit = curve_fit_multivariate(
+            |row, p| p[0] + p[1] * row[0] + p[2] * row[1],
+            &x,
+            &y,
+            None,
+            CurveFitOptions {
+                p0: Some(vec![0.0; 3]),
+                sigma: Some(CurveFitSigma::Covariance(covariance)),
+                nan_policy: Some(CurveFitNanPolicy::Omit),
+                absolute_sigma: true,
+                ls_options: LeastSquaresOptions {
+                    jac: Some(LeastSquaresJacobian::new(move |_| {
+                        x.iter().map(|r| vec![1.0, r[0], r[1]]).collect()
+                    })),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Exact generalized least-squares solution for the four retained rows.
+        for (actual, expected) in fit.popt.iter().zip([0.8, 3.6, -0.2]) {
+            assert!((actual - expected).abs() < 1e-7);
+        }
+        let expected = [[1.15, -0.7, -0.6], [-0.7, 2.1, -0.2], [-0.6, -0.2, 2.4]];
+        for (row, target) in fit.pcov.iter().zip(expected) {
+            for (actual, value) in row.iter().zip(target) {
+                assert!((actual - value).abs() < 1e-7);
+            }
+        }
+        assert!((fit.ls_result.cost - 0.2).abs() < 1e-9);
+        assert_eq!(fit.ls_result.fun.len(), 4);
+    }
+
+    #[test]
+    fn multivariate_curve_fit_respects_parameter_bounds_without_an_initial_guess() {
+        let x: [&[f64]; 4] = [&[1.0, 0.0], &[0.0, 1.0], &[2.0, 0.0], &[0.0, 2.0]];
+        let fit = curve_fit_multivariate(
+            |row, p| p[0] * row[0] + p[1] * row[1],
+            &x,
+            &[2.0, 3.0, 4.0, 6.0],
+            Some((&[f64::NEG_INFINITY, 0.0], &[1.0, f64::INFINITY])),
+            CurveFitOptions::default(),
+        )
+        .unwrap();
+        assert!((fit.popt[0] - 1.0).abs() < 1e-6);
+        assert!((fit.popt[1] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multivariate_curve_fit_checks_predictor_shape_and_finiteness_before_evaluation() {
+        for x in [vec![vec![], vec![]], vec![vec![1.0, 2.0], vec![3.0]]] {
+            let result = curve_fit_multivariate(
+                |_, _| panic!("invalid predictor shape reached the model"),
+                &x,
+                &[1.0, 2.0],
+                None,
+                CurveFitOptions {
+                    p0: Some(vec![1.0]),
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(result, Err(OptError::InvalidArgument { .. })));
+        }
+        let result = curve_fit_multivariate(
+            |_, _| panic!("a non-finite predictor reached the model"),
+            &[[0.0, 1.0], [1.0, f64::INFINITY]],
+            &[1.0, 2.0],
+            None,
+            CurveFitOptions {
+                p0: Some(vec![1.0]),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(result, Err(OptError::NonFiniteInput { .. })));
+    }
 
     fn custom_weighted_loss(weights: Vec<f64>) -> LeastSquaresLoss {
         LeastSquaresLoss::new(move |z| {
