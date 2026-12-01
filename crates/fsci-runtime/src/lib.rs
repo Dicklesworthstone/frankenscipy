@@ -1394,8 +1394,8 @@ impl SparseSolverPortfolio {
     }
 
     /// Select optimal sparse solver via expected-loss minimization over structurally applicable
-    /// actions (`ConjugateGradient` requires symmetry without a negative-definite hint;
-    /// `MinRes` requires symmetry).
+    /// actions. Conjugate gradient requires symmetry and affirmative positive-definiteness
+    /// evidence for this matrix. MINRES requires symmetry.
     pub fn select_action(
         &self,
         cond_estimate: f64,
@@ -1423,7 +1423,7 @@ impl SparseSolverPortfolio {
         for (idx, &loss) in losses.iter().enumerate() {
             let action = SparseSolverAction::ALL[idx];
             let applicable = match action {
-                SparseSolverAction::ConjugateGradient => is_sym && pd_hint != Some(false),
+                SparseSolverAction::ConjugateGradient => is_sym && pd_hint == Some(true),
                 SparseSolverAction::MinRes => is_sym,
                 SparseSolverAction::BiCGSTAB
                 | SparseSolverAction::GMRES
@@ -3641,6 +3641,31 @@ mod tests {
             }),
         );
         assert_eq!(action, SparseSolverAction::ConjugateGradient);
+    }
+
+    #[test]
+    fn learned_cg_preference_cannot_replace_positive_definiteness_evidence() {
+        let cg = SparseSolverAction::ConjugateGradient;
+        let certified = SparseStructuralEvidence {
+            is_symmetric: true,
+            is_positive_definite_hint: Some(true),
+        };
+        let unknown = SparseStructuralEvidence {
+            is_positive_definite_hint: None,
+            ..certified
+        };
+
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            let mut portfolio = SparseSolverPortfolio::new(mode, 16);
+            // Previous SPD solves train the same condition-number decade.
+            for _ in 0..64 {
+                portfolio.record_outcome(100.0, Some(certified), cg, AttemptOutcome::Ok);
+            }
+            let (chosen, _, losses, chosen_loss) = portfolio.select_action(100.0, Some(unknown));
+            assert!(losses[cg.index()] < chosen_loss);
+            assert_ne!(chosen, cg);
+            assert_eq!(portfolio.select_action(100.0, Some(certified)).0, cg);
+        }
     }
 
     #[test]
