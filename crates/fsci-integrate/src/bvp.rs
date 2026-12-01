@@ -163,6 +163,21 @@ impl BvpResult {
         Ok(area)
     }
 
+    /// Evaluate `sol(x, order)` for each component of the fitted cubic.
+    ///
+    /// Order zero gives the value, orders one to three give the ordinary
+    /// piecewise derivatives, and higher orders vanish. At an interior knot
+    /// the piece on its right supplies the derivative. The final knot uses
+    /// the last piece, which also supplies the right-hand extrapolation.
+    /// A NaN coordinate returns NaN for every component.
+    #[must_use]
+    pub fn sol_derivative_order(&self, x: f64, order: usize) -> Vec<f64> {
+        if x.is_nan() {
+            return vec![f64::NAN; self.spline.n];
+        }
+        self.spline.eval(x, order)
+    }
+
     /// `sol(x, 1)`: the derivative of the spline solution at `x`.
     #[must_use]
     pub fn sol_derivative(&self, x: f64) -> Vec<f64> {
@@ -1082,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn solution_integrals_use_each_collocation_piece() {
+    fn solution_calculus_uses_each_collocation_piece() {
         // Two cubics meet with continuous value and slope at the middle knot.
         // Different curvatures make the selected pieces observable across
         // the middle knot and on both extrapolating tails.
@@ -1132,5 +1147,24 @@ mod tests {
         }
         assert_eq!(result.sol_integral(0.5, 0.5).unwrap(), [0.0, 0.0]);
         assert!(result.sol_integral(f64::NAN, 0.0).is_err());
+        // The solution is C¹ and has different second and third derivatives
+        // on either side of zero. At the knot, SciPy uses the right piece.
+        for (t, curvature, third) in [
+            (-0.5, -1.0, 6.0),
+            (0.0, 6.0, 12.0),
+            (1.0, 18.0, 12.0),
+            (2.0, 30.0, 12.0),
+        ] {
+            assert_eq!(result.sol_derivative_order(t, 0), result.sol(t));
+            assert_eq!(result.sol_derivative_order(t, 1), result.sol_derivative(t));
+            let second = result.sol_derivative_order(t, 2);
+            let third_derivative = result.sol_derivative_order(t, 3);
+            assert!((second[0] - curvature).abs() < 1e-11 && second[1].abs() < 1e-11);
+            assert!((third_derivative[0] - third).abs() < 1e-11);
+            assert!(third_derivative[1].abs() < 1e-11);
+            assert_eq!(result.sol_derivative_order(t, usize::MAX), [0.0, 0.0]);
+        }
+        let nan = result.sol_derivative_order(f64::NAN, 3);
+        assert!(nan.iter().all(|v| v.is_nan()));
     }
 }
