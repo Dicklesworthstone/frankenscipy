@@ -1735,10 +1735,21 @@ pub(crate) fn triangular_mle(data: &[f64]) -> Result<crate::Triangular, FitError
         }
     }
     let fitted = best.ok_or(failure)?.distribution;
+    // Preserve observed extrema exactly when a boundary fit pins the apex
+    // and its support endpoint there. An affine round trip can lose one ULP.
+    let transform = |x: f64| {
+        if x == 0.0 {
+            minimum
+        } else if x == 1.0 {
+            maximum
+        } else {
+            width.mul_add(x, minimum)
+        }
+    };
     let distribution = crate::Triangular {
-        left: width.mul_add(fitted.left, minimum),
-        mode: width.mul_add(fitted.mode, minimum),
-        right: width.mul_add(fitted.right, minimum),
+        left: transform(fitted.left),
+        mode: transform(fitted.mode),
+        right: transform(fitted.right),
     };
     if !distribution.left.is_finite()
         || !distribution.right.is_finite()
@@ -5099,6 +5110,21 @@ mod location_scale_fit_tests {
         assert!((fit.left - (0.5 - extent)).abs() < 1.0e-7);
         assert!((fit.right - (0.5 + extent)).abs() < 1.0e-7);
         assert!(data.iter().all(|&x| fit.logpdf(x).is_finite()));
+    }
+
+    #[test]
+    fn triangular_mle_preserves_observed_endpoint_after_affine_rounding() {
+        // This is the range from the seeded increasing-triangle oracle case.
+        // Reconstructing maximum as minimum + (maximum - minimum) rounds down
+        // by one ULP, excluding the observation from an increasing triangle.
+        let minimum = -2.960_537_850_911_542_f64;
+        let maximum = 3.998_636_101_402_573_8_f64;
+        assert!(minimum + (maximum - minimum) < maximum);
+        let data = [minimum, maximum, maximum];
+        let fitted = Triangular::try_fit(&data).unwrap();
+        assert_eq!(fitted.right, maximum);
+        assert_eq!(fitted.mode, maximum);
+        assert!(data.iter().all(|&x| fitted.logpdf(x).is_finite()));
     }
 
     #[test]
