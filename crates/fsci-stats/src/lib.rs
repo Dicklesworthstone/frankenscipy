@@ -26108,6 +26108,23 @@ impl Burr3 {
 }
 
 impl ContinuousDistribution for Burr3 {
+    fn mode(&self) -> f64 {
+        // x^c = (c*d - 1)/(1 + c). Use the fused product to distinguish
+        // shapes immediately on either side of the boundary c*d = 1.
+        let numerator = self.c.mul_add(self.d, -1.0);
+        if numerator <= 0.0 {
+            return 0.0;
+        }
+        let log_numerator = if numerator.is_infinite() {
+            self.c.ln() + self.d.ln()
+        } else if (0.5..1.5).contains(&numerator) {
+            self.c.mul_add(self.d, -2.0).ln_1p()
+        } else {
+            numerator.ln()
+        };
+        ((log_numerator - self.c.ln_1p()) / self.c).exp()
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -26305,6 +26322,20 @@ impl Burr12 {
 }
 
 impl ContinuousDistribution for Burr12 {
+    fn mode(&self) -> f64 {
+        // x^c = (c - 1)/(1 + c*d) at the unique interior maximum.
+        if self.c <= 1.0 {
+            return 0.0;
+        }
+        let product = self.c * self.d;
+        let log_denominator = if product.is_finite() {
+            product.ln_1p()
+        } else {
+            self.c.ln() + self.d.ln()
+        };
+        (((self.c - 1.0).ln() - log_denominator) / self.c).exp()
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -26518,6 +26549,18 @@ impl LogLaplace {
 }
 
 impl ContinuousDistribution for LogLaplace {
+    fn mode(&self) -> f64 {
+        // On (0,1), the density is proportional to x^(c-1). At c=1
+        // the entire interval is modal, so there is no unique mode.
+        if self.c < 1.0 {
+            0.0
+        } else if self.c > 1.0 {
+            1.0
+        } else {
+            f64::NAN
+        }
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -26735,6 +26778,10 @@ impl Loglogistic {
 }
 
 impl ContinuousDistribution for Loglogistic {
+    fn mode(&self) -> f64 {
+        Fisk { c: self.c }.mode()
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -26893,6 +26940,16 @@ impl Mielke {
 }
 
 impl ContinuousDistribution for Mielke {
+    fn mode(&self) -> f64 {
+        // x^s = (k - 1)/(1 + s). log1p retains the denominator's
+        // contribution even when 1 + s rounds to one.
+        if self.k <= 1.0 {
+            0.0
+        } else {
+            (((self.k - 1.0).ln() - self.s.ln_1p()) / self.s).exp()
+        }
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -29539,6 +29596,10 @@ impl FrechetR {
 }
 
 impl ContinuousDistribution for FrechetR {
+    fn mode(&self) -> f64 {
+        WeibullMax { c: self.c }.mode()
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -31768,6 +31829,11 @@ impl InvWeibull {
 }
 
 impl ContinuousDistribution for InvWeibull {
+    fn mode(&self) -> f64 {
+        // x^(-c) = 1 + 1/c at the maximum.
+        (-(1.0 / self.c).ln_1p() / self.c).exp()
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -32413,6 +32479,12 @@ impl Alpha {
 }
 
 impl ContinuousDistribution for Alpha {
+    fn mode(&self) -> f64 {
+        // At the maximum, 2*x^2 + a*x - 1 = 0. This form of its
+        // positive root avoids subtracting nearly equal terms or squaring a.
+        (0.5 * self.a + 0.5 * self.a.hypot(8.0_f64.sqrt())).recip()
+    }
+
     // ndtri-class ppf (~50ns, break-even ~67-90k): pessimized ~5x@4096; gate parallel@131k.
     fn ppf_isf_par_min(&self) -> usize {
         65536
@@ -105857,6 +105929,42 @@ mod tests {
             fitted.k,
             fitted.s
         );
+    }
+
+    #[test]
+    fn shape_family_modes_attain_the_density_peak() {
+        fn check<D: ContinuousDistribution>(law: D, expected: f64) {
+            let mode = law.mode();
+            assert!((mode - expected).abs() < 2.0e-14 * expected.abs());
+            let peak = law.logpdf(mode);
+            assert!(peak > law.logpdf(mode * 0.99));
+            assert!(peak > law.logpdf(mode * 1.01));
+        }
+
+        check(Burr3::new(2.0, 3.0), (5.0_f64 / 3.0).sqrt());
+        check(Burr12::new(2.0, 3.0), (1.0_f64 / 7.0).sqrt());
+        check(Mielke::new(3.0, 2.0), (2.0_f64 / 3.0).sqrt());
+        check(Loglogistic::new(3.0), 0.5_f64.cbrt());
+        check(InvWeibull::new(2.0), (2.0_f64 / 3.0).sqrt());
+        check(FrechetR::new(2.0), -(0.5_f64).sqrt());
+        check(Alpha::new(1.0), 0.5);
+        check(LogLaplace::new(2.0), 1.0);
+    }
+
+    #[test]
+    fn shape_family_modes_handle_endpoints_ties_and_extreme_shapes() {
+        assert_eq!(Burr3::new(0.5, 2.0).mode(), 0.0);
+        assert_eq!(Burr3::new(0.5, 1.0).mode(), 0.0);
+        assert_eq!(Burr12::new(1.0, 3.0).mode(), 0.0);
+        assert_eq!(Loglogistic::new(0.5).mode(), 0.0);
+        assert_eq!(FrechetR::new(0.5).mode(), 0.0);
+        assert_eq!(Mielke::new(0.5, 3.0).mode(), 0.0);
+        assert_eq!(LogLaplace::new(0.5).mode(), 0.0);
+        assert!(LogLaplace::new(1.0).mode().is_nan());
+        assert_eq!(Burr3::new(f64::MAX, 3.0).mode(), 1.0);
+        assert_eq!(Burr12::new(f64::MAX, 3.0).mode(), 1.0);
+        assert!((Mielke::new(2.0, 1.0e-20).mode() - (-1.0_f64).exp()).abs() < 1e-14);
+        assert!(Alpha::new(f64::MAX).mode() > 0.0);
     }
 
     #[test]
