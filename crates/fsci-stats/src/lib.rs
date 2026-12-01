@@ -8397,15 +8397,21 @@ impl ContinuousDistribution for Maxwell {
 // Multivariate Normal Distribution
 // ══════════════════════════════════════════════════════════════════════
 
-/// Multivariate normal distribution with cached Cholesky factorization.
+#[derive(Debug, Clone, PartialEq)]
+enum NormalFactor {
+    Cholesky(Vec<Vec<f64>>),
+    Singular(Box<Covariance>),
+}
+
+/// Multivariate normal distribution with a cached covariance factorization.
 ///
-/// Matches `scipy.stats.multivariate_normal(mean, cov)` for the default
-/// `allow_singular=False` path.
+/// Raw matrices must be positive definite. An explicit [`Covariance`] may
+/// be singular, in which case density is measured on its affine support.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultivariateNormal {
     pub mean: Vec<f64>,
     pub cov: Vec<Vec<f64>>,
-    chol: Vec<Vec<f64>>,
+    factor: NormalFactor,
     log_det: f64,
 }
 
@@ -8447,7 +8453,7 @@ impl MultivariateNormal {
         Ok(Self {
             mean: mean.to_vec(),
             cov: cov.to_vec(),
-            chol,
+            factor: NormalFactor::Cholesky(chol),
             log_det,
         })
     }
@@ -8467,15 +8473,19 @@ impl MultivariateNormal {
             )));
         }
 
-        let chol =
-            covariance_cholesky(cov, "covariance matrix must be symmetric positive definite")?;
-
-        let log_det = 2.0 * (0..chol.len()).map(|i| chol[i][i].ln()).sum::<f64>();
+        let factor = if cov.rank() < cov.dim() {
+            NormalFactor::Singular(Box::new(cov.clone()))
+        } else {
+            NormalFactor::Cholesky(covariance_cholesky(
+                cov,
+                "covariance matrix must be symmetric positive definite",
+            )?)
+        };
         Ok(Self {
             mean: mean.to_vec(),
             cov: cov.covariance().to_vec(),
-            chol,
-            log_det,
+            factor,
+            log_det: cov.log_pdet(),
         })
     }
 
@@ -8497,7 +8507,15 @@ impl MultivariateNormal {
         &self.cov
     }
 
-    /// Logarithm of the determinant of the covariance matrix.
+    /// Numerical rank of the covariance matrix.
+    pub fn rank(&self) -> usize {
+        match &self.factor {
+            NormalFactor::Cholesky(chol) => chol.len(),
+            NormalFactor::Singular(cov) => cov.rank(),
+        }
+    }
+
+    /// Logarithm of the pseudo-determinant (ordinary determinant at full rank).
     #[inline]
     pub fn log_det(&self) -> f64 {
         self.log_det
@@ -8507,7 +8525,7 @@ impl MultivariateNormal {
     /// `H(X) = 0.5 * (k * (1 + ln(2π)) + ln|Σ|)`.
     #[inline]
     pub fn entropy(&self) -> f64 {
-        let k = self.mean.len() as f64;
+        let k = self.rank() as f64;
         0.5 * (k * (1.0 + (2.0 * PI).ln()) + self.log_det)
     }
 
@@ -8531,11 +8549,14 @@ impl MultivariateNormal {
             .iter()
             .map(|&i| indices.iter().map(|&j| self.cov[i][j]).collect())
             .collect();
+        if matches!(&self.factor, NormalFactor::Singular(_)) {
+            let cov = Covariance::from_psd(&sub_cov).map_err(StatsError::InvalidArgument)?;
+            return Self::from_covariance(&sub_mean, &cov);
+        }
         Self::new(&sub_mean, &sub_cov)
     }
 
-    /// Squared Mahalanobis distance `(x - μ)ᵀ Σ⁻¹ (x - μ)`.
-    pub fn mahalanobis_squared(&self, x: &[f64]) -> Result<f64, StatsError> {
+    fn centered(&self, x: &[f64]) -> Result<Vec<f64>, StatsError> {
         if x.len() != self.mean.len() {
             return Err(StatsError::InvalidArgument(format!(
                 "x length ({}) must match dimension ({})",
@@ -8543,24 +8564,43 @@ impl MultivariateNormal {
                 self.mean.len()
             )));
         }
-        let centered: Vec<f64> = x
-            .iter()
+        Ok(x.iter()
             .zip(self.mean.iter())
             .map(|(&xi, &mi)| xi - mi)
-            .collect();
-        let solved = solve_lower_triangular(&self.chol, &centered)?;
+            .collect())
+    }
+
+    fn squared_distance(&self, centered: &[f64]) -> Result<f64, StatsError> {
+        let solved = match &self.factor {
+            NormalFactor::Cholesky(chol) => solve_lower_triangular(chol, centered)?,
+            NormalFactor::Singular(cov) => {
+                cov.whiten(centered).map_err(StatsError::InvalidArgument)?
+            }
+        };
         Ok(solved.iter().map(|value| value * value).sum::<f64>())
     }
 
-    /// Mahalanobis distance `sqrt((x - μ)ᵀ Σ⁻¹ (x - μ))`.
+    /// Squared Mahalanobis distance, using the pseudoinverse at deficient rank.
+    pub fn mahalanobis_squared(&self, x: &[f64]) -> Result<f64, StatsError> {
+        self.squared_distance(&self.centered(x)?)
+    }
+
+    /// Mahalanobis distance, using the pseudoinverse at deficient rank.
     pub fn mahalanobis(&self, x: &[f64]) -> Result<f64, StatsError> {
         Ok(self.mahalanobis_squared(x)?.sqrt())
     }
 
     pub fn logpdf(&self, x: &[f64]) -> Result<f64, StatsError> {
-        let mahalanobis = self.mahalanobis_squared(x)?;
-        let dim = self.mean.len() as f64;
-        Ok(-0.5 * (dim * (2.0 * PI).ln() + self.log_det + mahalanobis))
+        let centered = self.centered(x)?;
+        if let NormalFactor::Singular(cov) = &self.factor
+            && !cov
+                .in_support(&centered)
+                .map_err(StatsError::InvalidArgument)?
+        {
+            return Ok(f64::NEG_INFINITY);
+        }
+        let mahalanobis = self.squared_distance(&centered)?;
+        Ok(-0.5 * (self.rank() as f64 * (2.0 * PI).ln() + self.log_det + mahalanobis))
     }
 
     pub fn pdf(&self, x: &[f64]) -> Result<f64, StatsError> {
@@ -8574,6 +8614,9 @@ impl MultivariateNormal {
     /// constant is computed once and the centered/forward-solve scratch buffers are
     /// reused across points instead of reallocated per point.
     pub fn logpdf_many(&self, xs: &[Vec<f64>]) -> Result<Vec<f64>, StatsError> {
+        let NormalFactor::Cholesky(chol) = &self.factor else {
+            return xs.iter().map(|x| self.logpdf(x)).collect();
+        };
         let n = self.mean.len();
         let dim = n as f64;
         let const_term = dim * (2.0 * PI).ln() + self.log_det;
@@ -8593,7 +8636,7 @@ impl MultivariateNormal {
                 )));
             }
         }
-        if (0..n).any(|i| self.chol[i][i] == 0.0) {
+        if (0..n).any(|i| chol[i][i] == 0.0) {
             return Err(StatsError::InvalidArgument(
                 "singular lower-triangular system".to_string(),
             ));
@@ -8615,12 +8658,12 @@ impl MultivariateNormal {
             let mut w = vec![vec![0.0_f64; b]; n];
             let mut acc = vec![0.0_f64; b];
             for i in 0..n {
-                let lii = self.chol[i][i];
+                let lii = chol[i][i];
                 for a in acc.iter_mut() {
                     *a = 0.0;
                 }
                 for (k, wk) in w.iter().enumerate().take(i) {
-                    let lik = self.chol[i][k];
+                    let lik = chol[i][k];
                     for (a, &wkp) in acc.iter_mut().zip(wk.iter()) {
                         *a += lik * wkp;
                     }
@@ -8676,11 +8719,22 @@ impl MultivariateNormal {
     pub fn rvs(&self, n: usize, rng: &mut impl Rng) -> Vec<Vec<f64>> {
         let mut samples = Vec::with_capacity(n);
         for _ in 0..n {
-            let z = sample_standard_normals(self.mean.len(), rng);
             let mut sample = self.mean.clone();
-            for (i, row) in self.chol.iter().enumerate() {
-                for (j, &zj) in z.iter().take(i + 1).enumerate() {
-                    sample[i] += row[j] * zj;
+            match &self.factor {
+                NormalFactor::Cholesky(chol) => {
+                    let z = sample_standard_normals(chol.len(), rng);
+                    for (i, row) in chol.iter().enumerate() {
+                        for (j, &zj) in z.iter().take(i + 1).enumerate() {
+                            sample[i] += row[j] * zj;
+                        }
+                    }
+                }
+                NormalFactor::Singular(cov) => {
+                    let z = sample_standard_normals(cov.dim(), rng);
+                    let offsets = cov.colorize(&z).expect("sample dimension matches covariance");
+                    for (value, offset) in sample.iter_mut().zip(offsets) {
+                        *value += offset;
+                    }
                 }
             }
             samples.push(sample);
@@ -77511,7 +77565,7 @@ mod tests {
         // densities need a positive-definite matrix, as `new` does for the same matrix.
         let singular = Covariance::from_diagonal(&[1.0, 0.0]).expect("nonnegative variances");
         let unit_row = Covariance::from_diagonal(&[1.0]).expect("unit variance");
-        assert!(MultivariateNormal::from_covariance(&mean, &singular).is_err());
+        assert!(MultivariateNormal::new(&mean, singular.covariance()).is_err());
         assert!(MultivariateT::from_covariance(&mean, &singular, 5.0).is_err());
         assert!(Wishart::from_covariance(5.0, &singular).is_err());
         assert!(InvWishart::from_covariance(5.0, &singular).is_err());
@@ -77519,6 +77573,57 @@ mod tests {
         assert!(MatrixT::from_covariance(&m, &unit_row, &singular, 5.0).is_err());
         let singular_matrix = vec![vec![1.0, 0.0], vec![0.0, 0.0]];
         assert!(MatrixNormal::new(&m, &[vec![1.0]], &singular_matrix).is_err());
+    }
+
+    #[test]
+    fn singular_normal_uses_the_density_on_its_affine_support() {
+        let cov = Covariance::from_diagonal(&[4.0, 0.0]).unwrap();
+        let normal = MultivariateNormal::from_covariance(&[1.0, -2.0], &cov).unwrap();
+        assert_eq!(normal.rank(), 1);
+        let expected = -0.5 * ((8.0 * PI).ln() + 1.0);
+        let on = vec![3.0, -2.0];
+        let off = vec![3.0, -1.0];
+        assert_close(normal.logpdf(&on).unwrap(), expected, 1e-14, "on support");
+        assert_eq!(normal.logpdf(&off).unwrap(), f64::NEG_INFINITY);
+        assert_eq!(normal.pdf(&off).unwrap(), 0.0);
+        assert_eq!(normal.mahalanobis_squared(&off).unwrap(), 1.0);
+        assert_eq!(
+            normal.logpdf_many(&[on.clone(), off]).unwrap(),
+            [normal.logpdf(&on).unwrap(), f64::NEG_INFINITY]
+        );
+        assert!(normal.logpdf_many(&[on, vec![3.0]]).is_err());
+        assert_close(
+            normal.entropy(),
+            0.5 * (1.0 + (8.0 * PI).ln()),
+            1e-14,
+            "entropy on rank-one support",
+        );
+        let fixed = normal.marginal(&[1]).unwrap();
+        assert_eq!(fixed.rank(), 0);
+        assert_eq!(fixed.pdf(&[-2.0]).unwrap(), 1.0);
+        assert_eq!(fixed.pdf(&[0.0]).unwrap(), 0.0);
+        assert_eq!(normal.marginal(&[0]).unwrap().rank(), 1);
+    }
+
+    #[test]
+    fn singular_normal_preserves_rotated_support_when_sampling() {
+        let cov = Covariance::from_psd(&[vec![1.0, 1.0], vec![1.0, 1.0]]).unwrap();
+        let normal = MultivariateNormal::from_covariance(&[1.0, -2.0], &cov).unwrap();
+        assert_eq!(normal.rank(), 1);
+        let expected = -0.5 * ((4.0 * PI).ln() + 1.0);
+        assert_close(
+            normal.logpdf(&[2.0, -1.0]).unwrap(),
+            expected,
+            1e-14,
+            "logpdf",
+        );
+        assert_eq!(normal.pdf(&[2.0, -2.0]).unwrap(), 0.0);
+        let mut rng = StdRng::seed_from_u64(37);
+        let samples = normal.rvs(32, &mut rng);
+        assert!(samples.iter().any(|x| (x[0] - 1.0).abs() > 0.1));
+        for x in samples {
+            assert_close(x[0] - 1.0, x[1] + 2.0, 1e-14, "sample support");
+        }
     }
 
     #[test]

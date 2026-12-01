@@ -6,9 +6,8 @@
 //! `MultivariateNormal::pdf/logpdf` (Cholesky-based path) vs
 //! scipy across 2D and 3D mean/cov fixtures.
 //!
-//! 4 (mean, cov) fixtures × 4 x-points each × 2 funcs = 32
-//! cases via subprocess. Tol 1e-12 abs (closed-form Cholesky
-//! + log det).
+//! Also checks explicit diagonal covariance objects with singular support and
+//! extreme positive variances. The absolute tolerance is 1e-12.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -18,7 +17,7 @@ use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fsci_conformance::{ArmCounts, CompareLedger};
-use fsci_stats::MultivariateNormal;
+use fsci_stats::{Covariance, MultivariateNormal};
 use serde::{Deserialize, Serialize};
 
 const PACKET_ID: &str = "FSCI-P2C-007";
@@ -31,6 +30,7 @@ struct PointCase {
     func: String,
     mean: Vec<f64>,
     cov: Vec<Vec<f64>>,
+    diagonal: bool,
     x: Vec<f64>,
 }
 
@@ -92,11 +92,18 @@ fn emit_log(log: &DiffLog) {
     fs::write(path, json).expect("write mvn diff log");
 }
 
-fn fsci_eval(func: &str, mean: &[f64], cov: &[Vec<f64>], x: &[f64]) -> Option<f64> {
-    let dist = MultivariateNormal::new(mean, cov).ok()?;
-    let v = match func {
-        "pdf" => dist.pdf(x).ok()?,
-        "logpdf" => dist.logpdf(x).ok()?,
+fn fsci_eval(case: &PointCase) -> Option<f64> {
+    let dist = if case.diagonal {
+        let diag: Vec<f64> = case.cov.iter().enumerate().map(|(i, row)| row[i]).collect();
+        let cov = Covariance::from_diagonal(&diag).ok()?;
+        MultivariateNormal::from_covariance(&case.mean, &cov)
+    } else {
+        MultivariateNormal::new(&case.mean, &case.cov)
+    }
+    .ok()?;
+    let v = match case.func.as_str() {
+        "pdf" => dist.pdf(&case.x).ok()?,
+        "logpdf" => dist.logpdf(&case.x).ok()?,
         _ => return None,
     };
     if v.is_finite() { Some(v) } else { None }
@@ -169,10 +176,26 @@ fn generate_query() -> OracleQuery {
                     func: func.to_string(),
                     mean: mean.clone(),
                     cov: cov.clone(),
+                    diagonal: false,
                     x: x.clone(),
                 });
             }
         }
+    }
+    for (name, variance, null_offset, func) in [
+        ("singular_on", 4.0_f64, 0.0, "logpdf"),
+        ("singular_off", 4.0, 0.25, "pdf"),
+        ("tiny_on", 1e-240, 0.0, "logpdf"),
+        ("huge_on", 1e240, 0.0, "logpdf"),
+    ] {
+        points.push(PointCase {
+            case_id: name.to_string(),
+            func: func.to_string(),
+            mean: vec![0.0, -2.0],
+            cov: vec![vec![variance, 0.0], vec![0.0, 0.0]],
+            diagonal: true,
+            x: vec![variance.sqrt(), -2.0 + null_offset],
+        });
     }
     OracleQuery { points }
 }
@@ -182,7 +205,7 @@ fn scipy_oracle_or_skip(query: &OracleQuery) -> Option<OracleResult> {
 import json
 import math
 import sys
-from scipy.stats import multivariate_normal
+from scipy.stats import Covariance, multivariate_normal
 
 def finite_or_none(v):
     try:
@@ -197,6 +220,8 @@ for case in q["points"]:
     cid = case["case_id"]; func = case["func"]
     mean = case["mean"]; cov = case["cov"]; x = case["x"]
     try:
+        if case["diagonal"]:
+            cov = Covariance.from_diagonal([row[i] for i, row in enumerate(cov)])
         rv = multivariate_normal(mean=mean, cov=cov)
         if func == "pdf":   value = float(rv.pdf(x))
         elif func == "logpdf":value = float(rv.logpdf(x))
@@ -276,12 +301,16 @@ fn diff_stats_mvn() {
         let oracle = pmap.get(&case.case_id).expect("validated oracle");
         // fsci_eval is None when fsci errs or returns a non-finite value; against a
         // SciPy value that is an fsci failure, not a skip.
-        let Some((scipy_v, rust_v)) = ledger.pair(
-            &case.func,
-            &case.case_id,
-            oracle.value,
-            fsci_eval(&case.func, &case.mean, &case.cov, &case.x),
-        ) else {
+        if case.diagonal {
+            assert!(
+                oracle.value.is_some(),
+                "missing SciPy result for {}",
+                case.case_id
+            );
+        }
+        let Some((scipy_v, rust_v)) =
+            ledger.pair(&case.func, &case.case_id, oracle.value, fsci_eval(case))
+        else {
             continue;
         };
         let abs_diff = (rust_v - scipy_v).abs();
