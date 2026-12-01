@@ -57,7 +57,7 @@ fn rmatvec_not_defined() -> SparseError {
 }
 
 /// Validates a row-major block `x` with `rows` rows and returns its column count.
-fn block_columns(operation: &str, x: &[Vec<f64>], rows: usize) -> SparseResult<usize> {
+pub(crate) fn block_columns(operation: &str, x: &[Vec<f64>], rows: usize) -> SparseResult<usize> {
     if x.len() != rows {
         return Err(SparseError::IncompatibleShape {
             message: format!(

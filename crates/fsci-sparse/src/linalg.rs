@@ -5455,6 +5455,97 @@ impl NativeSparseLu {
         Ok(solutions)
     }
 
+
+    /// Solve Aᵀ against several RHS columns, streaming each factor entry once.
+    /// Each lane retains the same scatter order and zero checks as solve_transpose.
+    fn solve_transpose_many(
+        &self,
+        right_hand_sides: &[Vec<f64>],
+    ) -> SparseResult<Vec<Vec<f64>>> {
+        for right_hand_side in right_hand_sides {
+            if right_hand_side.len() != self.n {
+                return Err(SparseError::IncompatibleShape {
+                    message: format!(
+                        "rhs length {} must match matrix size {}",
+                        right_hand_side.len(),
+                        self.n
+                    ),
+                });
+            }
+        }
+        let lane_count = right_hand_sides.len();
+        if lane_count == 0 {
+            return Ok(Vec::new());
+        }
+        SPLU_BLOCKED_PANEL_SOLVE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let panel_size =
+            self.n
+                .checked_mul(lane_count)
+                .ok_or_else(|| SparseError::InvalidArgument {
+                    message: "sparse LU RHS panel size overflows usize".to_string(),
+                })?;
+        let mut panel = vec![0.0; panel_size];
+        for row in 0..self.n {
+            let source = self.fill_perm.as_ref().map_or(row, |fill| fill[row]);
+            for (lane, rhs) in right_hand_sides.iter().enumerate() {
+                panel[row * lane_count + lane] = rhs[source];
+            }
+        }
+
+        // Uᵀ is lower triangular. U's row entries scatter into later panel rows.
+        for row in 0..self.n {
+            let start = self.upper.offsets[row];
+            let end = self.upper.offsets[row + 1];
+            if start == end
+                || self.upper.columns[start] as usize != row
+                || is_sparse_zero_pivot(self.upper.values[start])
+            {
+                return Err(SparseError::SingularMatrix {
+                    message: format!("zero pivot in sparse LU transpose solve at row {row}"),
+                });
+            }
+            let output = row * lane_count;
+            let pivot = self.upper.values[start];
+            for lane in 0..lane_count {
+                panel[output + lane] /= pivot;
+            }
+            for index in start + 1..end {
+                let target = self.upper.columns[index] as usize * lane_count;
+                let multiplier = self.upper.values[index];
+                for lane in 0..lane_count {
+                    let value = panel[output + lane];
+                    if value != 0.0 {
+                        panel[target + lane] -= multiplier * value;
+                    }
+                }
+            }
+        }
+
+        // Lᵀ is unit upper triangular, visited in reverse factor order.
+        for row in (0..self.n).rev() {
+            let output = row * lane_count;
+            for index in self.lower.offsets[row]..self.lower.offsets[row + 1] {
+                let target = self.lower.columns[index] as usize * lane_count;
+                let multiplier = self.lower.values[index];
+                for lane in 0..lane_count {
+                    let value = panel[output + lane];
+                    if value != 0.0 {
+                        panel[target + lane] -= multiplier * value;
+                    }
+                }
+            }
+        }
+
+        let mut solutions = vec![vec![0.0; self.n]; lane_count];
+        let scatter = self.rhs_gather.as_deref().unwrap_or(&self.row_perm);
+        for row in 0..self.n {
+            for (lane, solution) in solutions.iter_mut().enumerate() {
+                solution[scatter[row]] = panel[row * lane_count + lane];
+            }
+        }
+        Ok(solutions)
+    }
+
     #[cfg(test)]
     fn stored_nnz(&self) -> usize {
         self.lower.values.len() + self.upper.values.len()
@@ -6321,35 +6412,9 @@ pub fn splu_solve_transpose(
     }
     match &factorization.lu_internal {
         SparseLuInternal::Dense(lu) => {
-            let u = lu.u();
-            let l = lu.l();
-            let mut y = b.to_vec();
-            for r in 0..n {
-                let pivot = u[(r, r)];
-                if is_sparse_zero_pivot(pivot) {
-                    return Err(SparseError::SingularMatrix {
-                        message: "LU factorization detected singular matrix".to_string(),
-                    });
-                }
-                y[r] /= pivot;
-                let yr = y[r];
-                if yr != 0.0 {
-                    for c in (r + 1)..n {
-                        y[c] -= u[(r, c)] * yr;
-                    }
-                }
-            }
-            for r in (0..n).rev() {
-                let zr = y[r];
-                if zr != 0.0 {
-                    for c in 0..r {
-                        y[c] -= l[(r, c)] * zr;
-                    }
-                }
-            }
-            let mut x = DVector::from_vec(y);
-            lu.p().inv_permute_rows(&mut x);
-            Ok(x.iter().copied().collect())
+            let mut rhs = DMatrix::from_column_slice(n, 1, b);
+            dense_lu_solve_transpose_in_place(lu, &mut rhs)?;
+            Ok(rhs.iter().copied().collect())
         }
         SparseLuInternal::Native(lu) => lu.solve_transpose(b),
         // Both spectral stencils are symmetric (Aᵀ = A).
@@ -6358,23 +6423,114 @@ pub fn splu_solve_transpose(
     }
 }
 
+fn dense_lu_solve_transpose_in_place(
+    lu: &LU<f64, Dyn, Dyn>,
+    rhs: &mut DMatrix<f64>,
+) -> SparseResult<()> {
+    let n = rhs.nrows();
+    let u = lu.u();
+    let l = lu.l();
+    for lane in 0..rhs.ncols() {
+        let mut y = rhs.column_mut(lane);
+        for row in 0..n {
+            let pivot = u[(row, row)];
+            if is_sparse_zero_pivot(pivot) {
+                return Err(SparseError::SingularMatrix {
+                    message: "LU factorization detected singular matrix".to_string(),
+                });
+            }
+            y[row] /= pivot;
+            let value = y[row];
+            if value != 0.0 {
+                for column in row + 1..n {
+                    y[column] -= u[(row, column)] * value;
+                }
+            }
+        }
+        for row in (0..n).rev() {
+            let value = y[row];
+            if value != 0.0 {
+                for column in 0..row {
+                    y[column] -= l[(row, column)] * value;
+                }
+            }
+        }
+    }
+    lu.p().inv_permute_rows(rhs);
+    Ok(())
+}
+
+fn dense_lu_solve_many(
+    lu: &LU<f64, Dyn, Dyn>,
+    n: usize,
+    right_hand_sides: &[Vec<f64>],
+    transpose: bool,
+) -> SparseResult<Vec<Vec<f64>>> {
+    for rhs in right_hand_sides {
+        if rhs.len() != n {
+            return Err(SparseError::IncompatibleShape {
+                message: format!("rhs length {} must match matrix size {n}", rhs.len()),
+            });
+        }
+    }
+    if right_hand_sides.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut panel = DMatrix::from_fn(n, right_hand_sides.len(), |row, lane| {
+        right_hand_sides[lane][row]
+    });
+    if transpose {
+        dense_lu_solve_transpose_in_place(lu, &mut panel)?;
+    } else if !lu.solve_mut(&mut panel) {
+        return Err(SparseError::SingularMatrix {
+            message: "LU factorization detected singular matrix".to_string(),
+        });
+    }
+    Ok(panel
+        .column_iter()
+        .map(|column| column.iter().copied().collect())
+        .collect())
+}
+
 /// Solve one sparse LU factorization against several right-hand sides.
 ///
-/// The outer vector is RHS-major to match repeated `splu_solve` calls. Native
-/// sparse factors pack the working panel as `row * rhs_count + rhs`, so a
-/// triangular row is visited once for every RHS lane rather than once per RHS.
+/// Each outer vector is one RHS column, matching repeated splu_solve calls.
+/// Native factors traverse each triangular row once for all RHS lanes.
 pub fn splu_solve_many(
     factorization: &SparseLuFactorization,
     right_hand_sides: &[Vec<f64>],
 ) -> SparseResult<Vec<Vec<f64>>> {
     match &factorization.lu_internal {
         SparseLuInternal::Native(lu) => lu.solve_many(right_hand_sides),
-        SparseLuInternal::Dense(_)
-        | SparseLuInternal::CubicSpectral(_)
-        | SparseLuInternal::PeriodicCuboidSpectral(_) => right_hand_sides
-            .iter()
-            .map(|right_hand_side| splu_solve(factorization, right_hand_side))
-            .collect(),
+        SparseLuInternal::Dense(lu) => {
+            dense_lu_solve_many(lu, factorization.shape.0, right_hand_sides, false)
+        }
+        SparseLuInternal::CubicSpectral(_) | SparseLuInternal::PeriodicCuboidSpectral(_) => {
+            right_hand_sides
+                .iter()
+                .map(|right_hand_side| splu_solve(factorization, right_hand_side))
+                .collect()
+        }
+    }
+}
+
+/// Solve Aᵀ against several RHS columns using a precomputed LU factorization.
+///
+/// Input and output are RHS-major, with one length-n vector per column.
+/// Native factors stream both triangular factors once for the whole RHS panel.
+pub fn splu_solve_transpose_many(
+    factorization: &SparseLuFactorization,
+    right_hand_sides: &[Vec<f64>],
+) -> SparseResult<Vec<Vec<f64>>> {
+    match &factorization.lu_internal {
+        SparseLuInternal::Native(lu) => lu.solve_transpose_many(right_hand_sides),
+        SparseLuInternal::Dense(lu) => {
+            dense_lu_solve_many(lu, factorization.shape.0, right_hand_sides, true)
+        }
+        // Both spectral factorizations represent symmetric matrices.
+        SparseLuInternal::CubicSpectral(_) | SparseLuInternal::PeriodicCuboidSpectral(_) => {
+            splu_solve_many(factorization, right_hand_sides)
+        }
     }
 }
 
@@ -6396,19 +6552,57 @@ pub struct FactorizedSolve {
 }
 
 impl FactorizedSolve {
-    /// `solve(b)`: the `x` with `A·x = b`.
+    /// Solve A·x = b using the cached factors.
     ///
     /// # Errors
-    /// [`SparseError::IncompatibleShape`] when `b.len()` is not `n` (SciPy: "b is of
-    /// incompatible size").
+    /// Returns IncompatibleShape when b has the wrong length.
     pub fn solve(&self, b: &[f64]) -> SparseResult<Vec<f64>> {
         splu_solve(&self.factorization, b)
+    }
+
+    /// Solve Aᵀ·x = b using the same cached factors.
+    pub fn solve_transpose(&self, b: &[f64]) -> SparseResult<Vec<f64>> {
+        splu_solve_transpose(&self.factorization, b)
+    }
+
+    /// Solve A·X = B, with each outer vector holding one RHS column.
+    pub fn solve_many(&self, right_hand_sides: &[Vec<f64>]) -> SparseResult<Vec<Vec<f64>>> {
+        splu_solve_many(&self.factorization, right_hand_sides)
+    }
+
+    /// Solve Aᵀ·X = B, with each outer vector holding one RHS column.
+    pub fn solve_transpose_many(
+        &self,
+        right_hand_sides: &[Vec<f64>],
+    ) -> SparseResult<Vec<Vec<f64>>> {
+        splu_solve_transpose_many(&self.factorization, right_hand_sides)
     }
 
     /// The cached factorization.
     #[must_use]
     pub const fn factorization(&self) -> &SparseLuFactorization {
         &self.factorization
+    }
+
+    fn solve_block(&self, x: &[Vec<f64>], transpose: bool) -> SparseResult<Vec<Vec<f64>>> {
+        let n = self.factorization.shape.0;
+        let operation = if transpose { "rmatmat" } else { "matmat" };
+        let columns = crate::interface::block_columns(operation, x, n)?;
+        let right_hand_sides: Vec<Vec<f64>> = (0..columns)
+            .map(|column| x.iter().map(|row| row[column]).collect())
+            .collect();
+        let solutions = if transpose {
+            self.solve_transpose_many(&right_hand_sides)?
+        } else {
+            self.solve_many(&right_hand_sides)?
+        };
+        let mut result = vec![vec![0.0; columns]; n];
+        for (column, solution) in solutions.iter().enumerate() {
+            for (row, &value) in result.iter_mut().zip(solution) {
+                row[column] = value;
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -6419,17 +6613,33 @@ impl LinearOperator for FactorizedSolve {
     }
 
     fn matvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
-        if y.len() != self.factorization.shape.0 {
-            return Err(SparseError::IncompatibleShape {
-                message: format!(
-                    "dimension mismatch: output has length {}, expected {}",
-                    y.len(),
-                    self.factorization.shape.0
-                ),
-            });
-        }
+        let n = self.factorization.shape.0;
+        crate::interface::check_application("factorized matvec", x, y, n, n)?;
         y.copy_from_slice(&self.solve(x)?);
         Ok(())
+    }
+
+    fn rmatvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
+        let n = self.factorization.shape.0;
+        crate::interface::check_application("factorized rmatvec", x, y, n, n)?;
+        y.copy_from_slice(&self.solve_transpose(x)?);
+        Ok(())
+    }
+
+    fn matvec(&self, x: &[f64]) -> SparseResult<Vec<f64>> {
+        self.solve(x)
+    }
+
+    fn rmatvec(&self, x: &[f64]) -> SparseResult<Vec<f64>> {
+        self.solve_transpose(x)
+    }
+
+    fn matmat(&self, x: &[Vec<f64>]) -> SparseResult<Vec<Vec<f64>>> {
+        self.solve_block(x, false)
+    }
+
+    fn rmatmat(&self, x: &[Vec<f64>]) -> SparseResult<Vec<Vec<f64>>> {
+        self.solve_block(x, true)
     }
 }
 
@@ -30640,6 +30850,94 @@ mod tests {
         let err = splu_solve_many(&factorization, &[vec![0.0; n - 1]])
             .expect_err("short panel RHS must be rejected");
         assert!(matches!(err, SparseError::IncompatibleShape { .. }));
+
+        check_factorized_panel_operator(&matrix, factorization);
+
+        // A nonsymmetric matrix with a zero leading pivot exercises both
+        // pivot and fill permutations in the transpose scatter.
+        let nonsymmetric = CooMatrix::from_triplets(
+            Shape2D::new(4, 4),
+            vec![2.0, 1.0, 3.0, 1.0, -1.0, 1.0, 4.0, 2.0, 1.0, 5.0],
+            vec![0, 0, 1, 1, 1, 2, 2, 2, 3, 3],
+            vec![1, 3, 0, 1, 2, 0, 2, 3, 1, 3],
+            true,
+        )
+        .expect("COO")
+        .to_csr()
+        .expect("CSR");
+        let csc = nonsymmetric.to_csc().expect("CSC");
+        let dense_factor = factorized(&csc).expect("factorized");
+        assert_eq!(dense_factor.factorization().backend_used, SparseBackend::DenseLu);
+        check_factorized_panel_operator(&nonsymmetric, dense_factor.factorization().clone());
+        for ordering in [PermutationOrdering::Natural, PermutationOrdering::Amd] {
+            let native = splu_native(
+                &csc,
+                LuOptions {
+                    ordering,
+                    ..LuOptions::default()
+                },
+            )
+            .expect("native factorization");
+            check_factorized_panel_operator(&nonsymmetric, native);
+        }
+    }
+
+    fn check_factorized_panel_operator(a: &CsrMatrix, factorization: SparseLuFactorization) {
+        let n = a.shape().rows;
+        let solver = FactorizedSolve { factorization };
+        let before = solver.clone();
+        for lanes in [0, 1, 3, 16] {
+            let rhs: Vec<Vec<f64>> = (0..lanes)
+                .map(|lane| {
+                    (0..n)
+                        .map(|row| {
+                            if lane == 0 {
+                                0.0
+                            } else {
+                                ((row * 13 + lane * 7) as f64 * 0.17).sin()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let block: Vec<Vec<f64>> = (0..n)
+                .map(|row| rhs.iter().map(|column| column[row]).collect())
+                .collect();
+            let normal = crate::splu_solve_many(solver.factorization(), &rhs).expect("normal");
+            let adjoint = crate::splu_solve_transpose_many(solver.factorization(), &rhs)
+                .expect("adjoint");
+            let forward_block = solver.matmat(&block).expect("matmat");
+            let adjoint_block = solver.rmatmat(&block).expect("rmatmat");
+            assert_eq!(forward_block.len(), n);
+            assert_eq!(adjoint_block.len(), n);
+            assert!(forward_block.iter().all(|row| row.len() == lanes));
+            for lane in 0..lanes {
+                let scalar = solver.matvec(&rhs[lane]).expect("matvec");
+                let scalar_adjoint = solver.rmatvec(&rhs[lane]).expect("rmatvec");
+                for row in 0..n {
+                    assert_eq!(normal[lane][row].to_bits(), scalar[row].to_bits());
+                    assert_eq!(adjoint[lane][row].to_bits(), scalar_adjoint[row].to_bits());
+                    assert_eq!(forward_block[row][lane].to_bits(), normal[lane][row].to_bits());
+                    assert_eq!(adjoint_block[row][lane].to_bits(), adjoint[lane][row].to_bits());
+                }
+                assert_close_slice(&a.matvec(&normal[lane]).unwrap(), &rhs[lane], 1e-11);
+                assert_close_slice(&a.rmatvec(&adjoint[lane]).unwrap(), &rhs[lane], 1e-11);
+            }
+        }
+
+        // Refactor different numerical values, then reuse both the old factor
+        // and its clone. No panel state may leak across factorizations.
+        let scaled = crate::ops::scale_csr(a, 1.75).expect("scale");
+        let rebuilt = factorized(&scaled.to_csc().unwrap()).expect("refactor");
+        let rhs = vec![vec![1.0; n], vec![-2.0; n]];
+        let old = solver.solve_transpose_many(&rhs).unwrap();
+        let new = rebuilt.solve_transpose_many(&rhs).unwrap();
+        assert_eq!(old, before.solve_transpose_many(&rhs).unwrap());
+        for (old_column, new_column) in old.iter().zip(&new) {
+            for (&old_value, &new_value) in old_column.iter().zip(new_column) {
+                assert!((old_value / 1.75 - new_value).abs() < 1e-11);
+            }
+        }
     }
 
     fn assert_close_slice(actual: &[f64], expected: &[f64], tol: f64) {
@@ -53951,6 +54249,67 @@ mod factorized_inv_laplacian_nd_tests {
         .expect("gcrotmk");
         assert_eq!(result.info, 0);
         assert!(result.iterations <= 1, "{}", result.iterations);
+    }
+
+
+    #[test]
+    fn factorized_inverse_supports_adjoint_least_squares() {
+        // LSMR applies both the operator and its adjoint. Solving A⁻¹ x = b
+        // should recover A b without materializing the inverse.
+        let a = tridiagonal(300);
+        let solver = factorized(&a.to_csc().unwrap()).unwrap();
+        assert_eq!(solver.factorization().backend_used, SparseBackend::NativeSparseLu);
+        let rhs: Vec<f64> = (0..300).map(|i| (i as f64 * 0.11).sin()).collect();
+        let expected = a.matvec(&rhs).unwrap();
+        let result = lsmr(
+            &solver,
+            &rhs,
+            IterativeSolveOptions {
+                tol: 1e-12,
+                max_iter: Some(300),
+                ..IterativeSolveOptions::default()
+            },
+        )
+        .expect("LSMR with inverse operator");
+        assert!(result.converged);
+        assert!(vec_norm_diff(&result.solution, &expected) / vec_norm(&expected) < 1e-10);
+    }
+
+    #[test]
+    fn factorized_operator_rejects_malformed_blocks_before_solving() {
+        let a = tridiagonal(4).to_csc().unwrap();
+        let solver = factorized(&a).unwrap();
+        for transpose in [false, true] {
+            let run = |b: &[Vec<f64>]| {
+                if transpose {
+                    solver.rmatmat(b)
+                } else {
+                    solver.matmat(b)
+                }
+            };
+            assert!(matches!(
+                run(&vec![vec![1.0; 2]; 3]),
+                Err(SparseError::IncompatibleShape { .. })
+            ));
+            assert!(matches!(
+                run(&[vec![1.0], vec![1.0, 2.0], vec![1.0], vec![1.0]]),
+                Err(SparseError::InvalidShape { .. })
+            ));
+            assert_eq!(run(&vec![Vec::new(); 4]).unwrap(), vec![Vec::<f64>::new(); 4]);
+        }
+        let invalid = vec![vec![1.0; 4], vec![1.0; 3]];
+        assert!(matches!(
+            solver.solve_many(&invalid),
+            Err(SparseError::IncompatibleShape { .. })
+        ));
+        assert!(matches!(
+            solver.solve_transpose_many(&invalid),
+            Err(SparseError::IncompatibleShape { .. })
+        ));
+        let mut output = vec![17.0; 4];
+        assert!(solver.rmatvec_into(&[1.0; 3], &mut output).is_err());
+        assert_eq!(output, vec![17.0; 4]);
+        assert!(solver.rmatvec_into(&[1.0; 4], &mut output[..3]).is_err());
     }
 
     #[test]

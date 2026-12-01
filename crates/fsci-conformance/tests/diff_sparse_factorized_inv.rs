@@ -5,6 +5,8 @@
 //! Arms:
 //! - `factorized`: `factorized(A)(b)` for two right-hand sides per matrix, relative to
 //!   `max|x|`, within 1e-12.
+//! - Batched forward and transpose solves, including LinearOperator block applications,
+//!   agree with SuperLU's matrix-RHS solve to the same tolerance.
 //! - `inv`: the dense values of `inv(A)` relative to `max|A⁻¹|`, within 1e-12, for CSR and CSC
 //!   input (the result keeps the input's format on both sides).
 //! - `inv_pattern`: the stored-entry pattern of `inv(A)` (SciPy keeps `np.flatnonzero` of each
@@ -33,7 +35,16 @@ use serde::{Deserialize, Serialize};
 const PACKET_ID: &str = "FSCI-P2C-007";
 const REQUIRE_SCIPY_ENV: &str = "FSCI_REQUIRE_SCIPY_ORACLE";
 const REL_TOL: f64 = 1.0e-12;
-const ARMS: [&str; 3] = ["factorized", "inv", "inv_pattern"];
+const ARMS: [&str; 8] = [
+    "factorized",
+    "factorized_many",
+    "factorized_transpose",
+    "factorized_transpose_many",
+    "matmat",
+    "rmatmat",
+    "inv",
+    "inv_pattern",
+];
 
 #[derive(Debug, Clone, Serialize)]
 struct Case {
@@ -54,6 +65,9 @@ struct OracleQuery {
 struct OracleCase {
     case_id: String,
     factorized: Option<Vec<Vec<f64>>>,
+    factorized_many: Option<Vec<Vec<f64>>>,
+    factorized_transpose: Option<Vec<Vec<f64>>>,
+    factorized_transpose_many: Option<Vec<Vec<f64>>>,
     factorized_error: Option<String>,
     inv: Option<Vec<Vec<f64>>>,
     inv_format: Option<String>,
@@ -184,6 +198,17 @@ fn generate_query() -> OracleQuery {
         ("tridiag_8".into(), (8, 8), tridiagonal(8), false),
         ("tridiag_40".into(), (40, 40), tridiagonal(40), false),
         ("tridiag_120".into(), (120, 120), tridiagonal(120), false),
+        // Default factorized() routes this case through the native sparse LU.
+        ("tridiag_300".into(), (300, 300), tridiagonal(300), false),
+        (
+            "pivoted_300".into(),
+            (300, 300),
+            tridiagonal(300)
+                .into_iter()
+                .map(|(row, column, value)| ((row + 1) % 300, column, value))
+                .collect(),
+            false,
+        ),
         (
             "random_10".into(),
             (10, 10),
@@ -263,7 +288,7 @@ import sys
 import warnings
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import factorized, inv
+from scipy.sparse.linalg import factorized, inv, splu
 
 warnings.simplefilter("ignore")
 q = json.load(sys.stdin)
@@ -276,11 +301,21 @@ for case in q["cases"]:
     v = [float(t[2]) for t in case["triplets"]]
     A = sp.coo_array((v, (r, c)), shape=(rows, cols)).asformat(case["format"])
     row = {"case_id": cid, "factorized": None, "factorized_error": None, "inv": None,
+           "factorized_many": None, "factorized_transpose": None,
+           "factorized_transpose_many": None,
            "inv_format": None, "inv_pattern": None, "inv_error": None}
     try:
         solve = factorized(A)
         row["factorized"] = [[float(x) for x in solve(np.array(b, dtype=float))]
                              for b in case["rhs"]]
+        lu = splu(A.tocsc())
+        panel = np.asarray(case["rhs"], dtype=float).T.copy(order="F")
+        row["factorized_many"] = lu.solve(panel).T.tolist()
+        row["factorized_transpose"] = [
+            lu.solve(np.asarray(b, dtype=float), trans="T").tolist()
+            for b in case["rhs"]
+        ]
+        row["factorized_transpose_many"] = lu.solve(panel, trans="T").T.tolist()
     except Exception as e:
         row["factorized_error"] = f"{type(e).__name__}: {e}"
     try:
@@ -385,13 +420,36 @@ fn fsci_inverse(case: &Case) -> Result<(Vec<Vec<f64>>, BTreeSet<(usize, usize)>)
     Ok((dense, pattern))
 }
 
-fn fsci_factorized(case: &Case) -> Result<Vec<Vec<f64>>, String> {
+fn transpose(rows: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    (0..rows.first().map_or(0, Vec::len))
+        .map(|column| rows.iter().map(|row| row[column]).collect())
+        .collect()
+}
+
+fn fsci_factorized(case: &Case) -> Result<BTreeMap<&'static str, Vec<Vec<f64>>>, String> {
     let (_, csc) = build(case);
     let solve = factorized(&csc).map_err(|e| e.to_string())?;
-    case.rhs
-        .iter()
-        .map(|b| solve.solve(b).map_err(|e| e.to_string()))
-        .collect()
+    let block = transpose(&case.rhs);
+    [
+        (
+            "factorized",
+            case.rhs.iter().map(|b| solve.solve(b)).collect(),
+        ),
+        ("factorized_many", solve.solve_many(&case.rhs)),
+        (
+            "factorized_transpose",
+            case.rhs.iter().map(|b| solve.solve_transpose(b)).collect(),
+        ),
+        (
+            "factorized_transpose_many",
+            solve.solve_transpose_many(&case.rhs),
+        ),
+        ("matmat", solve.matmat(&block).map(|rows| transpose(&rows))),
+        ("rmatmat", solve.rmatmat(&block).map(|rows| transpose(&rows))),
+    ]
+    .into_iter()
+    .map(|(arm, result)| result.map(|values| (arm, values)).map_err(|e| e.to_string()))
+    .collect()
 }
 
 fn relative_max_diff(scipy: &[Vec<f64>], fsci: &[Vec<f64>]) -> f64 {
@@ -457,18 +515,31 @@ fn diff_sparse_factorized_inv() {
             continue;
         };
 
-        // factorized
+        // Reuse one factor for vector and block applications in both directions.
         let fsci = fsci_factorized(case);
-        if scipy.factorized_error.is_some() {
-            ledger.expected_raise("factorized", id, fsci.is_err());
-        } else {
-            match (scipy.factorized.as_ref(), fsci) {
-                (Some(s), Ok(f)) => {
-                    let metric = relative_max_diff(s, &f) / REL_TOL;
-                    record(&mut ledger, id, "factorized", metric);
+        for (arm, expected) in [
+            ("factorized", scipy.factorized.as_ref()),
+            ("factorized_many", scipy.factorized_many.as_ref()),
+            ("factorized_transpose", scipy.factorized_transpose.as_ref()),
+            (
+                "factorized_transpose_many",
+                scipy.factorized_transpose_many.as_ref(),
+            ),
+            ("matmat", scipy.factorized_many.as_ref()),
+            ("rmatmat", scipy.factorized_transpose_many.as_ref()),
+        ] {
+            if scipy.factorized_error.is_some() {
+                ledger.expected_raise(arm, id, fsci.is_err());
+            } else {
+                match (expected, &fsci) {
+                    (Some(s), Ok(products)) => {
+                        let values = products.get(arm).expect("all solve arms are evaluated");
+                        let metric = relative_max_diff(s, values) / REL_TOL;
+                        record(&mut ledger, id, arm, metric);
+                    }
+                    (None, _) => ledger.oracle_missing(arm, id, "no value"),
+                    (Some(_), Err(e)) => ledger.rust_failed(arm, id, e),
                 }
-                (None, _) => ledger.oracle_missing("factorized", id, "no value"),
-                (Some(_), Err(e)) => ledger.rust_failed("factorized", id, &e),
             }
         }
 

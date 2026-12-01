@@ -299,7 +299,9 @@ pub use linalg::{
     splu_factor_payload_bytes,
     splu_native,
     splu_solve,
+    splu_solve_many,
     splu_solve_transpose,
+    splu_solve_transpose_many,
     spmm,
     spmv,
     // Direct solvers
