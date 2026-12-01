@@ -1657,6 +1657,102 @@ pub(crate) fn landau_mle(data: &[f64]) -> Result<crate::Landau, FitError> {
     Ok(distribution)
 }
 
+/// Estimate both support endpoints and the apex by local maximum likelihood.
+/// Search in the sample's unit range so optimizer tolerances are independent of
+/// units. Nonnegative margins keep every trial support around the sample. The
+/// apex of a likelihood maximum lies between the smallest and largest sample.
+pub(crate) fn triangular_mle(data: &[f64]) -> Result<crate::Triangular, FitError> {
+    validate_shape_sample(data, 3, "Triangular")?;
+    let minimum = data.iter().copied().fold(f64::INFINITY, f64::min);
+    let maximum = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let width = maximum - minimum;
+    if !width.is_finite() || width <= 0.0 {
+        return Err(FitError::NonConvergent(
+            "Triangular MLE requires a positive, finite sample range".into(),
+        ));
+    }
+    let standardized: Vec<_> = data.iter().map(|&x| (x - minimum) / width).collect();
+    let starts = crate::quantile(&standardized, &[0.25, 0.5, 0.75]);
+    let mut best: Option<MleResult<crate::Triangular>> = None;
+    let mut failure = FitError::NonConvergent("Triangular MLE did not converge".into());
+    let bounded = |initial, upper| MleParameter::Bounded {
+        initial,
+        lower: 0.0,
+        upper,
+    };
+    // Include the increasing/decreasing triangles explicitly. At these support
+    // boundaries the optimum has both its apex and one endpoint on an extreme
+    // observation, which a fully free simplex need not reach simultaneously.
+    let parameter_sets = [
+        [
+            bounded(starts[0], 1.0),
+            bounded(0.05, f64::INFINITY),
+            bounded(0.05, f64::INFINITY),
+        ],
+        [
+            bounded(starts[1], 1.0),
+            bounded(0.05, f64::INFINITY),
+            bounded(0.05, f64::INFINITY),
+        ],
+        [
+            bounded(starts[2], 1.0),
+            bounded(0.05, f64::INFINITY),
+            bounded(0.05, f64::INFINITY),
+        ],
+        [
+            MleParameter::Fixed(0.0),
+            MleParameter::Fixed(0.0),
+            MleParameter::Positive(0.1),
+        ],
+        [
+            MleParameter::Fixed(1.0),
+            MleParameter::Positive(0.1),
+            MleParameter::Fixed(0.0),
+        ],
+    ];
+    for parameters in parameter_sets {
+        let result = fit_mle(
+            &standardized,
+            &parameters,
+            |p| {
+                Some(crate::Triangular {
+                    left: -p[1],
+                    mode: p[0],
+                    right: 1.0 + p[2],
+                })
+            },
+            MleOptions::default(),
+        );
+        match result {
+            Ok(candidate) => {
+                if best.as_ref().is_none_or(|previous| {
+                    candidate.negative_log_likelihood < previous.negative_log_likelihood
+                }) {
+                    best = Some(candidate);
+                }
+            }
+            Err(error) => failure = error,
+        }
+    }
+    let fitted = best.ok_or(failure)?.distribution;
+    let distribution = crate::Triangular {
+        left: width.mul_add(fitted.left, minimum),
+        mode: width.mul_add(fitted.mode, minimum),
+        right: width.mul_add(fitted.right, minimum),
+    };
+    if !distribution.left.is_finite()
+        || !distribution.right.is_finite()
+        || !distribution.mode.is_finite()
+        || distribution.left >= distribution.right
+        || data.iter().any(|&x| !distribution.logpdf(x).is_finite())
+    {
+        return Err(FitError::NonConvergent(
+            "Triangular MLE is not representable with finite parameters and log densities".into(),
+        ));
+    }
+    Ok(distribution)
+}
+
 /// Work in the sample's unit range. Nonnegative margins keep every observation
 /// inside the trial support while c <= d preserves the ordered plateau. Multiple
 /// starts prevent a collapsed uniform/triangular simplex from hiding an interior
@@ -4976,7 +5072,96 @@ mod interval_likelihood_tests {
 #[cfg(test)]
 mod location_scale_fit_tests {
     use super::*;
-    use crate::{Landau, Trapezoid};
+    use crate::{Landau, Trapezoid, Triangular};
+    use std::f64::consts::LN_2;
+
+    #[test]
+    fn triangular_mle_fits_boundary_and_interior_likelihoods() {
+        let sample = [0.0, 0.0, 1.0];
+        let fitted = Triangular::try_fit(&sample).unwrap();
+        // The decreasing triangle has left=mode=0. Its endpoint score
+        // 1/(right-1) - 4/right vanishes at right=4/3.
+        assert_eq!(fitted.left, 0.0);
+        assert_eq!(fitted.mode, 0.0);
+        assert!((fitted.right - 4.0 / 3.0).abs() < 1.0e-7);
+        assert!(
+            (sample.iter().map(|&x| fitted.logpdf(x)).sum::<f64>() - (27.0_f64 / 32.0).ln()).abs()
+                < 1.0e-12
+        );
+        assert_eq!(Triangular::fit(&sample), fitted);
+
+        let data = [0.0, 0.4, 0.5, 0.5, 0.5, 0.6, 1.0];
+        let fit = Triangular::try_fit(&data).unwrap();
+        // At the symmetric maximum, mode=0.5 and the distance A from mode
+        // to either endpoint solves 3.5*A^2 - 2.7*A + 0.275 = 0.
+        let extent = (2.7 + 3.44_f64.sqrt()) / 7.0;
+        assert!((fit.mode - 0.5).abs() < 1.0e-7);
+        assert!((fit.left - (0.5 - extent)).abs() < 1.0e-7);
+        assert!((fit.right - (0.5 + extent)).abs() < 1.0e-7);
+        assert!(data.iter().all(|&x| fit.logpdf(x).is_finite()));
+    }
+
+    #[test]
+    fn triangular_mle_is_affine_equivariant_at_extreme_scales() {
+        let data = [0.0, 0.4, 0.5, 0.5, 0.5, 0.6, 1.0];
+        let reference = Triangular::try_fit(&data).unwrap();
+        for scale in [1.0e-200_f64, 1.0e200] {
+            let offset = 8.0 * scale;
+            let transformed: Vec<_> = data.iter().map(|&x| scale.mul_add(x, offset)).collect();
+            let fitted = Triangular::try_fit(&transformed).unwrap();
+            for (got, expected) in [
+                (fitted.left, reference.left),
+                (fitted.mode, reference.mode),
+                (fitted.right, reference.right),
+            ] {
+                assert!(((got - offset) / scale - expected).abs() < 1.0e-5);
+            }
+            assert!(transformed.iter().all(|&x| fitted.logpdf(x).is_finite()));
+        }
+    }
+
+    #[test]
+    fn triangular_log_density_preserves_small_and_large_scales() {
+        for scale in [1.0e-200, 1.0e200] {
+            let distribution = Triangular::new(0.0, scale, 2.0 * scale);
+            assert!((distribution.logpdf(0.5 * scale) + scale.ln() + LN_2).abs() < 1.0e-12);
+            assert!((distribution.pdf(0.5 * scale) * scale - 0.5).abs() < 1.0e-14);
+            assert!((distribution.logpdf(scale) + scale.ln()).abs() < 1.0e-12);
+            assert_eq!(distribution.logpdf(0.0), f64::NEG_INFINITY);
+            assert_eq!(distribution.logpdf(2.0 * scale), f64::NEG_INFINITY);
+        }
+        assert_eq!(Triangular::new(0.0, 0.0, 1.0).logpdf(0.0), LN_2);
+        assert_eq!(Triangular::new(0.0, 1.0, 1.0).logpdf(1.0), LN_2);
+        assert!(Triangular::new(0.0, 0.5, 1.0).logpdf(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn triangular_mle_validates_samples_and_hardened_budget() {
+        use crate::{with_hardened_stats_caps, with_stats_runtime_mode};
+
+        assert!(matches!(
+            Triangular::try_fit(&[]),
+            Err(FitError::InsufficientData { .. })
+        ));
+        assert!(matches!(
+            Triangular::try_fit(&[1.0; 3]),
+            Err(FitError::NonConvergent(_))
+        ));
+        assert!(matches!(
+            Triangular::try_fit(&[0.0, 1.0, f64::NAN]),
+            Err(FitError::UnsupportedData(_))
+        ));
+        with_stats_runtime_mode(RuntimeMode::Hardened, || {
+            with_hardened_stats_caps(2, 2, || {
+                assert!(matches!(
+                    Triangular::try_fit(&[0.0, 1.0, 2.0]),
+                    Err(FitError::ResourceExhausted { .. })
+                ));
+            });
+        });
+    }
+
+
 
     #[test]
     fn landau_mle_rejects_undefined_and_unbounded_samples() {

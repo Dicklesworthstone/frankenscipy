@@ -18835,8 +18835,8 @@ impl ContinuousDistribution for Laplace {
 // Triangular Distribution
 // ══════════════════════════════════════════════════════════════════════
 
-/// When `true`, [`Triangular`]'s `fit` runs its finite-check/min/max/Σ as four separate passes
-/// (the ORIG behaviour); default `false` fuses them into one traversal. Byte-identical.
+/// Historical reduction benchmark flag. Triangular fitting now uses maximum
+/// likelihood optimization for both settings.
 #[doc(hidden)]
 pub static TRIANGULAR_FIT_FUSE_DISABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -18878,22 +18878,48 @@ impl ContinuousDistribution for Triangular {
     }
 
     fn pdf(&self, x: f64) -> f64 {
-        let (a, c, b) = (self.left, self.mode, self.right);
-        if x < a || x > b {
-            0.0
-        } else if c == b {
-            // Degenerate: right-skewed triangle (mode == right)
-            if x == b {
-                2.0 / (b - a)
-            } else {
-                2.0 * (x - a) / ((b - a) * (b - a))
-            }
-        } else if x < c {
-            2.0 * (x - a) / ((b - a) * (c - a))
-        } else if x == c {
-            2.0 / (b - a)
+        if x < self.left || x > self.right {
+            return 0.0;
+        }
+        let width = self.right - self.left;
+        if width.is_infinite() {
+            return self.logpdf(x).exp();
+        }
+        let relative_height = if x == self.mode {
+            1.0
+        } else if x < self.mode {
+            (x - self.left) / (self.mode - self.left)
         } else {
-            2.0 * (b - x) / ((b - a) * (b - c))
+            (self.right - x) / (self.right - self.mode)
+        };
+        // Form the bounded height ratio first. Multiplying two support widths
+        // underflows or overflows at scales where the density is still finite.
+        (2.0 * relative_height) / width
+    }
+
+    fn logpdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < self.left || x > self.right {
+            return f64::NEG_INFINITY;
+        }
+        let log_distance = |high: f64, low: f64| {
+            let distance = high - low;
+            if distance.is_infinite() && high.is_finite() && low.is_finite() {
+                (0.5 * high - 0.5 * low).ln() + LN_2
+            } else {
+                distance.ln()
+            }
+        };
+        let log_width = log_distance(self.right, self.left);
+        if x == self.mode {
+            return LN_2 - log_width;
+        }
+        if x < self.mode {
+            LN_2 + log_distance(x, self.left) - log_width - log_distance(self.mode, self.left)
+        } else {
+            LN_2 + log_distance(self.right, x) - log_width - log_distance(self.right, self.mode)
         }
     }
 
@@ -18970,75 +18996,15 @@ impl ContinuousDistribution for Triangular {
     }
 
     fn fit(data: &[f64]) -> Self {
-        let nan = Self {
+        Self::try_fit(data).unwrap_or(Self {
             left: f64::NAN,
             mode: f64::NAN,
             right: f64::NAN,
-        };
-        if data.len() < 3 {
-            return nan;
-        }
-        let (left, right, sum, all_finite) =
-            if TRIANGULAR_FIT_FUSE_DISABLE.load(std::sync::atomic::Ordering::Relaxed) {
-                // ORIG: four separate traversals (finite-check, min, max, sum).
-                if data.iter().any(|v| !v.is_finite()) {
-                    return nan;
-                }
-                (
-                    data.iter().cloned().fold(f64::INFINITY, f64::min),
-                    data.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                    data.iter().sum::<f64>(),
-                    true,
-                )
-            } else {
-                // FUSED: finite-check + min + max + Σ in ONE pass. BYTE-IDENTICAL — Σ stays a
-                // left-to-right `+=` from 0.0 (== iter().sum()), min/max use the same f64::min/max
-                // (order-independent), and the finite guard is carried as a flag; if it trips we
-                // return `nan` exactly as the original early-out would (partial min/max/Σ discarded).
-                let mut left = f64::INFINITY;
-                let mut right = f64::NEG_INFINITY;
-                let mut sum = 0.0f64;
-                let mut all_finite = true;
-                for &v in data {
-                    if !v.is_finite() {
-                        all_finite = false;
-                    }
-                    left = f64::min(left, v);
-                    right = f64::max(right, v);
-                    sum += v;
-                }
-                (left, right, sum, all_finite)
-            };
-        if !all_finite || left >= right {
-            return nan;
-        }
-        let n = data.len() as f64;
-        let mean = sum / n;
-        let mode = 3.0 * mean - left - right;
-        let mode = mode.clamp(left, right);
-        Self { left, mode, right }
+        })
     }
 
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        // [frankenscipy-sf2ax]: typed-error counterpart to fit().
-        if data.len() < 3 {
-            return Err(FitError::InsufficientData {
-                required: 3,
-                actual: data.len(),
-            });
-        }
-        if data.iter().any(|v| !v.is_finite()) {
-            return Err(FitError::UnsupportedData(
-                "Triangular requires finite samples".into(),
-            ));
-        }
-        let fitted = Self::fit(data);
-        if !fitted.left.is_finite() || !fitted.right.is_finite() || fitted.left >= fitted.right {
-            return Err(FitError::NonConvergent(
-                "Triangular fit produced degenerate (left >= right) bounds".into(),
-            ));
-        }
-        Ok(fitted)
+        mle::triangular_mle(data)
     }
 
     fn entropy(&self) -> f64 {
