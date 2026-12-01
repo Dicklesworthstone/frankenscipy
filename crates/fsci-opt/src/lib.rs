@@ -2831,7 +2831,10 @@ where
 /// Each proposed starting point is projected into the box before its local fit.
 /// General constraints are handled by the local solver. The returned objective
 /// and maximum constraint violation belong to the reported local minimum.
-/// Evaluation counts include all local fits. An explicit local `tol` takes
+/// An error starting the initial fit is returned. After initialization, a trial
+/// that fails to produce a local result is rejected. Objective evaluations
+/// include these rejected attempts. Derivative counts sum the counts reported
+/// by the local solver when it returns a result. An explicit local `tol` takes
 /// precedence over [`BasinhoppingOptions::minimizer_tol`].
 pub fn basinhopping_with_minimizer<F>(
     func: F,
@@ -2912,29 +2915,38 @@ where
         tol: minimizer.tol.or(opts.minimizer_tol),
         ..minimizer
     };
+    let total_nfev = std::cell::Cell::new(0_usize);
+    let counted = |x: &[f64]| {
+        total_nfev.set(total_nfev.get() + 1);
+        func(x)
+    };
     let run_local = |start: &mut [f64]| {
         if let Some(bounds) = minimizer.bounds {
             minimize::project_onto_bounds(start, bounds);
         }
-        minimize(&func, start, minimizer)
+        minimize(counted, start, minimizer)
     };
     let local_result = run_local(&mut x0.to_vec())?;
 
     // SciPy: `res.success = res.lowest_optimization_result.success` -- the verdict belongs to
     // the local minimisation that produced the reported point (frankenscipy-szq1n.7).
-    let mut best_success = local_result.success;
-    let mut best_status = local_result.status;
+    let mut best_success = local_result.success && local_result.fun.is_some_and(f64::is_finite);
+    let (mut best_status, mut best_message) = if local_result.success && !best_success {
+        (
+            ConvergenceStatus::NanEncountered,
+            String::from("initial local minimum has no finite objective"),
+        )
+    } else {
+        (local_result.status, local_result.message)
+    };
     let mut best_maxcv = local_result.maxcv;
-    let mut best_message = local_result.message.clone();
     let mut x_current = local_result.x;
     let mut f_current = local_result.fun.unwrap_or(f64::INFINITY);
     let mut x_best = x_current.clone();
     let mut f_best = f_current;
-    let mut current_success = local_result.success;
-    let mut total_nfev = local_result.nfev;
+    let mut current_success = best_success;
     let mut total_njev = local_result.njev;
     let mut total_nhev = local_result.nhev;
-    let mut total_nit = 0;
     let mut accepted = 0_usize;
     let mut stepsize = opts.stepsize;
 
@@ -2953,17 +2965,27 @@ where
             .map(|&xi| xi + stepsize * rng.random_range(-1.0..1.0))
             .collect();
 
-        // Local minimization from perturbed point.
-        let result = run_local(&mut x_perturbed)?;
-        total_nit += 1;
-
-        total_nfev += result.nfev;
+        // The initial fit above used the same options. An error at a perturbed
+        // point rejects that proposal and leaves the incumbent available.
+        let Ok(result) = run_local(&mut x_perturbed) else {
+            continue;
+        };
         total_njev += result.njev;
         total_nhev += result.nhev;
         let f_new = result.fun.unwrap_or(f64::INFINITY);
         let draw = rng.random_range(0.0..1.0);
+        if !f_new.is_finite() {
+            continue;
+        }
+        // A failed local fit can carry Some(NaN). Its energy is unavailable
+        // for Metropolis comparison; a finite candidate can restart the chain.
+        let delta = if f_current.is_finite() {
+            f_new - f_current
+        } else {
+            f64::NEG_INFINITY
+        };
         if !basinhopping_accept(
-            f_new - f_current,
+            delta,
             opts.temperature,
             draw,
             result.success,
@@ -3001,10 +3023,10 @@ where
                 opts.niter
             )
         },
-        nfev: total_nfev,
+        nfev: total_nfev.get(),
         njev: total_njev,
         nhev: total_nhev,
-        nit: total_nit,
+        nit: opts.niter,
         jac: None,
         hess_inv: None,
         maxcv: best_maxcv,
@@ -10259,6 +10281,62 @@ mod tests {
         )
         .expect_err("unbounded BFGS cannot enforce a lower bound");
         assert!(matches!(err, OptError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn basinhopping_recovers_from_nan_initial_local_minimum() {
+        let result = super::basinhopping_with_minimizer(
+            |x| if x[0] == 0.0 { f64::NAN } else { 1.0 },
+            &[0.0],
+            BasinhoppingOptions {
+                niter: 4,
+                temperature: 0.0,
+                seed: Some(43),
+                ..Default::default()
+            },
+            MinimizeOptions {
+                method: Some(OptimizeMethod::Bfgs),
+                gradient: Some(|_| vec![0.0]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(result.success);
+        assert_ne!(result.x[0], 0.0);
+        assert_eq!(result.fun, Some(1.0));
+        assert_eq!(result.nfev, 5);
+    }
+
+    #[test]
+    fn basinhopping_counts_failed_trial_evaluations_and_keeps_incumbent() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let objective = |x: &[f64]| {
+            calls.set(calls.get() + 1);
+            if x[0] == 0.0 { 2.0 } else { f64::NAN }
+        };
+        let minimizer = MinimizeOptions {
+            method: Some(OptimizeMethod::Tnc),
+            gradient: Some(|_| vec![0.0]),
+            ..Default::default()
+        };
+        let opts = BasinhoppingOptions {
+            niter: 8,
+            seed: Some(43),
+            ..Default::default()
+        };
+        // TNC returns Err during each nonzero proposal's first objective call.
+        let result =
+            super::basinhopping_with_minimizer(objective, &[0.0], opts.clone(), minimizer).unwrap();
+        assert!(result.success);
+        assert_eq!(result.x, [0.0]);
+        assert_eq!(result.fun, Some(2.0));
+        assert_eq!((result.nit, result.nfev, result.njev), (8, 9, 1));
+        assert_eq!(result.nfev, calls.get());
+
+        // The same error on the initial fit has no incumbent and is returned.
+        assert!(super::basinhopping_with_minimizer(objective, &[1.0], opts, minimizer).is_err());
     }
 
     #[test]
