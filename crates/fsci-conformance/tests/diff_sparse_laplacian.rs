@@ -12,7 +12,10 @@ use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fsci_conformance::{ArmCounts, CompareLedger};
-use fsci_sparse::{CsrMatrix, Shape2D, laplacian};
+use fsci_sparse::{
+    CsrMatrix, LaplacianOptions, LinearOperator, Shape2D, laplacian, laplacian_operator,
+    laplacian_with_options,
+};
 use serde::{Deserialize, Serialize};
 
 const PACKET_ID: &str = "FSCI-P2C-007";
@@ -26,6 +29,8 @@ struct PointCase {
     cols: usize,
     adj_flat: Vec<f64>,
     normed: bool,
+    use_out_degree: bool,
+    symmetrized: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +42,9 @@ struct OracleQuery {
 struct PointArm {
     case_id: String,
     matrix: Option<Vec<f64>>,
+    degree: Option<Vec<f64>>,
+    forward: Option<Vec<f64>>,
+    adjoint: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,7 +147,28 @@ fn generate_query() -> OracleQuery {
                 cols: *n,
                 adj_flat: adj.to_vec(),
                 normed,
+                use_out_degree: false,
+                symmetrized: false,
             });
+        }
+    }
+    // Asymmetric weights, stored self-loops, and an isolated vertex.
+    let directed = vec![
+        8.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 4.0, 1.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    for use_out_degree in [false, true] {
+        for symmetrized in [false, true] {
+            for normed in [false, true] {
+                points.push(PointCase {
+                    case_id: format!("directed_out{use_out_degree}_sym{symmetrized}_norm{normed}"),
+                    rows: 4,
+                    cols: 4,
+                    adj_flat: directed.clone(),
+                    normed,
+                    use_out_degree,
+                    symmetrized,
+                });
+            }
         }
     }
     OracleQuery { points }
@@ -172,13 +201,17 @@ for case in q["points"]:
     adj = np.array(case["adj_flat"], dtype=float).reshape(r, c)
     normed = bool(case["normed"])
     try:
-        L = laplacian(csr_matrix(adj), normed=normed)
+        options = dict(normed=normed, use_out_degree=case["use_out_degree"], symmetrized=case["symmetrized"])
+        L, d = laplacian(csr_matrix(adj), return_diag=True, **options)
+        op = laplacian(csr_matrix(adj), form="lo", **options)
+        x = np.arange(r, dtype=float)[:, None] - 1.5
         # L can be sparse; densify
         if hasattr(L, "todense"):
             arr = np.asarray(L.todense())
         else:
             arr = np.asarray(L)
-        points.append({"case_id": cid, "matrix": finite_or_none(arr)})
+        points.append({"case_id": cid, "matrix": finite_or_none(arr), "degree": finite_or_none(d),
+                       "forward": finite_or_none(op.matmat(x)), "adjoint": finite_or_none(arr.T @ x)})
     except Exception:
         points.append({"case_id": cid, "matrix": None})
 print(json.dumps({"points": points}))
@@ -246,16 +279,40 @@ fn diff_sparse_laplacian() {
     let start = Instant::now();
     let mut diffs = Vec::new();
     let mut max_overall = 0.0_f64;
-    let mut ledger = CompareLedger::new("diff_sparse_laplacian", &["laplacian"]);
+    let arms = ["laplacian", "degree", "operator_degree", "forward", "adjoint"];
+    let mut ledger = CompareLedger::new("diff_sparse_laplacian", &arms);
 
     for case in &query.points {
         let scipy_arm = pmap.get(&case.case_id).expect("validated oracle");
         let csr = dense_to_csr(case.rows, case.cols, &case.adj_flat);
-        let lap = laplacian(&csr, case.normed);
-        if let Err(err) = &lap {
-            // An fsci error where SciPy returned a finite Laplacian is a divergence; the
-            // ledger records it as an fsci failure.
-            eprintln!("laplacian: fsci error on {}: {err:?}", case.case_id);
+        let options = LaplacianOptions {
+            normed: case.normed,
+            use_out_degree: case.use_out_degree,
+            symmetrized: case.symmetrized,
+        };
+        let (lap, degree) = laplacian_with_options(&csr, options)
+            .expect("finite square graph must produce an explicit Laplacian");
+        if !options.use_out_degree && !options.symmetrized {
+            assert_eq!(lap, laplacian(&csr, case.normed).unwrap());
+        }
+        let op = laplacian_operator(&csr, options).expect("finite square graph must produce an operator");
+        let x: Vec<f64> = (0..case.rows).map(|i| i as f64 - 1.5).collect();
+        let forward = op.matvec(&x).unwrap();
+        let adjoint = op.rmatvec(&x).unwrap();
+        let mut product_diff = 0.0_f64;
+        for (arm, expected, actual) in [
+            ("degree", scipy_arm.degree.as_deref(), degree.as_slice()),
+            ("operator_degree", scipy_arm.degree.as_deref(), op.degree_scaling()),
+            ("forward", scipy_arm.forward.as_deref(), forward.as_slice()),
+            ("adjoint", scipy_arm.adjoint.as_deref(), adjoint.as_slice()),
+        ] {
+            if let Some((expected, actual)) = ledger.slices(arm, &case.case_id, expected, Some(actual)) {
+                let delta = expected.iter().zip(actual).map(|(e, v)| (e - v).abs()).fold(0.0_f64, f64::max);
+                product_diff = product_diff.max(delta);
+                ledger.compared(arm, &case.case_id, delta <= ABS_TOL);
+            } else {
+                panic!("missing finite {arm} comparison for {}", case.case_id);
+            }
         }
         // `laplacian` returns canonical CSR (857ecbe9d), restored under
         // frankenscipy-laplacian-dense-regression-4lfu1, so this scatters the
@@ -278,7 +335,7 @@ fn diff_sparse_laplacian() {
         // HEAD and is what 4lfu1 tracks. Do not "fix" a future compile break
         // here by adapting to whichever shape happens to be current — that is
         // what left the unit tests in fsci-sparse green across the same change.
-        let fsci_flat = lap.ok().map(|lap| {
+        let fsci_flat = {
             let mut flat = vec![0.0; case.rows * case.cols];
             for row in 0..case.rows {
                 for entry in lap.indptr()[row]..lap.indptr()[row + 1] {
@@ -286,12 +343,12 @@ fn diff_sparse_laplacian() {
                 }
             }
             flat
-        });
+        };
         let Some((expected, flat)) = ledger.slices(
             "laplacian",
             &case.case_id,
             scipy_arm.matrix.as_deref(),
-            fsci_flat.as_deref(),
+            Some(&fsci_flat),
         ) else {
             continue;
         };
@@ -300,8 +357,9 @@ fn diff_sparse_laplacian() {
             .zip(expected.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
-        max_overall = max_overall.max(abs_d);
         ledger.compared("laplacian", &case.case_id, abs_d <= ABS_TOL);
+        let abs_d = abs_d.max(product_diff);
+        max_overall = max_overall.max(abs_d);
         diffs.push(CaseDiff {
             case_id: case.case_id.clone(),
             abs_diff: abs_d,

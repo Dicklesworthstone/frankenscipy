@@ -47551,34 +47551,31 @@ pub static LAPLACIAN_FORCE_SERIAL: std::sync::atomic::AtomicBool =
 pub static LAPLACIAN_FORCE_DENSE_REFERENCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Degree vector of `scipy.sparse.csgraph.laplacian` with its default
-/// `use_out_degree=False`: `m.sum(axis=0) - m.diagonal()`, the SIGNED in-degree
-/// (column sum) with self-loops excluded.
+/// Signed column (in-degree) or row (out-degree) sums with self-loops excluded.
 ///
 /// br-szq1n.3: this used to be the out-degree of `|w|` (a row sum of absolute
 /// values), which agrees with SciPy only for symmetric non-negative graphs;
 /// asymmetric or signed graphs got a different diagonal.
-fn laplacian_degrees(graph: &CsrMatrix) -> Vec<f64> {
+fn laplacian_degrees(graph: &CsrMatrix, use_out_degree: bool) -> Vec<f64> {
     let n = graph.shape().rows;
     let indptr = graph.indptr();
     let indices = graph.indices();
     let data = graph.data();
-    let mut column_sum = vec![0.0f64; n];
+    let mut degree = vec![0.0f64; n];
     let mut diagonal = vec![0.0f64; n];
     for row in 0..n {
         for idx in indptr[row]..indptr[row + 1] {
             let column = indices[idx];
-            column_sum[column] += data[idx];
+            degree[if use_out_degree { row } else { column }] += data[idx];
             if column == row {
                 diagonal[row] += data[idx];
             }
         }
     }
-    column_sum
-        .iter()
-        .zip(&diagonal)
-        .map(|(sum, diag)| sum - diag)
-        .collect()
+    for (sum, diag) in degree.iter_mut().zip(diagonal) {
+        *sum -= diag;
+    }
+    degree
 }
 
 /// SciPy's normalization divisor per node: `sqrt(w)`, or 1 for an isolated node
@@ -47699,6 +47696,7 @@ fn direct_canonical_laplacian(
     graph: &CsrMatrix,
     normed: bool,
     degree: &[f64],
+    scale: &[f64],
 ) -> SparseResult<CsrMatrix> {
     let n = graph.shape().rows;
     let capacity = graph
@@ -47711,12 +47709,6 @@ fn direct_canonical_laplacian(
     let mut output_indices = Vec::with_capacity(capacity);
     let mut output_indptr = Vec::with_capacity(n + 1);
     output_indptr.push(0);
-
-    let scale = if normed {
-        laplacian_norm_scale(degree)
-    } else {
-        Vec::new()
-    };
 
     let input_meta = graph.canonical_meta();
     if input_meta.sorted_indices && input_meta.deduplicated {
@@ -47742,7 +47734,7 @@ fn direct_canonical_laplacian(
                         row,
                         column,
                         normed,
-                        &scale,
+                        scale,
                     ));
                 }
             }
@@ -47764,7 +47756,7 @@ fn direct_canonical_laplacian(
                 // Each stored entry is scaled on its own, then duplicates are summed
                 // (SciPy scales the COO entries before any conversion sums them). The
                 // first entry is inserted as-is so a lone -0.0 keeps its sign.
-                let value = laplacian_offdiag(graph.data()[entry], row, column, normed, &scale);
+                let value = laplacian_offdiag(graph.data()[entry], row, column, normed, scale);
                 row_values
                     .entry(column)
                     .and_modify(|acc| *acc += value)
@@ -47786,16 +47778,144 @@ fn direct_canonical_laplacian(
     ))
 }
 
-pub fn laplacian(graph: &CsrMatrix, normed: bool) -> SparseResult<CsrMatrix> {
+/// Degree and normalization conventions for a sparse graph Laplacian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaplacianOptions {
+    /// Apply symmetric degree normalization.
+    pub normed: bool,
+    /// Use outgoing (row) degrees. The default uses incoming (column) degrees.
+    pub use_out_degree: bool,
+    /// Use the sum of the adjacency and its transpose, without dividing by two.
+    pub symmetrized: bool,
+}
+
+/// A matrix-free graph Laplacian borrowing its CSR adjacency. Only O(nodes)
+/// additional values are stored, even for a symmetrized graph.
+#[derive(Debug)]
+pub struct GraphLaplacian<'a> {
+    graph: &'a CsrMatrix,
+    options: LaplacianOptions,
+    degree: Vec<f64>,
+    scale: Vec<f64>,
+}
+
+/// Build a borrowed operator as in `scipy.sparse.csgraph.laplacian(..., form="lo")`.
+pub fn laplacian_operator(
+    graph: &CsrMatrix,
+    options: LaplacianOptions,
+) -> SparseResult<GraphLaplacian<'_>> {
     validate_csgraph(graph)?;
-    let degree = laplacian_degrees(graph);
+    let mut degree = laplacian_degrees(graph, options.use_out_degree);
+    if options.symmetrized {
+        let opposite = laplacian_degrees(graph, !options.use_out_degree);
+        for (d, other) in degree.iter_mut().zip(opposite) {
+            *d += other;
+        }
+    }
+    let scale = if options.normed {
+        laplacian_norm_scale(&degree)
+    } else {
+        Vec::new()
+    };
+    Ok(GraphLaplacian {
+        graph,
+        options,
+        degree,
+        scale,
+    })
+}
+
+impl GraphLaplacian<'_> {
+    /// SciPy's `return_diag=True` vector: signed degrees, or square-root
+    /// degrees with zero replaced by one when normalized.
+    #[must_use]
+    pub fn degree_scaling(&self) -> &[f64] {
+        if self.options.normed {
+            &self.scale
+        } else {
+            &self.degree
+        }
+    }
+
+    fn apply(&self, x: &[f64], y: &mut [f64], transpose: bool) -> SparseResult<()> {
+        let n = self.degree.len();
+        crate::interface::check_application("graph Laplacian", x, y, n, n)?;
+        for (row, value) in y.iter_mut().enumerate() {
+            *value = laplacian_diag(row, self.options.normed, &self.degree) * x[row];
+        }
+        for row in 0..n {
+            for entry in self.graph.indptr()[row]..self.graph.indptr()[row + 1] {
+                let col = self.graph.indices()[entry];
+                if row == col {
+                    continue;
+                }
+                let weight = laplacian_offdiag(
+                    self.graph.data()[entry],
+                    row,
+                    col,
+                    self.options.normed,
+                    &self.scale,
+                );
+                if !transpose || self.options.symmetrized {
+                    y[row] += weight * x[col];
+                }
+                if transpose || self.options.symmetrized {
+                    y[col] += weight * x[row];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LinearOperator for GraphLaplacian<'_> {
+    fn shape(&self) -> Shape2D {
+        self.graph.shape()
+    }
+
+    fn matvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
+        self.apply(x, y, false)
+    }
+
+    fn rmatvec_into(&self, x: &[f64], y: &mut [f64]) -> SparseResult<()> {
+        self.apply(x, y, true)
+    }
+}
+
+/// Return the canonical CSR Laplacian and SciPy's `return_diag=True` vector.
+pub fn laplacian_with_options(
+    graph: &CsrMatrix,
+    options: LaplacianOptions,
+) -> SparseResult<(CsrMatrix, Vec<f64>)> {
+    let GraphLaplacian { degree, scale, .. } = laplacian_operator(graph, options)?;
+    let symmetric;
+    let adjacency = if options.symmetrized {
+        symmetric = crate::ops::add_csr(graph, &csr_transpose(graph))?;
+        &symmetric
+    } else {
+        graph
+    };
     #[cfg(any(test, feature = "sparse-incumbent-bench"))]
     if LAPLACIAN_FORCE_DENSE_REFERENCE.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(dense_laplacian_to_csr(laplacian_dense_reference(
-            graph, normed, &degree,
-        )));
+        let output = dense_laplacian_to_csr(laplacian_dense_reference(
+            adjacency, options.normed, &degree,
+        ));
+        return Ok((output, if options.normed { scale } else { degree }));
     }
-    direct_canonical_laplacian(graph, normed, &degree)
+    let output = direct_canonical_laplacian(adjacency, options.normed, &degree, &scale)?;
+    Ok((output, if options.normed { scale } else { degree }))
+}
+
+/// Construct the graph Laplacian using signed incoming degrees and ignoring self-loops.
+pub fn laplacian(graph: &CsrMatrix, normed: bool) -> SparseResult<CsrMatrix> {
+    laplacian_with_options(
+        graph,
+        LaplacianOptions {
+            normed,
+            ..Default::default()
+        },
+    )
+    .map(|(matrix, _)| matrix)
 }
 
 /// Result of minimum spanning tree computation.

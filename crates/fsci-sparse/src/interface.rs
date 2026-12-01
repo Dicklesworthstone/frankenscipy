@@ -33,7 +33,7 @@ fn dimension_mismatch(operation: &str, operand: &str, got: usize, expected: usiz
 }
 
 /// Checks the two vector lengths of one `y = op(x)` application.
-fn check_application(
+pub(crate) fn check_application(
     operation: &str,
     x: &[f64],
     y: &[f64],
