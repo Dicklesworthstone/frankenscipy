@@ -3521,7 +3521,7 @@ where
         self.nfev += 1;
         if !value.is_finite() {
             return match self.mode {
-                fsci_runtime::RuntimeMode::Strict => Err(OptError::InvalidArgument {
+                fsci_runtime::RuntimeMode::Strict => Err(OptError::NonFiniteInput {
                     detail: String::from("objective evaluated to non-finite value"),
                 }),
                 fsci_runtime::RuntimeMode::Hardened => Err(OptError::NonFiniteInput {
@@ -9220,6 +9220,31 @@ mod tests {
     }
 
     // ── TNC / SLSQP / trust_constr unit coverage (per frankenscipy-rkk2) ──
+
+    #[test]
+    fn tnc_reports_nonfinite_objectives_as_numerical_failures() {
+        // Global optimizers may reject a failed numerical proposal and retain
+        // their incumbent. InvalidArgument is reserved for malformed problem
+        // metadata, which must terminate rather than silently remove constraints.
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let error = minimize(
+                    |_| value,
+                    &[0.0],
+                    MinimizeOptions {
+                        method: Some(OptimizeMethod::Tnc),
+                        mode,
+                        ..MinimizeOptions::default()
+                    },
+                )
+                .expect_err("a nonfinite objective cannot produce a TNC minimum");
+                assert!(
+                    matches!(error, OptError::NonFiniteInput { .. }),
+                    "{mode:?}: {error:?}"
+                );
+            }
+        }
+    }
 
     /// Convex quadratic bowl: f(x, y) = (x - 2)^2 + (y + 3)^2. Minimum at (2, -3).
     fn convex_bowl(x: &[f64]) -> f64 {

@@ -172,7 +172,7 @@ where
         profile.record_objective(stage);
         if !value.is_finite() {
             return match self.mode {
-                RuntimeMode::Strict => Err(OptError::InvalidArgument {
+                RuntimeMode::Strict => Err(OptError::NonFiniteInput {
                     detail: String::from("objective evaluated to non-finite value"),
                 }),
                 RuntimeMode::Hardened => Err(OptError::NonFiniteInput {
