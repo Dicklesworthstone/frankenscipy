@@ -15343,15 +15343,22 @@ pub fn select_casp_iterative_solver(
     x0: Option<&[f64]>,
     options: CaspIterativeSolveOptions,
 ) -> SparseResult<CaspIterativeDecision> {
-    validate_casp_iterative_inputs(a, b, x0, options)?;
+    let a = prepare_casp_matrix(a, b, x0, options.iterative)?;
+    Ok(casp_iterative_decision(&a, options))
+}
 
+fn casp_iterative_decision(
+    a: &CsrMatrix,
+    options: CaspIterativeSolveOptions,
+) -> CaspIterativeDecision {
     let shape = a.shape();
     let square = shape.is_square();
     let density = sparse_density_estimate(a);
     let matrix_vector_cost = resolve_matvec_cost(a, options.matrix_vector_cost);
-    let symmetric = square && sparse_is_symmetric(a, options.iterative.tol.max(1.0e-12));
+    let symmetric = square && sparse_is_symmetric(a, 0.0);
     let positive_diagonal = square && has_strictly_positive_diagonal(a);
-    let row_diagonally_dominant = square && is_row_diagonally_dominant(a, options.iterative.tol);
+    let (row_diagonally_dominant, certified_spd) =
+        diagonal_dominance(a, symmetric && positive_diagonal);
 
     let (selected_solver, rationale) = if !square {
         if shape.rows >= shape.cols {
@@ -15365,7 +15372,7 @@ pub fn select_casp_iterative_solver(
                 "rectangular_underdetermined_least_squares",
             )
         }
-    } else if symmetric && positive_diagonal && row_diagonally_dominant {
+    } else if certified_spd {
         (
             CaspIterativeSolver::Cg,
             "symmetric_positive_diagonal_row_dominant",
@@ -15397,7 +15404,7 @@ pub fn select_casp_iterative_solver(
         )
     };
 
-    Ok(CaspIterativeDecision {
+    CaspIterativeDecision {
         selected_solver,
         square,
         symmetric,
@@ -15407,7 +15414,7 @@ pub fn select_casp_iterative_solver(
         matrix_vector_cost,
         preconditioner_available: options.preconditioner_available,
         rationale: rationale.to_string(),
-    })
+    }
 }
 
 /// Run the CASP-selected iterative sparse solver.
@@ -15824,36 +15831,14 @@ pub fn solve_with_casp_portfolio(
             message: "matrix must be square".to_string(),
         });
     }
-    if b.len() != shape.rows {
-        return Err(SparseError::IncompatibleShape {
-            message: format!(
-                "rhs length {} must match matrix rows {}",
-                b.len(),
-                shape.rows
-            ),
-        });
-    }
-    if let Some(initial) = x0
-        && initial.len() != shape.cols
-    {
-        return Err(SparseError::IncompatibleShape {
-            message: format!(
-                "initial guess length {} must match matrix cols {}",
-                initial.len(),
-                shape.cols
-            ),
-        });
-    }
-    validate_iterative_finite_inputs(a, b, x0, iterative_opts)?;
-
-    let is_sym = sparse_is_symmetric(a, iterative_opts.tol.max(1e-12));
+    let assembled = prepare_casp_matrix(a, b, x0, iterative_opts)?;
+    let a = assembled.as_ref();
+    let is_sym = sparse_is_symmetric(a, 0.0);
     let pd_hint = if is_sym {
         let diag = sparse_diagonal(a);
         if diag.iter().any(|&d| d <= 0.0) {
             Some(false)
-        } else if has_strictly_positive_diagonal(a)
-            && is_row_diagonally_dominant(a, iterative_opts.tol.max(1e-12))
-        {
+        } else if diagonal_dominance(a, true).1 {
             Some(true)
         } else if !sparse_all_2x2_principal_minors_positive(a, &diag) {
             Some(false)
@@ -16181,7 +16166,9 @@ fn casp_iterative_solve_inner(
     x0: Option<&[f64]>,
     options: CaspIterativeSolveOptions,
 ) -> SparseResult<CaspIterativeSolveResult> {
-    let decision = select_casp_iterative_solver(a, b, x0, options)?;
+    let assembled = prepare_casp_matrix(a, b, x0, options.iterative)?;
+    let a = assembled.as_ref();
+    let decision = casp_iterative_decision(a, options);
     let result = match decision.selected_solver {
         CaspIterativeSolver::Cg => cg(a, b, x0, options.iterative),
         CaspIterativeSolver::Gmres => gmres(a, b, x0, options.iterative),
@@ -16204,12 +16191,12 @@ fn casp_iterative_solve_inner(
     Ok(CaspIterativeSolveResult { decision, result })
 }
 
-fn validate_casp_iterative_inputs(
-    a: &CsrMatrix,
+fn prepare_casp_matrix<'a>(
+    a: &'a CsrMatrix,
     b: &[f64],
     x0: Option<&[f64]>,
-    options: CaspIterativeSolveOptions,
-) -> SparseResult<()> {
+    options: IterativeSolveOptions,
+) -> SparseResult<std::borrow::Cow<'a, CsrMatrix>> {
     let shape = a.shape();
     if b.len() != shape.rows {
         return Err(SparseError::IncompatibleShape {
@@ -16223,7 +16210,13 @@ fn validate_casp_iterative_inputs(
             message: "initial guess length must match matrix cols".to_string(),
         });
     }
-    validate_iterative_finite_inputs(a, b, x0, options.iterative)
+    if !a.canonical_meta().deduplicated {
+        // Charge the original storage before allocating or folding any duplicates.
+        check_hardened_sparse_cap(shape, a.nnz(), options.mode, None)?;
+    }
+    let assembled = summed_csr(a);
+    validate_iterative_finite_inputs(assembled.as_ref(), b, x0, options)?;
+    Ok(assembled)
 }
 
 fn sparse_density_estimate(a: &CsrMatrix) -> f64 {
@@ -16255,24 +16248,61 @@ fn has_strictly_positive_diagonal(a: &CsrMatrix) -> bool {
     (0..n).all(|i| find_value_in_row(a.data(), a.indices(), a.indptr(), i, i) > 0.0)
 }
 
-fn is_row_diagonally_dominant(a: &CsrMatrix, tol: f64) -> bool {
+/// Return weak row dominance and, for a symmetric matrix with positive diagonal,
+/// whether every connected component has a strictly dominant row. A strict row
+/// in a different component gives no information about a singular Laplacian block.
+fn diagonal_dominance(a: &CsrMatrix, check_spd: bool) -> (bool, bool) {
     let n = a.shape().rows;
+    if !a.shape().is_square() || n == 0 {
+        return (false, false);
+    }
+    let mut strict = Vec::new();
     for row in 0..n {
-        let mut diag = 0.0_f64;
-        let mut off_diag_sum = 0.0_f64;
-        for idx in a.indptr()[row]..a.indptr()[row + 1] {
-            let value = a.data()[idx].abs();
-            if a.indices()[idx] == row {
-                diag += value;
+        let mut diagonal = 0.0;
+        let mut radius = 0.0_f64;
+        for i in a.indptr()[row]..a.indptr()[row + 1] {
+            let value = a.data()[i].abs();
+            if !value.is_finite() {
+                return (false, false);
+            }
+            if a.indices()[i] == row {
+                diagonal = value;
             } else {
-                off_diag_sum += value;
+                // FastTwoSum: recover the sign of the rounding error. An upper
+                // bound prevents a rounded-down radius from certifying a row.
+                let large = radius.max(value);
+                let small = radius.min(value);
+                radius = large + small;
+                if small > radius - large {
+                    radius = radius.next_up();
+                }
             }
         }
-        if diag + tol < off_diag_sum {
-            return false;
+        if diagonal < radius {
+            return (false, false);
+        }
+        if check_spd && diagonal > radius {
+            strict.push(row);
         }
     }
-    true
+    if strict.is_empty() || strict.len() == n {
+        return (true, strict.len() == n);
+    }
+
+    let mut reached = vec![false; n];
+    for &row in &strict {
+        reached[row] = true;
+    }
+    while let Some(row) = strict.pop() {
+        for i in a.indptr()[row]..a.indptr()[row + 1] {
+            let col = a.indices()[i];
+            if a.data()[i] != 0.0 && !reached[col] {
+                reached[col] = true;
+                strict.push(col);
+            }
+        }
+    }
+    (true, reached.into_iter().all(|visited| visited))
 }
 
 /// CSR matrix-transpose-vector product: result = A^T * x
@@ -18989,27 +19019,15 @@ pub fn sparse_is_symmetric(a: &CsrMatrix, tol: f64) -> bool {
         return false;
     }
 
-    for i in 0..n {
-        let start = a.indptr()[i];
-        let end = a.indptr()[i + 1];
-        for idx in start..end {
-            let j = a.indices()[idx];
-            let v = a.data()[idx];
-
-            // Find A[j][i]
-            let j_start = a.indptr()[j];
-            let j_end = a.indptr()[j + 1];
-            let mut found = false;
-            for j_idx in j_start..j_end {
-                if a.indices()[j_idx] == i {
-                    if (a.data()[j_idx] - v).abs() > tol {
-                        return false;
-                    }
-                    found = true;
-                    break;
-                }
-            }
-            if !found && v.abs() > tol {
+    if tol.is_nan() || tol < 0.0 {
+        return false;
+    }
+    for row in 0..n {
+        for i in a.indptr()[row]..a.indptr()[row + 1] {
+            let value = a.data()[i];
+            let col = a.indices()[i];
+            let mirror = a.get(col, row).expect("validated square matrix index");
+            if !(value == mirror || (value - mirror).abs() <= tol) {
                 return false;
             }
         }
@@ -34007,6 +34025,69 @@ mod tests {
         assert!(result.converged, "MINRES should handle indefinite systems");
         let ax = csr_matvec(&a, &result.solution);
         assert_close_slice(&ax, &b, 1e-4);
+    }
+
+    #[test]
+    fn casp_requires_a_strict_row_in_each_weakly_dominant_component() {
+        // Row 0 is strict. Its two cancelling entries leave rows 1 and 2
+        // disconnected. Their unanchored Laplacian block has null vector [1, 1].
+        let matrix = |last_diagonal| {
+            CsrMatrix::from_components(
+                Shape2D::new(3, 3),
+                vec![2.0, 3.0, -3.0, 1.0, -1.0, -1.0, last_diagonal],
+                vec![0, 1, 1, 1, 2, 1, 2],
+                vec![0, 3, 5, 7],
+                false,
+            )
+            .unwrap()
+        };
+        let b = [2.0, 0.0, 1.0];
+        let options = CaspIterativeSolveOptions::default();
+        let decision = select_casp_iterative_solver(&matrix(1.0), &b, None, options).unwrap();
+        assert!(decision.symmetric && decision.positive_diagonal);
+        assert!(decision.row_diagonally_dominant);
+        assert_eq!(decision.selected_solver, CaspIterativeSolver::Minres);
+
+        // Anchoring just one row of the second component proves SPD.
+        let solved = casp_iterative_solve(&matrix(2.0), &b, None, options).unwrap();
+        assert_eq!(solved.decision.selected_solver, CaspIterativeSolver::Cg);
+        assert!(solved.result.converged);
+        assert_close_slice(&solved.result.solution, &[1.0; 3], 1e-8);
+    }
+
+    #[test]
+    fn casp_stopping_tolerance_does_not_relax_matrix_structure() {
+        let matrix = |lower| {
+            CsrMatrix::from_components(
+                Shape2D::new(2, 2),
+                vec![1.0, 1.0001, lower, 1.0],
+                vec![0, 1, 0, 1],
+                vec![0, 2, 4],
+                false,
+            )
+            .unwrap()
+        };
+        let options = CaspIterativeSolveOptions {
+            iterative: IterativeSolveOptions {
+                tol: 1e-3,
+                ..IterativeSolveOptions::default()
+            },
+            ..CaspIterativeSolveOptions::default()
+        };
+        let b = [1.0, 1.0];
+        let indefinite = matrix(1.0001);
+        let decision = select_casp_iterative_solver(&indefinite, &b, None, options).unwrap();
+        assert!(!decision.row_diagonally_dominant);
+        assert_eq!(decision.selected_solver, CaspIterativeSolver::Minres);
+
+        let decision = select_casp_iterative_solver(&matrix(1.0), &b, None, options).unwrap();
+        assert!(!decision.symmetric);
+        let mut portfolio = SparseSolverPortfolio::new(RuntimeMode::Strict, 4);
+        let result =
+            solve_with_casp_portfolio(&indefinite, &b, None, &mut portfolio, options.iterative)
+                .unwrap();
+        assert_eq!(result.structure.is_positive_definite_hint, Some(false));
+        assert_ne!(result.chosen_action, SparseSolverAction::ConjugateGradient);
     }
 
     #[test]
