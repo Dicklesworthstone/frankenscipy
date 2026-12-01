@@ -1533,10 +1533,50 @@ impl RkSolver {
             err5_sq += err5 * err5;
             err3_sq += err3 * err3;
         }
-        if err5_sq == 0.0 && err3_sq == 0.0 {
+        let numerator = h.abs() * err5_sq;
+        let denominator_sq = (err5_sq + 0.01 * err3_sq) * self.n as f64;
+        if err5_sq.is_normal() && numerator.is_normal() && denominator_sq.is_normal() {
+            return numerator / denominator_sq.sqrt();
+        }
+
+        // The stage derivatives carry inverse time units. Their squares can
+        // disappear or overflow merely by changing time units, while h*K and
+        // the local error in the solution remain ordinary numbers. Rebuild
+        // the two RMS estimates in solution units only on this exceptional path.
+        let sqrt_n = (self.n as f64).sqrt();
+        let (mut norm5, mut norm3) = (0.0_f64, 0.0_f64);
+        for i in 0..scale_len {
+            let scale = error_scale(atol_at(i), self.rtol, self.y[i], y_new[i]);
+            let scaled_error = |weights| {
+                let rate = estimate_error_component(&self.k, weights, 1.0, i);
+                let change = rate * h;
+                if change.is_normal() || rate == 0.0 {
+                    return change / scale;
+                }
+                let relative_rate = rate / scale;
+                if relative_rate.is_normal() {
+                    relative_rate * h
+                } else if (h / scale).is_normal() {
+                    (h / scale) * rate
+                } else {
+                    change / scale
+                }
+            };
+            let err5 = scaled_error(self.tableau.e);
+            let err3 = scaled_error(e3);
+            if !err5.is_finite() || !err3.is_finite() {
+                return f64::INFINITY;
+            }
+            norm5 = norm5.hypot(err5 / sqrt_n);
+            norm3 = norm3.hypot(0.1 * err3 / sqrt_n);
+        }
+        if norm5 == 0.0 {
             return 0.0;
         }
-        h.abs() * err5_sq / ((err5_sq + 0.01 * err3_sq) * self.n as f64).sqrt()
+        let largest = norm5.max(norm3);
+        let a = norm5 / largest;
+        let b = norm3 / largest;
+        norm5 * (a / a.hypot(b))
     }
 
     /// Internal step implementation using the stored ODE function.
@@ -1922,6 +1962,36 @@ mod tests {
                     "{name}: y({x}·h) = {y:e}, SciPy {expected:e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dop853_controls_local_error_independently_of_time_units() {
+        // A single step over one lifetime misses exp(-1) by about 3e-8.
+        // The embedded estimate must reject it at each scale.
+        for rate in [1.0, 1e180, 1e-180] {
+            let end = 1.0 / rate;
+            let mut calls = 0;
+            let result = crate::solve_ivp(
+                &mut |_, y| {
+                    calls += 1;
+                    assert!(calls < 500, "excessive retries for rate {rate:e}");
+                    vec![-rate * y[0]]
+                },
+                &crate::SolveIvpOptions {
+                    method: crate::SolverKind::Dop853,
+                    t_span: (0.0, end),
+                    y0: &[1.0],
+                    first_step: Some(end),
+                    rtol: 1e-12,
+                    atol: ToleranceValue::Scalar(1e-14),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(result.success && result.t.len() > 2, "rate {rate:e}");
+            assert_eq!(result.t.last(), Some(&end));
+            assert!((result.y.last().unwrap()[0] - (-1.0_f64).exp()).abs() < 1e-12);
         }
     }
 
