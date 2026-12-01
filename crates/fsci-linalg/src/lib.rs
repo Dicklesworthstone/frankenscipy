@@ -5269,7 +5269,11 @@ fn lstsq_with_casp_kernel(
         });
     }
 
-    let cond = options.cond.unwrap_or(f64::EPSILON);
+    // A negative cutoff selects machine precision, as in LAPACK's SVD drivers.
+    let cond = match options.cond {
+        Some(value) if value < 0.0 => f64::EPSILON,
+        value => value.unwrap_or(f64::EPSILON),
+    };
     if let Some(fast) = lstsq_low_rank_tall(a, b, rows, cols, cond, LOW_RANK_PINV_MIN_COLS) {
         let (selected_action, posterior, expected_losses, _) =
             portfolio.select_action(fast.rcond_estimate, None);
@@ -5324,7 +5328,7 @@ fn lstsq_with_casp_kernel(
     let rhs = DVector::from_column_slice(b);
 
     if options.mode == RuntimeMode::Strict
-        && let Some(fast) = lstsq_full_rank_tall_cholesky(&matrix, &rhs)
+        && let Some(fast) = lstsq_full_rank_tall_cholesky(&matrix, &rhs, cond)
     {
         let structural_evidence = StructuralEvidence::Symmetric;
         let (selected_action, posterior, expected_losses, _) =
@@ -5377,7 +5381,7 @@ fn lstsq_with_casp_kernel(
     }
 
     if options.mode == RuntimeMode::Strict
-        && let Some(fast) = lstsq_min_norm_wide_cholesky(a, &matrix, &rhs)
+        && let Some(fast) = lstsq_min_norm_wide_cholesky(a, &matrix, &rhs, cond)
     {
         let structural_evidence = StructuralEvidence::Symmetric;
         let (selected_action, posterior, expected_losses, _) =
@@ -21071,6 +21075,7 @@ fn pinv_full_rank_square_lu(
 fn lstsq_full_rank_tall_cholesky(
     matrix: &DMatrix<f64>,
     rhs: &DVector<f64>,
+    cond: f64,
 ) -> Option<FullRankTallLstsqResult> {
     let rows = matrix.nrows();
     let cols = matrix.ncols();
@@ -21117,7 +21122,10 @@ fn lstsq_full_rank_tall_cholesky(
     // Loose sanity floor only: reject spectra so degenerate that even refined
     // normal equations cannot reach the route tolerance. Real acceptance is
     // decided by the iterative-refinement convergence certificate below.
-    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND {
+    // Cholesky retains every singular direction. Delegate rank truncation to SVD.
+    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND
+        || min_eig.sqrt() <= cond * max_eig.sqrt()
+    {
         return None;
     }
     let mut singular_values: Vec<f64> = eigen
@@ -21187,6 +21195,7 @@ fn lstsq_min_norm_wide_cholesky(
     a: &[Vec<f64>],
     matrix: &DMatrix<f64>,
     rhs: &DVector<f64>,
+    cond: f64,
 ) -> Option<FullRowRankWideLstsqResult> {
     let rows = matrix.nrows();
     let cols = matrix.ncols();
@@ -21230,7 +21239,10 @@ fn lstsq_min_norm_wide_cholesky(
         return None;
     }
     let rcond_estimate = (min_eig / max_eig).sqrt();
-    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND {
+    // Cholesky retains every singular direction. Delegate rank truncation to SVD.
+    if rcond_estimate < FULL_RANK_TALL_LSTSQ_MIN_RCOND
+        || min_eig.sqrt() <= cond * max_eig.sqrt()
+    {
         return None;
     }
     let mut singular_values: Vec<f64> = eigen
@@ -34737,6 +34749,53 @@ mod tests {
         let result = lstsq(&a, &b, LstsqOptions::default()).expect("lstsq works");
         assert_close_slice(&result.x, &[3.0, 7.0], 1e-14, 1e-14);
         assert_eq!(result.rank, 2);
+    }
+
+    #[test]
+    fn lstsq_rectangular_cholesky_routes_honor_rank_cutoff() {
+        let n = FULL_RANK_TALL_PINV_MIN_COLS;
+        // Both weak singular directions must be dropped from the fit.
+        for (rows, cols) in [(n + 1, n), (n, n + 1)] {
+            let mut a = vec![vec![0.0; cols]; rows];
+            for (i, row) in a.iter_mut().take(n).enumerate() {
+                row[i] = match i {
+                    0 => 0.125,
+                    1 => 0.1875,
+                    _ => 1.0,
+                };
+            }
+            let fitted = lstsq(
+                &a,
+                &vec![1.0; rows],
+                LstsqOptions {
+                    cond: Some(0.25),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(fitted.rank, n - 2);
+            assert!(fitted.residuals.is_empty());
+            assert_eq!(fitted.singular_values.len(), n);
+            for (i, value) in fitted.x.iter().enumerate() {
+                let expected = if (2..n).contains(&i) { 1.0 } else { 0.0 };
+                assert!((value - expected).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn lstsq_negative_rank_cutoff_uses_machine_precision() {
+        let fitted = lstsq(
+            &[vec![1.0, 0.0], vec![0.0, 0.0]],
+            &[3.0, 1.0],
+            LstsqOptions {
+                cond: Some(-1.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fitted.rank, 1);
+        assert_eq!(fitted.x, vec![3.0, 0.0]);
     }
 
     #[test]
