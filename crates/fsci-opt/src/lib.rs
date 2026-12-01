@@ -49,8 +49,11 @@ pub use curvefit::{
     LeastSquaresCallback, LeastSquaresIteration, LeastSquaresJacobian, LeastSquaresLoss,
     LeastSquaresMethod, LeastSquaresOptions, LeastSquaresResult, LeastsqResult,
     approx_derivative_complex_step, curve_fit, curve_fit_bounded, curve_fit_bounded_many,
-    curve_fit_many, curve_fit_multivariate, least_squares, least_squares_bounded, least_squares_many,
-    leastsq,
+    curve_fit_many, curve_fit_multivariate, least_squares, least_squares_bounded,
+    least_squares_many, leastsq, try_approx_derivative_complex_step, try_curve_fit,
+    try_curve_fit_bounded, try_curve_fit_bounded_many, try_curve_fit_many,
+    try_curve_fit_multivariate, try_least_squares, try_least_squares_bounded,
+    try_least_squares_many, try_leastsq,
 };
 pub use linear_lsq::{
     LinearLeastSquaresOptions, LinearLeastSquaresResult, lsq_linear_with_options,

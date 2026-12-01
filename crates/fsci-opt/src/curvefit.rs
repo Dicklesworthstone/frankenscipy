@@ -3,6 +3,13 @@
 //! Nonlinear least squares: `least_squares` (SciPy's default Trust Region Reflective method,
 //! rectangular Dogbox, bounds, robust losses, or Levenberg–Marquardt), `curve_fit`, and the
 //! batched variants.
+//!
+//! The `try_*` entry points accept callbacks returning `Result<_, OptError>` so
+//! models can propagate errors from an inner scientific solver using `?`.
+//! Callback errors terminate the fit and are returned unchanged, including
+//! during numerical differentiation. They are never treated as rejected steps
+//! or convergence. Already running worker callbacks may finish before the
+//! error is returned; errors are selected in difference-task or batch input order.
 
 use fsci_runtime::RuntimeMode;
 use std::num::NonZeroUsize;
@@ -15,6 +22,24 @@ use crate::trf::{self, Loss, LossFunction, LossKind, XScale};
 use crate::trf_lsmr::{TrustRegionLsmrOptions, TrustRegionSolver};
 use crate::types::OptError;
 use fsci_sparse::{CsrMatrix, LinearOperator, Shape2D};
+
+// Keep conversion inside the implementation: making public callback outputs
+// generic would make existing closures ending in `.collect()` ambiguous.
+pub(super) trait IntoFitResult<T> {
+    fn into_fit_result(self) -> Result<T, OptError>;
+}
+
+impl<T> IntoFitResult<T> for T {
+    fn into_fit_result(self) -> Result<T, OptError> {
+        Ok(self)
+    }
+}
+
+impl<T> IntoFitResult<T> for Result<T, OptError> {
+    fn into_fit_result(self) -> Result<T, OptError> {
+        self
+    }
+}
 
 /// SciPy's `least_squares(method=...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,8 +294,17 @@ impl LeastSquaresJacobian {
     where
         F: Fn(&[f64]) -> Vec<Vec<f64>> + Send + Sync + 'static,
     {
+        Self::try_new(move |x| Ok(callback(x)))
+    }
+
+    /// Supply a dense Jacobian whose computation can return an [`OptError`].
+    /// Errors terminate the fit unchanged, before shape or finite-value checks.
+    pub fn try_new<F>(callback: F) -> Self
+    where
+        F: Fn(&[f64]) -> Result<Vec<Vec<f64>>, OptError> + Send + Sync + 'static,
+    {
         Self {
-            callback: Arc::new(move |x| Ok(LeastSquaresMatrix::Dense(callback(x)))),
+            callback: Arc::new(move |x| callback(x).map(LeastSquaresMatrix::Dense)),
             matrix_free: false,
         }
     }
@@ -290,9 +324,19 @@ impl LeastSquaresJacobian {
     where
         F: Fn(&[(f64, f64)]) -> Vec<(f64, f64)> + Send + Sync + 'static,
     {
+        Self::try_complex_step(move |x| Ok(model(x)), rel_step)
+    }
+
+    /// Complex-step Jacobian of a fallible model. The analytic-continuation
+    /// requirements and step selection match [`Self::complex_step`].
+    pub fn try_complex_step<F>(model: F, rel_step: Option<f64>) -> Self
+    where
+        F: Fn(&[(f64, f64)]) -> Result<Vec<(f64, f64)>, OptError> + Send + Sync + 'static,
+    {
         Self {
             callback: Arc::new(move |x| {
-                approx_derivative_complex_step(&model, x, rel_step).map(LeastSquaresMatrix::Dense)
+                try_approx_derivative_complex_step(&model, x, rel_step)
+                    .map(LeastSquaresMatrix::Dense)
             }),
             matrix_free: false,
         }
@@ -306,8 +350,17 @@ impl LeastSquaresJacobian {
     where
         F: Fn(&[f64]) -> CsrMatrix + Send + Sync + 'static,
     {
+        Self::try_new_sparse(move |x| Ok(callback(x)))
+    }
+
+    /// Fallible CSR Jacobian factory. The returned matrix is canonicalized and
+    /// checked as in [`Self::new_sparse`]; a factory error is returned unchanged.
+    pub fn try_new_sparse<F>(callback: F) -> Self
+    where
+        F: Fn(&[f64]) -> Result<CsrMatrix, OptError> + Send + Sync + 'static,
+    {
         Self {
-            callback: Arc::new(move |x| Ok(LeastSquaresMatrix::Sparse(callback(x)))),
+            callback: Arc::new(move |x| callback(x).map(LeastSquaresMatrix::Sparse)),
             matrix_free: false,
         }
     }
@@ -331,6 +384,21 @@ impl LeastSquaresJacobian {
     {
         Self {
             callback: Arc::new(move |x| Ok(LeastSquaresMatrix::from_operator(callback(x)))),
+            matrix_free: true,
+        }
+    }
+
+    /// Construct a matrix-free Jacobian with a fallible factory. Use this when
+    /// building the operator requires an inner solver or factorization that can
+    /// fail. Factory errors and later product errors both terminate the fit.
+    /// Storage and solver requirements are the same as for [`Self::new_operator`].
+    pub fn try_new_operator<F, O>(callback: F) -> Self
+    where
+        F: Fn(&[f64]) -> Result<O, OptError> + Send + Sync + 'static,
+        O: LinearOperator + Send + Sync + 'static,
+    {
+        Self {
+            callback: Arc::new(move |x| callback(x).map(LeastSquaresMatrix::from_operator)),
             matrix_free: true,
         }
     }
@@ -662,9 +730,10 @@ fn retained_curve_fit_rows<X>(
     }
 
     if options.check_finite.unwrap_or(options.nan_policy.is_none()) {
-        if x.iter().zip(y).any(|(xi, yi)| {
-            !yi.is_finite() || coordinates(xi).iter().any(|v| !v.is_finite())
-        }) {
+        if x.iter()
+            .zip(y)
+            .any(|(xi, yi)| !yi.is_finite() || coordinates(xi).iter().any(|v| !v.is_finite()))
+        {
             return Err(OptError::NonFiniteInput {
                 detail: String::from("xdata and ydata must not contain NaN or Inf"),
             });
@@ -965,6 +1034,23 @@ pub fn least_squares<F>(
 where
     F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
+    try_least_squares(|x| Ok(residuals(x)), x0, options)
+}
+
+/// [`least_squares`] with a fallible residual callback.
+///
+/// Use `?` to propagate an inner solver's [`OptError`], or map another error
+/// into it. Failures at the initial point, trial points, or numerical Jacobian
+/// samples are returned unchanged for LM, TRF, and Dogbox. With `workers`,
+/// concurrent sample failures are selected in column or sparse-color order.
+pub fn try_least_squares<F>(
+    residuals: F,
+    x0: &[f64],
+    options: LeastSquaresOptions,
+) -> Result<LeastSquaresResult, OptError>
+where
+    F: Fn(&[f64]) -> Result<Vec<f64>, OptError> + Sync,
+{
     match options.method.unwrap_or(LeastSquaresMethod::Trf) {
         LeastSquaresMethod::Trf | LeastSquaresMethod::Dogbox => {
             least_squares_trust_region(&residuals, x0, None, options)
@@ -1133,13 +1219,14 @@ fn lm_max_cosine(jac: &[Vec<f64>], residuals: &[f64]) -> f64 {
 }
 
 /// Levenberg–Marquardt (`method='lm'`).
-fn least_squares_lm<F>(
+fn least_squares_lm<F, R>(
     residuals: F,
     x0: &[f64],
     options: LeastSquaresOptions,
 ) -> Result<LeastSquaresResult, OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64> + Sync,
+    F: Fn(&[f64]) -> R + Sync,
+    R: IntoFitResult<Vec<f64>>,
 {
     let n = x0.len();
     if options.callback.is_some() {
@@ -1201,7 +1288,7 @@ where
     }
     let mut x_perturbed = Vec::new();
     lm_iterations(
-        |x| Ok(residuals(x)),
+        |x| residuals(x).into_fit_result(),
         |x, r, jac| lm_jacobian_into(&residuals, x, r, &options, jac, &mut x_perturbed),
         x0,
         &options,
@@ -1481,6 +1568,19 @@ pub fn approx_derivative_complex_step<F>(
 where
     F: Fn(&[(f64, f64)]) -> Vec<(f64, f64)>,
 {
+    try_approx_derivative_complex_step(|point| Ok(model(point)), x, rel_step)
+}
+
+/// [`approx_derivative_complex_step`] for a fallible complex continuation.
+/// The first model error terminates differentiation and is returned unchanged.
+pub fn try_approx_derivative_complex_step<F>(
+    model: F,
+    x: &[f64],
+    rel_step: Option<f64>,
+) -> Result<Vec<Vec<f64>>, OptError>
+where
+    F: Fn(&[(f64, f64)]) -> Result<Vec<(f64, f64)>, OptError>,
+{
     if x.is_empty() || rel_step.is_some_and(|step| !step.is_finite() || step <= 0.0) {
         return Err(OptError::InvalidArgument {
             detail: String::from(
@@ -1503,7 +1603,7 @@ where
             });
         }
         point[column].1 = h;
-        let sample = model(&point);
+        let sample = model(&point)?;
         point[column].1 = 0.0;
         if column == 0 {
             jacobian = vec![vec![0.0; x.len()]; sample.len()];
@@ -1709,7 +1809,7 @@ fn map_difference_ranges<T: Send>(
 }
 
 /// SciPy's dense two-/three-point `approx_derivative`.
-fn fd_jacobian_scipy<F>(
+fn fd_jacobian_scipy<F, R>(
     residuals: &F,
     x: &[f64],
     f0: &[f64],
@@ -1720,7 +1820,8 @@ fn fd_jacobian_scipy<F>(
     workers: usize,
 ) -> Result<Vec<Vec<f64>>, OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64> + Sync,
+    F: Fn(&[f64]) -> R + Sync,
+    R: IntoFitResult<Vec<f64>>,
 {
     let points = fd_points_scipy(x, lb, ub, method, rel_step)?;
     let columns = map_difference_ranges(x.len(), workers, |range| {
@@ -1730,11 +1831,11 @@ where
         for i in range {
             let FiniteDifferenceStencil { first, second } = points[i];
             x1[i] = first;
-            let f1 = residuals(&x1);
+            let f1 = residuals(&x1).into_fit_result()?;
             check_jacobian_residual_shape(&f1, f0.len())?;
             let column: Vec<f64> = if let Some(second) = second {
                 x2[i] = second;
-                let f2 = residuals(&x2);
+                let f2 = residuals(&x2).into_fit_result()?;
                 check_jacobian_residual_shape(&f2, f0.len())?;
                 f0.iter()
                     .zip(&f1)
@@ -1761,7 +1862,7 @@ where
 /// Sparse finite differences with the same per-coordinate stencils as the
 /// dense path. Only declared nonzeros are formed; neither differentiation nor
 /// the returned matrix allocates an m-by-n array.
-fn fd_jacobian_grouped<F>(
+fn fd_jacobian_grouped<F, R>(
     residuals: &F,
     x: &[f64],
     f0: &[f64],
@@ -1773,7 +1874,8 @@ fn fd_jacobian_grouped<F>(
     workers: usize,
 ) -> Result<LeastSquaresMatrix, OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64> + Sync,
+    F: Fn(&[f64]) -> R + Sync,
+    R: IntoFitResult<Vec<f64>>,
 {
     let points = fd_points_scipy(x, lb, ub, method, rel_step)?;
     let mut data = vec![0.0; sparsity.nnz()];
@@ -1786,10 +1888,10 @@ where
                     x1[c] = points[c].first;
                     x2[c] = points[c].second.unwrap_or(x[c]);
                 }
-                let f1 = residuals(&x1);
+                let f1 = residuals(&x1).into_fit_result()?;
                 check_jacobian_residual_shape(&f1, f0.len())?;
                 let f2 = if group.iter().any(|&c| points[c].second.is_some()) {
-                    let values = residuals(&x2);
+                    let values = residuals(&x2).into_fit_result()?;
                     check_jacobian_residual_shape(&values, f0.len())?;
                     Some(values)
                 } else {
@@ -1845,7 +1947,7 @@ where
 
 /// Fill the LM Jacobian. As in SciPy >= 1.16, residual calls made solely for
 /// numerical differentiation do not consume `max_nfev` or contribute to `nfev`.
-fn lm_jacobian_into<F>(
+fn lm_jacobian_into<F, R>(
     residuals: &F,
     x: &[f64],
     residual: &[f64],
@@ -1854,7 +1956,8 @@ fn lm_jacobian_into<F>(
     x_perturbed: &mut Vec<f64>,
 ) -> Result<(), OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64> + Sync,
+    F: Fn(&[f64]) -> R + Sync,
+    R: IntoFitResult<Vec<f64>>,
 {
     if let Some(analytic) = &options.jac {
         *jac = match analytic.evaluate(x, residual.len())? {
@@ -1919,14 +2022,15 @@ impl From<fsci_sparse::SparseError> for OptError {
 
 /// `trf`/`dogbox` setup: validate tolerances and bounds, require finite initial
 /// residuals, and move `x0` off the bounds only for TRF (Dogbox accepts exact bounds).
-fn least_squares_trust_region<F>(
+fn least_squares_trust_region<F, R>(
     residuals: &F,
     x0: &[f64],
     bounds: Option<(&[f64], &[f64])>,
     options: LeastSquaresOptions,
 ) -> Result<LeastSquaresResult, OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64> + Sync,
+    F: Fn(&[f64]) -> R + Sync,
+    R: IntoFitResult<Vec<f64>>,
 {
     let n = x0.len();
     if n == 0 {
@@ -2044,7 +2148,7 @@ where
     } else {
         trf::make_strictly_feasible(x0, &lb, &ub, 1e-10)
     };
-    let f0 = residuals(&x0);
+    let f0 = residuals(&x0).into_fit_result()?;
     if f0.iter().any(|v| !v.is_finite()) {
         return Err(OptError::NonFiniteInput {
             detail: String::from("Residuals are not finite in the initial point."),
@@ -2129,7 +2233,7 @@ where
         }))
     };
     let mut fun = |x: &[f64]| -> Result<Vec<f64>, OptError> {
-        let f = residuals(x);
+        let f = residuals(x).into_fit_result()?;
         if f.len() != m {
             return Err(OptError::InvalidArgument {
                 detail: format!("residuals changed length from {m} to {}", f.len()),
@@ -2206,10 +2310,25 @@ pub fn curve_fit<F>(
     f: F,
     xdata: &[f64],
     ydata: &[f64],
-    mut options: CurveFitOptions,
+    options: CurveFitOptions,
 ) -> Result<CurveFitResult, OptError>
 where
     F: Fn(f64, &[f64]) -> f64 + Sync,
+{
+    try_curve_fit(|x, p| Ok(f(x, p)), xdata, ydata, options)
+}
+
+/// [`curve_fit`] with a model that can fail, for example an ODE prediction.
+/// Errors are returned unchanged before measurement-error whitening. Missing
+/// observations omitted by `nan_policy` are never passed to the model.
+pub fn try_curve_fit<F>(
+    f: F,
+    xdata: &[f64],
+    ydata: &[f64],
+    mut options: CurveFitOptions,
+) -> Result<CurveFitResult, OptError>
+where
+    F: Fn(f64, &[f64]) -> Result<f64, OptError> + Sync,
 {
     let whitening = FitWhiteningCache::new(options.sigma.take(), xdata.len());
     curve_fit_impl(&f, xdata, ydata, None, options, &whitening)
@@ -2232,10 +2351,26 @@ pub fn curve_fit_multivariate<F, X>(
     xdata: &[X],
     ydata: &[f64],
     bounds: Option<(&[f64], &[f64])>,
-    mut options: CurveFitOptions,
+    options: CurveFitOptions,
 ) -> Result<CurveFitResult, OptError>
 where
     F: Fn(&[f64], &[f64]) -> f64 + Sync,
+    X: AsRef<[f64]> + Sync,
+{
+    try_curve_fit_multivariate(|x, p| Ok(f(x, p)), xdata, ydata, bounds, options)
+}
+
+/// [`curve_fit_multivariate`] with a fallible model. Bounds, row omission,
+/// observation weighting, and covariance follow the same fitting path.
+pub fn try_curve_fit_multivariate<F, X>(
+    f: F,
+    xdata: &[X],
+    ydata: &[f64],
+    bounds: Option<(&[f64], &[f64])>,
+    mut options: CurveFitOptions,
+) -> Result<CurveFitResult, OptError>
+where
+    F: Fn(&[f64], &[f64]) -> Result<f64, OptError> + Sync,
     X: AsRef<[f64]> + Sync,
 {
     if let Some(first) = xdata.first() {
@@ -2267,7 +2402,7 @@ fn curve_fit_impl<F>(
     whitening: &FitWhiteningCache,
 ) -> Result<CurveFitResult, OptError>
 where
-    F: Fn(f64, &[f64]) -> f64 + Sync,
+    F: Fn(f64, &[f64]) -> Result<f64, OptError> + Sync,
 {
     curve_fit_records(
         |&xi, params| f(xi, params),
@@ -2282,7 +2417,7 @@ where
 
 // Share observation selection and whitening across scalar, multivariate and batched fits.
 fn curve_fit_records<X: Sync>(
-    f: impl Fn(&X, &[f64]) -> f64 + Sync,
+    f: impl Fn(&X, &[f64]) -> Result<f64, OptError> + Sync,
     xdata: &[X],
     ydata: &[f64],
     bounds: Option<(&[f64], &[f64])>,
@@ -2315,8 +2450,7 @@ fn curve_fit_records<X: Sync>(
     };
     let n_params = p0.len();
     let has_bounds = bounds.is_some_and(|(lower, upper)| {
-        lower.iter().any(|&l| l != f64::NEG_INFINITY)
-            || upper.iter().any(|&u| u != f64::INFINITY)
+        lower.iter().any(|&l| l != f64::NEG_INFINITY) || upper.iter().any(|&u| u != f64::INFINITY)
     });
     let method = options.ls_options.method.unwrap_or(if has_bounds {
         LeastSquaresMethod::Trf
@@ -2347,14 +2481,20 @@ fn curve_fit_records<X: Sync>(
 
     // Differentiate the weighted residuals when no analytic Jacobian is supplied.
     // Analytic model Jacobians need the identical linear transform below.
-    let residuals = |params: &[f64]| -> Vec<f64> {
-        let residual = |i: usize| f(&xdata[i], params) - ydata[i];
+    let residuals = |params: &[f64]| -> Result<Vec<f64>, OptError> {
+        let residual = |i: usize| f(&xdata[i], params).map(|value| value - ydata[i]);
         let mut values: Vec<f64> = match &retained {
-            Some(keep) => keep.iter().copied().map(residual).collect(),
-            None => (0..original_observations).map(residual).collect(),
+            Some(keep) => keep
+                .iter()
+                .copied()
+                .map(residual)
+                .collect::<Result<_, _>>()?,
+            None => (0..original_observations)
+                .map(residual)
+                .collect::<Result<_, _>>()?,
         };
         whitening.residuals(&mut values);
-        values
+        Ok(values)
     };
 
     // SciPy's curve_fit(method=None) runs 'lm' when there are no bounds.
@@ -2462,8 +2602,10 @@ fn curve_fit_records<X: Sync>(
         });
     }
     let ls_result = match bounds {
-        Some((lower, upper)) => least_squares_bounded(residuals, &p0, lower, upper, ls_options)?,
-        None => least_squares(residuals, &p0, ls_options)?,
+        Some((lower, upper)) => {
+            try_least_squares_bounded(residuals, &p0, lower, upper, ls_options)?
+        }
+        None => try_least_squares(residuals, &p0, ls_options)?,
     };
     require_fit_converged(&ls_result)?;
 
@@ -2525,6 +2667,22 @@ pub fn least_squares_bounded<F>(
 where
     F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
+    try_least_squares_bounded(|x| Ok(residuals(x)), x0, lower, upper, options)
+}
+
+/// [`least_squares_bounded`] with fallible residuals. Bounds are checked before
+/// evaluating the model; a callback error is returned unchanged from every
+/// residual or finite-difference evaluation.
+pub fn try_least_squares_bounded<F>(
+    residuals: F,
+    x0: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+    options: LeastSquaresOptions,
+) -> Result<LeastSquaresResult, OptError>
+where
+    F: Fn(&[f64]) -> Result<Vec<f64>, OptError> + Sync,
+{
     let n = x0.len();
     if lower.len() != n || upper.len() != n {
         return Err(OptError::InvalidArgument {
@@ -2562,10 +2720,26 @@ pub fn curve_fit_bounded<F>(
     ydata: &[f64],
     lower: &[f64],
     upper: &[f64],
-    mut options: CurveFitOptions,
+    options: CurveFitOptions,
 ) -> Result<CurveFitResult, OptError>
 where
     F: Fn(f64, &[f64]) -> f64 + Sync,
+{
+    try_curve_fit_bounded(|x, p| Ok(f(x, p)), xdata, ydata, lower, upper, options)
+}
+
+/// [`curve_fit_bounded`] with a fallible model. A model or analytic-Jacobian
+/// failure is returned intact rather than being interpreted as fit convergence.
+pub fn try_curve_fit_bounded<F>(
+    f: F,
+    xdata: &[f64],
+    ydata: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+    mut options: CurveFitOptions,
+) -> Result<CurveFitResult, OptError>
+where
+    F: Fn(f64, &[f64]) -> Result<f64, OptError> + Sync,
 {
     let whitening = FitWhiteningCache::new(options.sigma.take(), xdata.len());
     curve_fit_impl(&f, xdata, ydata, Some((lower, upper)), options, &whitening)
@@ -2583,10 +2757,25 @@ pub fn curve_fit_many<F>(
     f: F,
     xdata: &[f64],
     ydata_rows: &[Vec<f64>],
-    mut options: CurveFitOptions,
+    options: CurveFitOptions,
 ) -> Result<Vec<Vec<f64>>, OptError>
 where
     F: Fn(f64, &[f64]) -> f64 + Sync,
+{
+    try_curve_fit_many(|x, p| Ok(f(x, p)), xdata, ydata_rows, options)
+}
+
+/// [`curve_fit_many`] for a fallible model. If several rows fail, returns the
+/// error from the first failed row in input order, irrespective of scheduling.
+/// Already running fits may finish before the batch returns.
+pub fn try_curve_fit_many<F>(
+    f: F,
+    xdata: &[f64],
+    ydata_rows: &[Vec<f64>],
+    mut options: CurveFitOptions,
+) -> Result<Vec<Vec<f64>>, OptError>
+where
+    F: Fn(f64, &[f64]) -> Result<f64, OptError> + Sync,
 {
     let nrows = ydata_rows.len();
     if nrows == 0 {
@@ -2659,12 +2848,32 @@ pub fn least_squares_many<F>(
 where
     F: Fn(&[f64], &[f64]) -> Vec<f64> + Sync,
 {
+    try_least_squares_many(
+        |x, params| Ok(residuals(x, params)),
+        x0,
+        param_rows,
+        options,
+    )
+}
+
+/// [`least_squares_many`] with a fallible residual callback. The result for
+/// each row retains its own model error; other independent fits still run.
+pub fn try_least_squares_many<F>(
+    residuals: F,
+    x0: &[f64],
+    param_rows: &[Vec<f64>],
+    options: LeastSquaresOptions,
+) -> Vec<Result<LeastSquaresResult, OptError>>
+where
+    F: Fn(&[f64], &[f64]) -> Result<Vec<f64>, OptError> + Sync,
+{
     let nrows = param_rows.len();
     if nrows == 0 {
         return Vec::new();
     }
     let r_ref = &residuals;
-    let solve_one = move |params: &[f64]| least_squares(|x| r_ref(x, params), x0, options.clone());
+    let solve_one =
+        move |params: &[f64]| try_least_squares(|x| r_ref(x, params), x0, options.clone());
 
     // Each solve is a heavy iterative LM fit → fan whole rows across cores, capped
     // by the row count; a tiny batch stays serial to dodge the spawn floor.
@@ -2715,10 +2924,26 @@ pub fn curve_fit_bounded_many<F>(
     ydata_rows: &[Vec<f64>],
     lower: &[f64],
     upper: &[f64],
-    mut options: CurveFitOptions,
+    options: CurveFitOptions,
 ) -> Result<Vec<Vec<f64>>, OptError>
 where
     F: Fn(f64, &[f64]) -> f64 + Sync,
+{
+    try_curve_fit_bounded_many(|x, p| Ok(f(x, p)), xdata, ydata_rows, lower, upper, options)
+}
+
+/// [`curve_fit_bounded_many`] with a fallible model, returning the first
+/// failed row's error in input order as in [`try_curve_fit_many`].
+pub fn try_curve_fit_bounded_many<F>(
+    f: F,
+    xdata: &[f64],
+    ydata_rows: &[Vec<f64>],
+    lower: &[f64],
+    upper: &[f64],
+    mut options: CurveFitOptions,
+) -> Result<Vec<Vec<f64>>, OptError>
+where
+    F: Fn(f64, &[f64]) -> Result<f64, OptError> + Sync,
 {
     let nrows = ydata_rows.len();
     if nrows == 0 {
@@ -2815,8 +3040,21 @@ pub fn leastsq<F>(
 where
     F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
+    try_leastsq(|x| Ok(func(x)), x0, options)
+}
+
+/// [`leastsq`] with a fallible residual callback. Model errors remain errors
+/// instead of being converted into a MINPACK convergence code.
+pub fn try_leastsq<F>(
+    func: F,
+    x0: &[f64],
+    options: LeastSquaresOptions,
+) -> Result<LeastsqResult, OptError>
+where
+    F: Fn(&[f64]) -> Result<Vec<f64>, OptError> + Sync,
+{
     // leastsq is SciPy's MINPACK (Levenberg–Marquardt) interface.
-    let ls = least_squares(
+    let ls = try_least_squares(
         func,
         x0,
         LeastSquaresOptions {
@@ -2922,7 +3160,7 @@ fn lm_difference_points(x: &[f64], rel_step: Option<f64>) -> Result<Vec<(f64, f6
 }
 
 /// Compute finite-difference Jacobian into fixed-shape scratch.
-pub(super) fn finite_diff_jacobian_into<F>(
+pub(super) fn finite_diff_jacobian_into<F, R>(
     residuals: &F,
     x: &[f64],
     r0: &[f64],
@@ -2931,7 +3169,8 @@ pub(super) fn finite_diff_jacobian_into<F>(
     x_perturbed: &mut Vec<f64>,
 ) -> Result<(), OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64>,
+    F: Fn(&[f64]) -> R,
+    R: IntoFitResult<Vec<f64>>,
 {
     let n = x.len();
     let m = r0.len();
@@ -2949,8 +3188,9 @@ where
         let (point, step) = points[j];
         let original = x_perturbed[j];
         x_perturbed[j] = point;
-        let r_plus = residuals(x_perturbed);
-        x_perturbed[j] = original; // restore
+        let r_plus = residuals(x_perturbed).into_fit_result();
+        x_perturbed[j] = original; // restore before propagating a model error
+        let r_plus = r_plus?;
         check_jacobian_residual_shape(&r_plus, m)?;
         for i in 0..m {
             jac[i][j] = (r_plus[i] - r0[i]) / step;
@@ -2971,7 +3211,7 @@ where
 /// to amortize thread spawn (measured: a hard loss below ~30K work, 2.75–13.66x
 /// above it), so below the work-gate this falls back to the serial routine — which
 /// also keeps `available_parallelism()` (a syscall) off the small-problem hot path.
-fn finite_diff_jacobian_parallel_into<F>(
+fn finite_diff_jacobian_parallel_into<F, R>(
     residuals: &F,
     x: &[f64],
     r0: &[f64],
@@ -2981,7 +3221,8 @@ fn finite_diff_jacobian_parallel_into<F>(
     x_perturbed: &mut Vec<f64>,
 ) -> Result<(), OptError>
 where
-    F: Fn(&[f64]) -> Vec<f64> + Sync,
+    F: Fn(&[f64]) -> R + Sync,
+    R: IntoFitResult<Vec<f64>>,
 {
     let n = x.len();
     let m = r0.len();
@@ -3010,7 +3251,7 @@ where
         for j in range {
             let (point, step) = points[j];
             xp[j] = point;
-            let r_plus = residuals(&xp);
+            let r_plus = residuals(&xp).into_fit_result()?;
             xp[j] = x[j];
             check_jacobian_residual_shape(&r_plus, m)?;
             columns.push((j, r_plus, step));
@@ -3304,9 +3545,12 @@ fn curve_fit_covariance(
     }
 
     if method == LeastSquaresMethod::Lm {
-        let jac = result.jac.as_dense().ok_or_else(|| OptError::InvalidArgument {
-            detail: String::from("LM covariance requires a dense Jacobian"),
-        })?;
+        let jac = result
+            .jac
+            .as_dense()
+            .ok_or_else(|| OptError::InvalidArgument {
+                detail: String::from("LM covariance requires a dense Jacobian"),
+            })?;
         return Ok(compute_covariance(jac, &result.fun, n, absolute_sigma));
     }
     let scale = match &result.jac {
@@ -3480,6 +3724,376 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn try_least_squares_preserves_values_and_callback_type_inference() {
+        for method in [
+            LeastSquaresMethod::Lm,
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+        ] {
+            let options = LeastSquaresOptions {
+                method: Some(method),
+                workers: NonZeroUsize::new(2),
+                ..Default::default()
+            };
+            // Both collection types are inferred from the public signatures.
+            let ordinary = least_squares(
+                |x| (1..=4).map(|i| i as f64 * (x[0] - 2.0)).collect(),
+                &[0.5],
+                options.clone(),
+            )
+            .unwrap();
+            let fallible = try_least_squares(
+                |x| (1..=4).map(|i| Ok(i as f64 * (x[0] - 2.0))).collect(),
+                &[0.5],
+                options.clone(),
+            )
+            .unwrap();
+            assert_eq!(ordinary, fallible);
+            assert!((fallible.x[0] - 2.0).abs() < 1e-8);
+
+            let error = OptError::NoConvergence {
+                detail: String::from("inner simulation failed"),
+            };
+            assert_eq!(
+                try_least_squares(|_| Err(error.clone()), &[0.5], options).unwrap_err(),
+                error,
+            );
+        }
+        let result = try_leastsq(|x| Ok(vec![x[0] - 3.0]), &[1.0], Default::default()).unwrap();
+        assert!((result.x[0] - 3.0).abs() < 1e-8);
+        let error = OptError::EvaluationBudgetExceeded {
+            detail: String::from("inner solver budget"),
+        };
+        assert_eq!(
+            try_leastsq(|_| Err(error.clone()), &[1.0], Default::default()).unwrap_err(),
+            error
+        );
+    }
+
+    #[test]
+    fn try_least_squares_propagates_inner_root_failure_at_trial_points() {
+        // The model is an implicit state u² = p on the physically allowed
+        // interval 0 <= u <= 1. Fitting an impossible state 2 must expose the
+        // root solver's bracket failure, rather than report outer convergence.
+        for method in [
+            LeastSquaresMethod::Lm,
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+        ] {
+            let failure = Mutex::new(None);
+            let calls = AtomicUsize::new(0);
+            let result = try_least_squares(
+                |p| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let state = crate::root::brentq(
+                        |u| u * u - p[0],
+                        (0.0, 1.0),
+                        crate::types::RootOptions::default(),
+                    );
+                    if let Err(error) = &state {
+                        *failure.lock().unwrap() = Some(error.clone());
+                    }
+                    Ok(vec![state?.root - 2.0])
+                },
+                &[0.25],
+                LeastSquaresOptions {
+                    method: Some(method),
+                    jac: Some(LeastSquaresJacobian::try_new(|p| {
+                        Ok(vec![vec![0.5 / p[0].sqrt()]])
+                    })),
+                    ..Default::default()
+                },
+            );
+            let expected = failure
+                .into_inner()
+                .unwrap()
+                .expect("an inner trial solve must fail");
+            assert!(matches!(expected, OptError::SignChangeRequired { .. }));
+            assert_eq!(result.unwrap_err(), expected);
+            assert!(
+                calls.load(Ordering::Relaxed) > 1,
+                "initial inner solve must succeed"
+            );
+        }
+    }
+
+    #[test]
+    fn try_least_squares_difference_errors_are_deterministic() {
+        for method in [
+            LeastSquaresMethod::Lm,
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+        ] {
+            for diff_method in [FiniteDiffMethod::TwoPoint, FiniteDiffMethod::ThreePoint] {
+                for workers in [1, 2, 4] {
+                    let failure = try_least_squares(
+                        |x| {
+                            if let Some(column) = x.iter().position(|&value| value != 1.0) {
+                                Err(OptError::NotConverged {
+                                    detail: format!("difference column {column}"),
+                                })
+                            } else {
+                                Ok(vec![1.0; 4])
+                            }
+                        },
+                        &[1.0; 4],
+                        LeastSquaresOptions {
+                            method: Some(method),
+                            diff_method,
+                            workers: NonZeroUsize::new(workers),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                    assert_eq!(
+                        failure,
+                        OptError::NotConverged {
+                            detail: String::from("difference column 0")
+                        }
+                    );
+                }
+            }
+        }
+        let pattern =
+            JacobianSparsity::from_rows(vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 0]], 4)
+                .unwrap();
+        assert!(pattern.color_count() > 1);
+        for method in [LeastSquaresMethod::Trf, LeastSquaresMethod::Dogbox] {
+            for diff_method in [FiniteDiffMethod::TwoPoint, FiniteDiffMethod::ThreePoint] {
+                let failure = try_least_squares_bounded(
+                    |x| {
+                        if let Some(column) = x.iter().position(|&value| value != 1.0) {
+                            Err(OptError::NotConverged {
+                                detail: format!("sparse sample {column}"),
+                            })
+                        } else {
+                            Ok(vec![1.0; 4])
+                        }
+                    },
+                    &[1.0; 4],
+                    &[0.0; 4],
+                    &[2.0; 4],
+                    LeastSquaresOptions {
+                        method: Some(method),
+                        diff_method,
+                        jac_sparsity: Some(pattern.clone()),
+                        workers: NonZeroUsize::new(4),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(
+                    failure,
+                    OptError::NotConverged {
+                        detail: String::from("sparse sample 0")
+                    }
+                );
+            }
+        }
+        // The serial LM helper lends scratch to its caller. Restore the point
+        // even when its model returns early with an error.
+        let mut scratch = Vec::new();
+        let result = finite_diff_jacobian_into(
+            &|_| {
+                Err(OptError::NotConverged {
+                    detail: String::from("scratch error"),
+                })
+            },
+            &[1.0, 2.0],
+            &[0.0, 0.0],
+            None,
+            &mut Vec::new(),
+            &mut scratch,
+        );
+        assert!(result.is_err());
+        assert_eq!(scratch, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn try_jacobian_factories_propagate_dense_sparse_operator_and_complex_errors() {
+        let error = OptError::NoConvergence {
+            detail: String::from("Jacobian inner factorization"),
+        };
+        let jacobians = [
+            LeastSquaresJacobian::try_new({
+                let error = error.clone();
+                move |_| Err(error.clone())
+            }),
+            LeastSquaresJacobian::try_new_sparse({
+                let error = error.clone();
+                move |_| Err(error.clone())
+            }),
+            LeastSquaresJacobian::try_new_operator({
+                let error = error.clone();
+                move |_| -> Result<CsrMatrix, OptError> { Err(error.clone()) }
+            }),
+            LeastSquaresJacobian::try_complex_step(
+                {
+                    let error = error.clone();
+                    move |x| {
+                        if x[1].1 != 0.0 {
+                            Err(error.clone())
+                        } else {
+                            Ok(vec![(x[0].0, x[0].1), (x[1].0, x[1].1)])
+                        }
+                    }
+                },
+                None,
+            ),
+        ];
+        for jac in jacobians {
+            assert_eq!(
+                try_least_squares(
+                    |x| Ok(x.to_vec()),
+                    &[1.0, 1.0],
+                    LeastSquaresOptions {
+                        jac: Some(jac),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err(),
+                error,
+            );
+        }
+        assert_eq!(
+            try_approx_derivative_complex_step(|_| Err(error.clone()), &[1.0], None).unwrap_err(),
+            error,
+        );
+    }
+
+    #[test]
+    fn try_curve_fit_weights_and_omits_before_calling_multivariate_model() {
+        let x = [
+            [f64::NAN, 1.0],
+            [1.0, f64::NAN],
+            [1.0, 2.0],
+            [2.0, -1.0],
+            [3.0, 1.0],
+            [4.0, 0.0],
+        ];
+        let y = [0.0, 0.0, 1.0, 4.5, 5.5, 8.0];
+        let covariance: Vec<Vec<f64>> = (0..x.len())
+            .map(|i| {
+                (0..x.len())
+                    .map(|j| if i == j { 1.0 + i as f64 } else { 0.1 })
+                    .collect()
+            })
+            .collect();
+        for method in [
+            LeastSquaresMethod::Lm,
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+        ] {
+            let options = CurveFitOptions {
+                p0: Some(vec![0.5, 0.0]),
+                nan_policy: Some(CurveFitNanPolicy::Omit),
+                sigma: Some(CurveFitSigma::Covariance(covariance.clone())),
+                absolute_sigma: true,
+                ls_options: LeastSquaresOptions {
+                    method: Some(method),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let expected = curve_fit_multivariate(
+                |x, p| p[0] * x[0] + p[1] * x[1],
+                &x,
+                &y,
+                None,
+                options.clone(),
+            )
+            .unwrap();
+            let actual = try_curve_fit_multivariate(
+                |x, p| {
+                    if x.iter().any(|v| v.is_nan()) {
+                        return Err(OptError::InvalidArgument {
+                            detail: String::from("omitted row reached model"),
+                        });
+                    }
+                    Ok(p[0] * x[0] + p[1] * x[1])
+                },
+                &x,
+                &y,
+                None,
+                options.clone(),
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+            assert!((actual.popt[0] - 2.0).abs() < 1e-8);
+            assert!((actual.popt[1] + 0.5).abs() < 1e-8);
+            let error = OptError::NotConverged {
+                detail: String::from("retained predictor failed"),
+            };
+            assert_eq!(
+                try_curve_fit_multivariate(|_, _| Err(error.clone()), &x, &y, None, options,)
+                    .unwrap_err(),
+                error
+            );
+        }
+    }
+
+    #[test]
+    fn try_fitting_batches_preserve_row_errors_and_order() {
+        let rows: Vec<Vec<f64>> = (0..16).map(|i| vec![i as f64]).collect();
+        let results = try_least_squares_many(
+            |x, data| {
+                if (data[0] as usize) % 3 == 0 {
+                    Err(OptError::NoConvergence {
+                        detail: format!("simulation {}", data[0]),
+                    })
+                } else {
+                    Ok(vec![x[0] - data[0]])
+                }
+            },
+            &[1.0],
+            &rows,
+            Default::default(),
+        );
+        for (i, result) in results.into_iter().enumerate() {
+            if i % 3 == 0 {
+                assert_eq!(
+                    result.unwrap_err(),
+                    OptError::NoConvergence {
+                        detail: format!("simulation {i}")
+                    }
+                );
+            } else {
+                assert!((result.unwrap().x[0] - i as f64).abs() < 1e-8);
+            }
+        }
+        let x = [0.0, 1.0, 2.0];
+        let data: Vec<Vec<f64>> = [1.0, -2.0, 10.0, 2.0, 3.0, -4.0, 8.0, 0.5]
+            .iter()
+            .map(|&target| vec![target; x.len()])
+            .collect();
+        let model = |_: f64, p: &[f64]| {
+            if !(0.0..=4.0).contains(&p[0]) {
+                Err(OptError::InvalidBounds {
+                    detail: format!("model state outside domain: {}", p[0]),
+                })
+            } else {
+                Ok(p[0])
+            }
+        };
+        let options = CurveFitOptions {
+            p0: Some(vec![0.5]),
+            ..Default::default()
+        };
+        let expected = try_curve_fit(model, &x, &data[1], options.clone()).unwrap_err();
+        assert_eq!(
+            try_curve_fit_many(model, &x, &data, options.clone()).unwrap_err(),
+            expected
+        );
+        let expected =
+            try_curve_fit_bounded(model, &x, &data[1], &[-5.0], &[12.0], options.clone())
+                .unwrap_err();
+        assert_eq!(
+            try_curve_fit_bounded_many(model, &x, &data, &[-5.0], &[12.0], options).unwrap_err(),
+            expected,
+        );
+    }
+
+    #[test]
     fn curve_fit_sparse_covariance_matches_weighted_rank_deficient_dense_fit() {
         let x: Vec<f64> = (0..24).map(|i| i as f64 / 6.0).collect();
         let y: Vec<f64> = x
@@ -3538,7 +4152,12 @@ mod tests {
                     }
                     assert!(fits[1].ls_result.jac.is_sparse());
                     assert!((fits[0].ls_result.cost - fits[1].ls_result.cost).abs() < 1e-9);
-                    for (dense, sparse) in fits[0].pcov.iter().flatten().zip(fits[1].pcov.iter().flatten()) {
+                    for (dense, sparse) in fits[0]
+                        .pcov
+                        .iter()
+                        .flatten()
+                        .zip(fits[1].pcov.iter().flatten())
+                    {
                         assert!(
                             (dense - sparse).abs() < 2e-7 * dense.abs().max(1e-4),
                             "{method:?}, {loss:?}, absolute_sigma={absolute_sigma}: {dense} vs {sparse}"
@@ -3554,10 +4173,14 @@ mod tests {
         let delta = 1e-8;
         for scale in [1e-140, 1.0, 1e140] {
             let values = [
-                scale, scale,
-                scale, scale * (1.0 + delta),
-                scale, scale * (1.0 - delta),
-                scale, scale,
+                scale,
+                scale,
+                scale,
+                scale * (1.0 + delta),
+                scale,
+                scale * (1.0 - delta),
+                scale,
+                scale,
             ];
             let sparse = CsrMatrix::from_components(
                 Shape2D::new(4, 2),
@@ -3632,7 +4255,11 @@ mod tests {
         for (i, &p) in fit.popt.iter().enumerate() {
             assert!((p - (1.0 + 0.125 * i as f64)).abs() < 1e-7);
             for (j, &entry) in fit.pcov[i].iter().enumerate() {
-                let expected = if i == j { parameters as f64 / observations as f64 } else { 0.0 };
+                let expected = if i == j {
+                    parameters as f64 / observations as f64
+                } else {
+                    0.0
+                };
                 assert!((entry - expected).abs() < 1e-9, "[{i}, {j}]: {entry}");
             }
         }

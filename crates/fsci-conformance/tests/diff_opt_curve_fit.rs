@@ -804,8 +804,12 @@ fn diff_opt_curve_fit_sparse_covariance() {
                     name: format!("weighted_rank_deficient_{method}_{loss}_{absolute_sigma}"),
                     method,
                     loss,
-                    rows: (0..24).map(|i| vec![i as f64 / 6.0, 1.0, i as f64 / 6.0]).collect(),
-                    y: (0..24).map(|i| 1.7 * i as f64 / 6.0 - 0.3 + 0.04 * ((i % 5) as f64 - 2.0)).collect(),
+                    rows: (0..24)
+                        .map(|i| vec![i as f64 / 6.0, 1.0, i as f64 / 6.0])
+                        .collect(),
+                    y: (0..24)
+                        .map(|i| 1.7 * i as f64 / 6.0 - 0.3 + 0.04 * ((i % 5) as f64 - 2.0))
+                        .collect(),
                     sigma: (0..24).map(|i| 0.5 + 0.1 * (i % 4) as f64).collect(),
                     absolute_sigma,
                 });
@@ -870,7 +874,13 @@ print(json.dumps(out))
         .unwrap();
         let x: Vec<f64> = (0..m).map(|i| i as f64).collect();
         let fit = curve_fit(
-            |row, p| case.rows[row as usize].iter().zip(p).map(|(a, p)| a * p).sum(),
+            |row, p| {
+                case.rows[row as usize]
+                    .iter()
+                    .zip(p)
+                    .map(|(a, p)| a * p)
+                    .sum()
+            },
             &x,
             &case.y,
             CurveFitOptions {
@@ -878,8 +888,16 @@ print(json.dumps(out))
                 sigma: Some(CurveFitSigma::StandardDeviations(case.sigma.clone())),
                 absolute_sigma: case.absolute_sigma,
                 ls_options: LeastSquaresOptions {
-                    method: Some(if case.method == "trf" { LeastSquaresMethod::Trf } else { LeastSquaresMethod::Dogbox }),
-                    loss: if case.loss == "linear" { LossKind::Linear } else { LossKind::SoftL1 },
+                    method: Some(if case.method == "trf" {
+                        LeastSquaresMethod::Trf
+                    } else {
+                        LeastSquaresMethod::Dogbox
+                    }),
+                    loss: if case.loss == "linear" {
+                        LossKind::Linear
+                    } else {
+                        LossKind::SoftL1
+                    },
                     f_scale: 0.2,
                     gtol: 1e-11,
                     ftol: 1e-11,
@@ -895,7 +913,11 @@ print(json.dumps(out))
         assert_eq!(fit.popt.len(), expected.popt.len());
         assert_eq!(fit.pcov.len(), expected.pcov.len());
         assert!(expected.pcov.iter().all(|row| row.len() == n));
-        let scale = expected.pcov.iter().flatten().fold(0.0_f64, |a, b| a.max(b.abs()));
+        let scale = expected
+            .pcov
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |a, b| a.max(b.abs()));
         assert!(scale.is_finite() && scale > 0.0);
         let mut max_error = 0.0_f64;
         for (row, expected_row) in fit.pcov.iter().zip(&expected.pcov) {
@@ -908,11 +930,250 @@ print(json.dumps(out))
         for row in &case.rows {
             let actual: f64 = row.iter().zip(&fit.popt).map(|(a, p)| a * p).sum();
             let expected: f64 = row.iter().zip(&expected.popt).map(|(a, p)| a * p).sum();
-            assert!((actual - expected).abs() < 2e-6 * (1.0 + expected.abs()), "{}", case.name);
+            assert!(
+                (actual - expected).abs() < 2e-6 * (1.0 + expected.abs()),
+                "{}",
+                case.name
+            );
         }
         let pass = max_error < 2e-6;
         ledger.compared(case.method, &case.name, pass);
-        assert!(pass, "{}: relative covariance error {max_error:e}", case.name);
+        assert!(
+            pass,
+            "{}: relative covariance error {max_error:e}",
+            case.name
+        );
     }
     ledger.finish(8);
+}
+
+#[test]
+fn diff_opt_curve_fit_fallible_implicit_models() {
+    use fsci_opt::{OptError, RootOptions, brentq, try_curve_fit, try_least_squares};
+
+    #[derive(Serialize)]
+    struct Case {
+        method: &'static str,
+        correlated: bool,
+    }
+    #[derive(Deserialize)]
+    struct FitReference {
+        method: String,
+        correlated: bool,
+        popt: Vec<f64>,
+        pcov: Vec<Vec<f64>>,
+        cost: f64,
+    }
+    #[derive(Deserialize)]
+    struct FailureReference {
+        method: String,
+        initial: bool,
+        sign_change_error: bool,
+    }
+    #[derive(Deserialize)]
+    struct Reference {
+        fits: Vec<FitReference>,
+        failures: Vec<FailureReference>,
+    }
+
+    fn implicit_state(dose: f64, rate: f64) -> Result<f64, OptError> {
+        let root = brentq(
+            |state| state + rate * state * state - dose,
+            (0.0, 4.0),
+            RootOptions {
+                xtol: 5e-15,
+                rtol: 1e-14,
+                ..Default::default()
+            },
+        )?;
+        if !root.converged {
+            return Err(OptError::NotConverged {
+                detail: root.message,
+            });
+        }
+        Ok(root.root)
+    }
+
+    let x: Vec<f64> = (0..30).map(|i| 0.1 + 0.13 * i as f64).collect();
+    let y: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &dose)| {
+            1.3 * implicit_state(dose, 2.5).unwrap() + 0.15 + 0.002 * (0.7 * i as f64).sin()
+        })
+        .collect();
+    let sigma: Vec<f64> = (0..x.len()).map(|i| 0.5 + 0.05 * (i % 5) as f64).collect();
+    let cases: Vec<Case> = ["lm", "trf", "dogbox"]
+        .into_iter()
+        .flat_map(|method| {
+            [false, true]
+                .into_iter()
+                .map(move |correlated| Case { method, correlated })
+        })
+        .collect();
+    let query = serde_json::json!({ "x": x, "y": y, "sigma": sigma, "cases": cases });
+    let script = r#"
+import json, sys
+import numpy as np
+from scipy.optimize import brentq, curve_fit, least_squares
+
+q = json.load(sys.stdin)
+x = np.asarray(q["x"]); y = np.asarray(q["y"]); sigma = np.asarray(q["sigma"])
+def state(dose, rate):
+    return brentq(lambda u: u + rate*u*u - dose, 0., 4., xtol=5e-15, rtol=1e-14)
+def model(x, rate, amplitude, offset):
+    return np.array([amplitude*state(dose, rate) + offset for dose in x])
+def jac(x, rate, amplitude, offset):
+    u = np.array([state(dose, rate) for dose in x])
+    return np.column_stack((-amplitude*u*u/(1.+2.*rate*u), u, np.ones_like(u)))
+fits = []
+for case in q["cases"]:
+    s = sigma if not case["correlated"] else (0.9*np.diag(sigma*sigma) + 0.1*np.outer(sigma, sigma))
+    p, cov = curve_fit(model, x, y, p0=[2., 1.2, 0.1], sigma=s,
+        absolute_sigma=True, method=case["method"], jac=jac,
+        ftol=1e-11, xtol=1e-11, gtol=1e-11)
+    r = model(x, *p) - y
+    r = r/s if s.ndim == 1 else np.linalg.solve(np.linalg.cholesky(s), r)
+    fits.append(dict(method=case["method"], correlated=case["correlated"],
+        popt=p.tolist(), pcov=cov.tolist(), cost=float(0.5*r@r)))
+failures = []
+for method in ["lm", "trf", "dogbox"]:
+    for initial in [False, True]:
+        try:
+            least_squares(lambda p: [brentq(lambda u: u*u-p[0], 0., 1.)-2.],
+                [-0.25 if initial else 0.25], method=method,
+                jac=lambda p: [[0.5/np.sqrt(p[0])]])
+        except ValueError as e:
+            failed = "different signs" in str(e)
+        else:
+            failed = False
+        failures.append(dict(method=method, initial=initial, sign_change_error=failed))
+print(json.dumps(dict(fits=fits, failures=failures)))
+"#;
+    let Some(reference): Option<Reference> = run_scipy_or_skip(&query, script) else {
+        return;
+    };
+    assert_eq!(reference.fits.len(), 6);
+    assert_eq!(reference.failures.len(), 6);
+    let mut ledger = CompareLedger::new(
+        "diff_opt_curve_fit_fallible_implicit_models",
+        &["lm", "trf", "dogbox"],
+    );
+    let method = |name: &str| match name {
+        "lm" => LeastSquaresMethod::Lm,
+        "trf" => LeastSquaresMethod::Trf,
+        "dogbox" => LeastSquaresMethod::Dogbox,
+        _ => panic!("unknown method {name}"),
+    };
+    for (case, expected) in cases.iter().zip(reference.fits) {
+        assert_eq!(case.method, expected.method);
+        assert_eq!(case.correlated, expected.correlated);
+        let sigma = if case.correlated {
+            CurveFitSigma::Covariance(
+                sigma
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &a)| {
+                        sigma
+                            .iter()
+                            .enumerate()
+                            .map(|(j, &b)| if i == j { a * a } else { 0.1 * a * b })
+                            .collect()
+                    })
+                    .collect(),
+            )
+        } else {
+            CurveFitSigma::StandardDeviations(sigma.clone())
+        };
+        let jac_x = x.clone();
+        let actual = try_curve_fit(
+            |dose, p| Ok(p[1] * implicit_state(dose, p[0])? + p[2]),
+            &x,
+            &y,
+            CurveFitOptions {
+                p0: Some(vec![2.0, 1.2, 0.1]),
+                sigma: Some(sigma),
+                absolute_sigma: true,
+                ls_options: LeastSquaresOptions {
+                    method: Some(method(case.method)),
+                    jac: Some(LeastSquaresJacobian::try_new(move |p| {
+                        jac_x
+                            .iter()
+                            .map(|&dose| {
+                                let u = implicit_state(dose, p[0])?;
+                                Ok(vec![-p[1] * u * u / (1.0 + 2.0 * p[0] * u), u, 1.0])
+                            })
+                            .collect()
+                    })),
+                    ftol: 1e-11,
+                    xtol: 1e-11,
+                    gtol: 1e-11,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(expected.popt.len(), 3);
+        assert_eq!(expected.pcov.len(), 3);
+        let covariance_scale = expected
+            .pcov
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |a, b| a.max(b.abs()));
+        assert!(covariance_scale.is_finite() && covariance_scale > 0.0);
+        let parameter_error = actual
+            .popt
+            .iter()
+            .zip(&expected.popt)
+            .fold(0.0_f64, |error, (&a, &b)| error.max((a - b).abs()));
+        let mut covariance_error = 0.0_f64;
+        for (a, b) in actual.pcov.iter().zip(&expected.pcov) {
+            assert_eq!(b.len(), 3);
+            for (&a, &b) in a.iter().zip(b) {
+                assert!(a.is_finite() && b.is_finite());
+                covariance_error = covariance_error.max((a - b).abs() / covariance_scale);
+            }
+        }
+        let pass = parameter_error < 1e-6
+            && covariance_error < 5e-6
+            && (actual.ls_result.cost - expected.cost).abs() < 1e-12;
+        ledger.compared(
+            case.method,
+            &format!("implicit_correlated_{}", case.correlated),
+            pass,
+        );
+        assert!(
+            pass,
+            "{} correlated={}: parameter={parameter_error:e}, covariance={covariance_error:e}, cost={} vs {}",
+            case.method, case.correlated, actual.ls_result.cost, expected.cost
+        );
+    }
+    for expected in reference.failures {
+        let failure = try_least_squares(
+            |p| {
+                Ok(vec![
+                    brentq(|u| u * u - p[0], (0.0, 1.0), RootOptions::default())?.root - 2.0,
+                ])
+            },
+            &[if expected.initial { -0.25 } else { 0.25 }],
+            LeastSquaresOptions {
+                method: Some(method(&expected.method)),
+                jac: Some(LeastSquaresJacobian::try_new(|p| {
+                    Ok(vec![vec![0.5 / p[0].sqrt()]])
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let pass =
+            expected.sign_change_error && matches!(failure, OptError::SignChangeRequired { .. });
+        ledger.compared(
+            &expected.method,
+            &format!("inner_failure_initial_{}", expected.initial),
+            pass,
+        );
+        assert!(pass, "{}: {failure}", expected.method);
+    }
+    ledger.finish(4);
 }
