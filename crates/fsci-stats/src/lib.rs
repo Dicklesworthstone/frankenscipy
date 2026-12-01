@@ -70671,44 +70671,128 @@ mod ratio_uniforms_matches_scipy {
     }
 }
 
-/// Transformed Density Rejection for LOG-CONCAVE densities.
+/// Density transformation used for the tangent envelope in transformed density rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TdrTransform {
+    /// Logarithm of the density (SciPy's `c = 0`).
+    Log,
+    /// Negative reciprocal square root of the density (SciPy's `c = -0.5`).
+    InverseSquareRoot,
+}
+
+impl TdrTransform {
+    fn density(self, height: f64) -> f64 {
+        match self {
+            Self::Log => height.exp(),
+            Self::InverseSquareRoot => height.recip().powi(2),
+        }
+    }
+
+    fn area(self, x0: f64, height: f64, slope: f64, a: f64, b: f64) -> f64 {
+        if a == b {
+            return 0.0;
+        }
+        let y = |x: f64| height + slope * (x - x0);
+        match self {
+            Self::InverseSquareRoot => {
+                // On this interval f_hat(x) = 1 / y(x)^2. A tangent crossing
+                // zero gives an unbounded proposal even between finite endpoints.
+                let va = if a.is_finite() { -y(a) } else { f64::INFINITY };
+                let vb = if b.is_finite() { -y(b) } else { f64::INFINITY };
+                if va <= 0.0 || vb <= 0.0 {
+                    return f64::INFINITY;
+                }
+                if a.is_infinite() {
+                    vb.recip() / slope
+                } else if b.is_infinite() {
+                    va.recip() / -slope
+                } else {
+                    (b - a) / va / vb
+                }
+            }
+            Self::Log => {
+                if slope == 0.0 {
+                    return height.exp() * (b - a);
+                }
+                if a.is_infinite() {
+                    return y(b).exp() / slope;
+                }
+                if b.is_infinite() {
+                    return y(a).exp() / -slope;
+                }
+                let width = b - a;
+                let delta = slope.abs() * width;
+                let peak = y(if slope > 0.0 { b } else { a }).exp();
+                if delta == 0.0 {
+                    peak * width
+                } else {
+                    peak * (-(-delta).exp_m1() / slope.abs())
+                }
+            }
+        }
+    }
+
+    fn quantile(self, x0: f64, height: f64, slope: f64, a: f64, b: f64, u: f64) -> f64 {
+        if u == 0.0 {
+            return a;
+        }
+        if slope == 0.0 {
+            return a + u * (b - a);
+        }
+        match self {
+            Self::InverseSquareRoot => {
+                let v = |x: f64| -(height + slope * (x - x0));
+                if a.is_infinite() {
+                    b - ((1.0 - u) / u) * (v(b) / slope)
+                } else if b.is_infinite() {
+                    a + (u / (1.0 - u)) * (v(a) / -slope)
+                } else {
+                    let left = u * v(a);
+                    let right = (1.0 - u) * v(b);
+                    a + (b - a) * (left / (left + right))
+                }
+            }
+            Self::Log => {
+                if a.is_infinite() {
+                    return b + u.ln() / slope;
+                }
+                if b.is_infinite() {
+                    return a + (-u).ln_1p() / slope;
+                }
+                let delta = slope * (b - a);
+                // Invert from the end with the larger log density to keep
+                // exponentials in [0,1], retaining precision for shallow slopes.
+                if delta == 0.0 {
+                    a + u * (b - a)
+                } else if slope > 0.0 {
+                    b + ((1.0 - u) * (-delta).exp_m1()).ln_1p() / slope
+                } else {
+                    a + (u * delta.exp_m1()).ln_1p() / slope
+                }
+            }
+        }
+    }
+}
+
+/// Transformed density rejection with fixed construction points.
 ///
-/// Corresponds to `scipy.stats.sampling.TransformedDensityRejection(dist, c=0,
-/// construction_points=...)`. Needs `pdf` and its derivative `dpdf`, neither of
-/// which need be normalised.
+/// A concave transform of the density is bounded above by its tangents and
+/// below by the chords connecting construction points. Inverting these lines
+/// produces a proposal (hat) and a squeeze that can accept draws without a
+/// density evaluation. The density and its derivative may be unnormalized.
 ///
-/// # How it works
-///
-/// With `h = ln f` concave, every tangent to `h` lies ABOVE it and every secant
-/// lies BELOW it. Exponentiating gives a piecewise-exponential HAT that dominates
-/// `f` and a piecewise-exponential SQUEEZE that `f` dominates. Sampling from the
-/// hat is exact inversion; a draw is accepted on the squeeze without touching
-/// `f`, and only the gap between squeeze and hat costs a pdf evaluation.
-///
-/// The tangents at the construction points intersect pairwise, and those
-/// intersections are the interval boundaries — the hat on each interval is the
-/// tangent that is lowest there.
-///
-/// # Scope, stated rather than implied
-///
-/// This is the `c = 0` (log-concave) case with FIXED construction points. SciPy
-/// defaults to `c = -0.5` and `use_dars=True`, deriving extra points adaptively
-/// until the squeeze/hat ratio target is met. Neither is implemented here. The
-/// consequence is efficiency, not correctness: more construction points close the
-/// gap, and the hat dominates `f` regardless of how they are chosen.
-///
-/// The density MUST be log-concave. That is not checkable in general, so it is a
-/// precondition rather than a validated argument — but a violation is not silent
-/// the way a bad ratio-of-uniforms rectangle is, because `f(x) > hat(x)` is
-/// detected at sample time and reported.
+/// [`Self::new`] uses the logarithm on the real line. [`Self::with_transform`]
+/// also supports SciPy's inverse-square-root transform and bounded domains.
+/// The caller must supply a density concave after the selected transformation.
 #[derive(Debug, Clone)]
 pub struct TransformedDensityRejection<F> {
     pdf: F,
     /// Construction points, ascending.
     points: Vec<f64>,
-    /// `ln f` at each construction point.
-    log_f: Vec<f64>,
-    /// `(ln f)' = f'/f` at each construction point.
+    transform: TdrTransform,
+    domain: (f64, f64),
+    /// Transformed density and its derivative at each construction point.
+    height: Vec<f64>,
     slope: Vec<f64>,
     /// Interval boundaries; `bound[i]` separates tangent `i` from tangent `i+1`.
     /// Length `points.len() - 1`.
@@ -70737,6 +70821,29 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
         dpdf: D,
         construction_points: &[f64],
     ) -> Result<Self, StatsError> {
+        Self::with_transform(
+            pdf,
+            dpdf,
+            construction_points,
+            TdrTransform::Log,
+            (f64::NEG_INFINITY, f64::INFINITY),
+        )
+    }
+
+    /// Build a fixed-point rejection sampler on a finite, half-infinite, or
+    /// infinite interval. The construction points must be finite, strictly
+    /// ascending and inside the domain. Each tangent segment must have finite
+    /// area after the inverse transformation.
+    pub fn with_transform<D: Fn(f64) -> f64>(
+        pdf: F,
+        dpdf: D,
+        construction_points: &[f64],
+        transform: TdrTransform,
+        domain: (f64, f64),
+    ) -> Result<Self, StatsError> {
+        if domain.0.is_nan() || domain.1.is_nan() || domain.0 >= domain.1 {
+            return Err(StatsError::InvalidArgument("invalid sampling domain".into()));
+        }
         let n = construction_points.len();
         if n < 2 {
             return Err(StatsError::InvalidArgument(
@@ -70744,14 +70851,16 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
             ));
         }
         if construction_points
-            .windows(2)
-            .any(|w| w[0] >= w[1] || w[0].is_nan() || w[1].is_nan())
+            .iter()
+            .any(|&x| !x.is_finite() || x < domain.0 || x > domain.1)
+            || construction_points.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(StatsError::InvalidArgument(
-                "construction points must be strictly ascending".to_string(),
+                "construction points must be finite, strictly ascending, and inside the domain"
+                    .into(),
             ));
         }
-        let mut log_f = Vec::with_capacity(n);
+        let mut height = Vec::with_capacity(n);
         let mut slope = Vec::with_capacity(n);
         for &x in construction_points {
             let f = pdf(x);
@@ -70768,55 +70877,49 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
                      at {x} it is {d}"
                 )));
             }
-            log_f.push(f.ln());
-            slope.push(d / f);
+            let (h, derivative) = match transform {
+                TdrTransform::Log => (f.ln(), d / f),
+                TdrTransform::InverseSquareRoot => {
+                    let h = -f.sqrt().recip();
+                    (h, -0.5 * h * (d / f))
+                }
+            };
+            if !derivative.is_finite() {
+                return Err(StatsError::InvalidArgument(
+                    "transformed density derivative must be finite".into(),
+                ));
+            }
+            height.push(h);
+            slope.push(derivative);
         }
-        // The outermost tangents carry the unbounded tails, so they must point
-        // inward or the hat has infinite area.
-        if slope[0] <= 0.0 || slope[0].is_nan() || slope[n - 1] >= 0.0 || slope[n - 1].is_nan() {
-            return Err(StatsError::InvalidArgument(format!(
-                "the hat is not integrable: the tangent slope of ln f must be positive \
-                 at the first construction point (got {}) and negative at the last \
-                 (got {})",
-                slope[0],
-                slope[n - 1]
-            )));
+        if (domain.0.is_infinite() && slope[0] <= 0.0)
+            || (domain.1.is_infinite() && slope[n - 1] >= 0.0)
+        {
+            return Err(StatsError::InvalidArgument(
+                "the hat is not integrable on the unbounded tail".into(),
+            ));
         }
 
-        // Tangent i and i+1 intersect where their lines meet. Equal slopes mean
-        // ln f is linear across the pair, so the two tangents COINCIDE and any
-        // separator is correct; the midpoint is the stable choice.
+        // Adjacent tangent intersections delimit the proposal segments.
         let mut bound = Vec::with_capacity(n - 1);
         for i in 0..n - 1 {
             let (x0, x1) = (construction_points[i], construction_points[i + 1]);
             let ds = slope[i] - slope[i + 1];
-            let z = if ds.abs() <= f64::EPSILON * slope[i].abs().max(1.0) {
-                0.5 * (x0 + x1)
+            let z = if ds.abs() <= f64::EPSILON * slope[i].abs().max(slope[i + 1].abs()) {
+                x0.midpoint(x1)
             } else {
-                (log_f[i + 1] - log_f[i] - slope[i + 1] * x1 + slope[i] * x0) / ds
+                x0 + (height[i + 1] - height[i] - slope[i + 1] * (x1 - x0)) / ds
             };
             // Concavity puts the crossing between the two points; clamping guards
             // against a rounding excursion turning an interval inside out.
             bound.push(z.clamp(x0, x1));
         }
 
-        // Hat area per interval, in a form that cannot overflow: factor out the
-        // larger exponent before differencing.
         let mut areas = Vec::with_capacity(n);
         for i in 0..n {
-            let a = if i == 0 {
-                f64::NEG_INFINITY
-            } else {
-                bound[i - 1]
-            };
-            let b = if i == n - 1 { f64::INFINITY } else { bound[i] };
-            areas.push(Self::interval_area(
-                construction_points[i],
-                log_f[i],
-                slope[i],
-                a,
-                b,
-            ));
+            let a = if i == 0 { domain.0 } else { bound[i - 1] };
+            let b = if i == n - 1 { domain.1 } else { bound[i] };
+            areas.push(transform.area(construction_points[i], height[i], slope[i], a, b));
         }
         let hat_area: f64 = areas.iter().sum();
         if hat_area <= 0.0 || !hat_area.is_finite() {
@@ -70841,40 +70944,14 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
         Ok(Self {
             pdf,
             points: construction_points.to_vec(),
-            log_f,
+            height,
+            transform,
+            domain,
             slope,
             bound,
             cum_area,
             hat_area,
         })
-    }
-
-    /// `∫ₐᵇ exp(log_f + s·(x − x₀)) dx`, with either endpoint possibly infinite.
-    fn interval_area(x0: f64, log_f: f64, s: f64, a: f64, b: f64) -> f64 {
-        if s == 0.0 {
-            return if a.is_finite() && b.is_finite() {
-                log_f.exp() * (b - a)
-            } else {
-                f64::INFINITY
-            };
-        }
-        let ea = if a.is_finite() {
-            s * (a - x0)
-        } else {
-            f64::NEG_INFINITY
-        };
-        let eb = if b.is_finite() {
-            s * (b - x0)
-        } else {
-            f64::NEG_INFINITY
-        };
-        // `s·(±inf − x0)` is −inf exactly when the tail points inward, which is
-        // enforced in `new`; the other case is rejected there.
-        let m = ea.max(eb);
-        if !m.is_finite() {
-            return f64::INFINITY;
-        }
-        (log_f + m).exp() * ((eb - m).exp() - (ea - m).exp()) / s
     }
 
     /// Total hat area. The acceptance rate is `∫f / hat_area`, so this is how the
@@ -70889,18 +70966,24 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
         self.bound.partition_point(|&z| z <= x)
     }
 
-    /// The hat at `x`: `exp` of the lowest tangent there.
+    /// Proposal density at `x`, zero outside the domain.
     #[must_use]
     pub fn hat(&self, x: f64) -> f64 {
+        if x < self.domain.0 || x > self.domain.1 {
+            return 0.0;
+        }
         let i = self.interval_of(x);
-        (self.log_f[i] + self.slope[i] * (x - self.points[i])).exp()
+        self.transform
+            .density(self.height[i] + self.slope[i] * (x - self.points[i]))
     }
 
-    /// The squeeze at `x`: `exp` of the secant of `ln f` across the bracketing
-    /// construction points, and zero outside them, where there is no secant.
+    /// Lower density bound from the bracketing chord, zero outside the points.
     #[must_use]
     pub fn squeeze(&self, x: f64) -> f64 {
         let n = self.points.len();
+        if x.is_nan() {
+            return f64::NAN;
+        }
         if x < self.points[0] || x > self.points[n - 1] {
             return 0.0;
         }
@@ -70908,7 +70991,8 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
         let i = j - 1;
         let (x0, x1) = (self.points[i], self.points[j]);
         let t = if x1 > x0 { (x - x0) / (x1 - x0) } else { 0.0 };
-        (self.log_f[i] + t * (self.log_f[j] - self.log_f[i])).exp()
+        self.transform
+            .density(self.height[i] + t * (self.height[j] - self.height[i]))
     }
 
     /// One draw.
@@ -70916,52 +71000,35 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
     /// # Errors
     ///
     /// The retry budget being exhausted, or `pdf` exceeding the hat — which means
-    /// the density is not log-concave and the construction is invalid. That is
+    /// the selected transform is not concave and the construction is invalid. That is
     /// reported rather than silently producing the wrong distribution.
     pub fn try_sample_one(&self, rng: &mut impl Rng) -> Result<f64, StatsError> {
         let n = self.points.len();
         for _ in 0..Self::MAX_TRIES {
             // Pick an interval by its share of the hat area, then invert within it.
             let u = rng.random::<f64>();
-            let i = self.cum_area.partition_point(|&c| c < u).min(n - 1);
+            let i = self.cum_area.partition_point(|&c| c <= u).min(n - 1);
             let a = if i == 0 {
-                f64::NEG_INFINITY
+                self.domain.0
             } else {
                 self.bound[i - 1]
             };
             let b = if i == n - 1 {
-                f64::INFINITY
+                self.domain.1
             } else {
                 self.bound[i]
             };
-            let (x0, s) = (self.points[i], self.slope[i]);
             let w = rng.random::<f64>();
-            let x = if s == 0.0 {
-                a + w * (b - a)
-            } else {
-                let ea = if a.is_finite() {
-                    s * (a - x0)
-                } else {
-                    f64::NEG_INFINITY
-                };
-                let eb = if b.is_finite() {
-                    s * (b - x0)
-                } else {
-                    f64::NEG_INFINITY
-                };
-                let m = ea.max(eb);
-                let lo = (ea - m).exp();
-                let hi = (eb - m).exp();
-                let inner = lo + w * (hi - lo);
-                if inner <= 0.0 || inner.is_nan() {
-                    continue;
-                }
-                x0 + (m + inner.ln()) / s
-            };
-            if !x.is_finite() {
+            let x = self
+                .transform
+                .quantile(self.points[i], self.height[i], self.slope[i], a, b, w);
+            if !x.is_finite() || x < self.domain.0 || x > self.domain.1 {
                 continue;
             }
             let hat = self.hat(x);
+            if hat <= 0.0 {
+                continue;
+            }
             let v = rng.random::<f64>() * hat;
             if v <= self.squeeze(x) {
                 return Ok(x);
@@ -70970,7 +71037,7 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
             if fx > hat * (1.0 + 1e-9) {
                 return Err(StatsError::InvalidArgument(format!(
                     "the pdf exceeds the hat at {x} ({fx} > {hat}); the density is not \
-                     log-concave, so this construction is invalid"
+                     concave under the selected transform, so this construction is invalid"
                 )));
             }
             if v <= fx {
@@ -70995,8 +71062,95 @@ impl<F: Fn(f64) -> f64> TransformedDensityRejection<F> {
 
 #[cfg(test)]
 mod tdr_matches_scipy {
-    use super::{StatsError, TransformedDensityRejection};
+    use super::{StatsError, TdrTransform, TransformedDensityRejection};
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn inverse_square_root_envelope_samples_heavy_tailed_cauchy() {
+        let pdf = |x: f64| (1.0 + x * x).recip();
+        let sampler = TransformedDensityRejection::with_transform(
+            pdf,
+            |x| -2.0 * x / (1.0 + x * x).powi(2),
+            &[-2.0, -1.0, 0.0, 1.0, 2.0],
+            TdrTransform::InverseSquareRoot,
+            (f64::NEG_INFINITY, f64::INFINITY),
+        )
+        .unwrap();
+        for k in -2000..=2000 {
+            let x = f64::from(k) / 50.0;
+            assert!(sampler.hat(x) >= pdf(x) * (1.0 - 1e-14));
+            assert!(sampler.squeeze(x) <= pdf(x) * (1.0 + 1e-14));
+        }
+        assert!(sampler.hat_area() >= std::f64::consts::PI);
+        let mut rng = StdRng::seed_from_u64(1201);
+        let draws = sampler.sample(20_000, &mut rng).unwrap();
+        for x in [-3.0_f64, -1.0, 0.0, 1.0, 3.0] {
+            let p = draws.iter().filter(|&&draw| draw <= x).count() as f64 / draws.len() as f64;
+            let cdf = 0.5 + x.atan() / std::f64::consts::PI;
+            assert!((p - cdf).abs() < 0.02, "CDF({x}) = {p}, expected {cdf}");
+        }
+    }
+
+    #[test]
+    fn inverse_square_root_hat_is_exact_for_a_pareto_tail() {
+        // f(x) = 1/(1+x)^2 has a linear transformed density and unit area.
+        let sampler = TransformedDensityRejection::with_transform(
+            |x: f64| (1.0 + x).recip().powi(2),
+            |x| -2.0 / (1.0 + x).powi(3),
+            &[0.0, 1.0, 3.0],
+            TdrTransform::InverseSquareRoot,
+            (0.0, f64::INFINITY),
+        )
+        .unwrap();
+        assert!((sampler.hat_area() - 1.0).abs() < 1e-14);
+        assert_eq!(sampler.hat(-1.0), 0.0);
+        for x in [0.0, 0.5, 3.0, 5.0, 21.0] {
+            assert!((sampler.hat(x) * (1.0 + x).powi(2) - 1.0).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn finite_support_and_nonintegrable_inverse_square_root_hats() {
+        for transform in [TdrTransform::Log, TdrTransform::InverseSquareRoot] {
+            let uniform = TransformedDensityRejection::with_transform(
+                |_| 2.0,
+                |_| 0.0,
+                &[2.25, 2.75],
+                transform,
+                (2.0, 3.0),
+            )
+            .unwrap();
+            assert!((uniform.hat_area() - 2.0).abs() < 1e-14);
+            assert_eq!(uniform.hat(4.0), 0.0);
+            let mut rng = StdRng::seed_from_u64(61);
+            let draws = uniform.sample(64, &mut rng).unwrap();
+            assert!(draws.iter().all(|x| (2.0..=3.0).contains(x)));
+        }
+        for (points, domain) in [
+            ([0.25, 0.75], (1.0, 0.0)),
+            ([0.25, 1.25], (0.0, 1.0)),
+            ([f64::NAN, 0.5], (0.0, 1.0)),
+        ] {
+            let invalid = TransformedDensityRejection::with_transform(
+                |_| 1.0,
+                |_| 0.0,
+                &points,
+                TdrTransform::InverseSquareRoot,
+                domain,
+            );
+            assert!(invalid.is_err());
+        }
+        // With only these two points the transformed normal tangents cross
+        // zero inside the proposal interval, so its area would diverge.
+        let invalid = TransformedDensityRejection::with_transform(
+            |x: f64| (-0.5 * x * x).exp(),
+            |x| -x * (-0.5 * x * x).exp(),
+            &[-2.0, 2.0],
+            TdrTransform::InverseSquareRoot,
+            (f64::NEG_INFINITY, f64::INFINITY),
+        );
+        assert!(invalid.is_err());
+    }
 
     fn normal() -> TransformedDensityRejection<impl Fn(f64) -> f64> {
         // Unnormalised, because the method does not need normalisation and using a
