@@ -72,6 +72,9 @@ mod cholesky_tiled;
 // `qz` / `ordqz` (frankenscipy-szq1n.5). See generalized_schur.rs.
 mod generalized_schur;
 
+mod matrix_rhs;
+pub use matrix_rhs::{MatrixSolveResult, cho_solve_matrix, lu_solve_matrix, solve_triangular_matrix};
+
 mod riccati;
 pub use riccati::{solve_continuous_are_generalized, solve_discrete_are_generalized};
 
