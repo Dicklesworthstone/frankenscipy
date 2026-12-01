@@ -517,27 +517,24 @@ impl Spline {
         pos.saturating_sub(1).min(last)
     }
 
-    /// Value (`order` 0) or first derivative (`order` 1) at `xq`, summed as SciPy's
-    /// `evaluate_poly1` does (ascending powers).
+    /// Evaluate a piece or its derivative. Use SciPy's ascending-power
+    /// accumulation for ordinary offsets. For distant extrapolation, Horner
+    /// evaluation avoids forming an infinite power of a finite offset.
     pub(crate) fn eval_in(&self, q: usize, xq: f64, order: usize, out: &mut [f64]) {
         let s = xq - self.x[q];
         let n = self.n;
+        let s2 = s * s;
+        let s3 = s2 * s;
         for (i, o) in out.iter_mut().enumerate().take(n) {
             let c = |power: usize| self.coef[(q * 4 + power) * n + i];
-            *o = if order == 0 {
-                let mut res = c(3);
-                let mut z = s;
-                res += c(2) * z;
-                z *= s;
-                res += c(1) * z;
-                z *= s;
-                res + c(0) * z
-            } else {
-                let mut res = c(2);
-                let mut z = s;
-                res += c(1) * z * 2.0;
-                z *= s;
-                res + c(0) * z * 3.0
+            *o = match order {
+                0 if s3.is_infinite() => ((c(0) * s + c(1)) * s + c(2)) * s + c(3),
+                0 => c(3) + c(2) * s + c(1) * s2 + c(0) * s3,
+                1 if s2.is_infinite() => (c(0) * s * 3.0 + c(1) * 2.0) * s + c(2),
+                1 => c(2) + c(1) * s * 2.0 + c(0) * s2 * 3.0,
+                2 => c(1) * 2.0 + c(0) * s * 6.0,
+                3 => c(0) * 6.0,
+                _ => 0.0,
             };
         }
     }
@@ -695,7 +692,7 @@ pub(crate) fn solve(
 
 #[cfg(test)]
 mod tests {
-    use super::{Problem, Singular};
+    use super::{Problem, Singular, Spline};
 
     #[test]
     fn singular_parameter_jacobian_matches_rhs_derivatives() {
@@ -753,6 +750,18 @@ mod tests {
                 assert_eq!(dp, vec![-12.0, -12.0, -6.0, 17.0, 19.0, 29.0]);
             } else {
                 assert_eq!(dp, vec![5.0, 7.0, 23.0, 17.0, 19.0, 29.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn linear_spline_extrapolation_survives_overflowing_powers() {
+        let spline = Spline::new(&[0.0, 1.0], &[2.0, 5.0], &[3.0, 3.0], 1);
+        for t in [-1e180, 1e180] {
+            assert_eq!(spline.eval(t, 0), [2.0 + 3.0 * t]);
+            assert_eq!(spline.eval(t, 1), [3.0]);
+            for order in 2..=4 {
+                assert_eq!(spline.eval(t, order), [0.0]);
             }
         }
     }
