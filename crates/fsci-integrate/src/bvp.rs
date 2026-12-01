@@ -102,6 +102,67 @@ impl BvpResult {
         self.spline.eval(x, 0)
     }
 
+    /// Integrate each component of the fitted solution over finite bounds.
+    ///
+    /// Like SciPy's `sol.integrate(a, b)`, this integrates each cubic
+    /// analytically, including partial intervals and extrapolation on the
+    /// first or last piece. Reversing the bounds negates the result. No ODE
+    /// or boundary callbacks are evaluated.
+    ///
+    /// # Errors
+    /// Returns [`BvpError::InvalidArgument`] for a non-finite bound.
+    pub fn sol_integral(&self, a: f64, b: f64) -> Result<Vec<f64>, BvpError> {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(BvpError::InvalidArgument(
+                "solution integral bounds must be finite".to_string(),
+            ));
+        }
+        let spline = &self.spline;
+        let mut area = vec![0.0; spline.n];
+        if a == b {
+            return Ok(area);
+        }
+        let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
+        let knots = &spline.x;
+        let last_interval = knots.len() - 2;
+        let first = knots
+            .partition_point(|&x| x <= lo)
+            .saturating_sub(1)
+            .min(last_interval);
+        let last = knots
+            .partition_point(|&x| x < hi)
+            .saturating_sub(1)
+            .min(last_interval);
+        let mut left_value = vec![0.0; spline.n];
+        let mut right_value = vec![0.0; spline.n];
+        let mut left_slope = vec![0.0; spline.n];
+        let mut right_slope = vec![0.0; spline.n];
+        let mut left = lo;
+        for q in first..=last {
+            let right = if q == last { hi } else { knots[q + 1] };
+            let width = right - left;
+            spline.eval_in(q, left, 0, &mut left_value);
+            spline.eval_in(q, left, 1, &mut left_slope);
+            spline.eval_in(q, right, 0, &mut right_value);
+            spline.eval_in(q, right, 1, &mut right_slope);
+            for i in 0..spline.n {
+                // Integrating the four Hermite basis functions on [left, right]
+                // gives weights w/2, w/2, w²/12 and -w²/12. No subtraction
+                // of nearby antiderivative values or off-grid samples is needed.
+                let mean = left_value[i].midpoint(right_value[i]);
+                let slope_delta = left_slope[i] - right_slope[i];
+                let correction = if slope_delta.is_finite() {
+                    width * (slope_delta / 12.0)
+                } else {
+                    width * (left_slope[i] / 12.0 - right_slope[i] / 12.0)
+                };
+                area[i] += sign * width * (mean + correction);
+            }
+            left = right;
+        }
+        Ok(area)
+    }
+
     /// `sol(x, 1)`: the derivative of the spline solution at `x`.
     #[must_use]
     pub fn sol_derivative(&self, x: f64) -> Vec<f64> {
@@ -1018,5 +1079,58 @@ mod tests {
         }
         assert!(batched.iter().all(|r| r.as_ref().is_ok_and(|x| x.success)));
         assert!(solve_bvp_many(f, bc, &x, &guess, &[], opts).is_empty());
+    }
+
+    #[test]
+    fn solution_integrals_use_each_collocation_piece() {
+        // Two cubics meet with continuous value and slope at the middle knot.
+        // Different curvatures make the selected pieces observable across
+        // the middle knot and on both extrapolating tails.
+        let x = [-1.0, -0.25, 0.0, 0.5, 1.0];
+        let value = |x: f64| {
+            if x < 0.0 {
+                x * x * (1.0 + x)
+            } else {
+                x * x * (3.0 + 2.0 * x)
+            }
+        };
+        let primitive = |x: f64| {
+            if x < 0.0 {
+                x.powi(3) * (1.0 / 3.0 + x / 4.0)
+            } else {
+                x.powi(3) * (1.0 + x / 2.0)
+            }
+        };
+        let y = [x.map(value).to_vec(), x.map(|t| 2.0 - t).to_vec()];
+        let result = solve_bvp(
+            |t, _, _| {
+                let slope = if t < 0.0 {
+                    t * (2.0 + 3.0 * t)
+                } else {
+                    t * (6.0 + 6.0 * t)
+                };
+                vec![slope, -1.0]
+            },
+            |ya, yb, _| vec![ya[0], yb[1] - 1.0],
+            &x,
+            &y,
+            &[],
+            BvpOptions::default(),
+        )
+        .unwrap();
+        assert!(result.success);
+        for (a, b) in [
+            (-2.0, 2.0),
+            (-0.8, 0.9),
+            (0.9, -0.8),
+            (1.0, 2.0),
+            (-3.0, -2.0),
+        ] {
+            let area = result.sol_integral(a, b).unwrap();
+            assert!((area[0] - (primitive(b) - primitive(a))).abs() < 1e-11);
+            assert!((area[1] - (b - a) * (2.0 - 0.5 * (a + b))).abs() < 1e-11);
+        }
+        assert_eq!(result.sol_integral(0.5, 0.5).unwrap(), [0.0, 0.0]);
+        assert!(result.sol_integral(f64::NAN, 0.0).is_err());
     }
 }
