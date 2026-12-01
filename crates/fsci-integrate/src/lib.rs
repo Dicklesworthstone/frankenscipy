@@ -170,6 +170,11 @@ pub struct OdeintOptions<'a> {
     pub h0: f64,
     /// Largest absolute step; zero means unbounded (`hmax`).
     pub hmax: f64,
+    /// Critical times in integration order (SciPy's `tcrit`). LSODA may interpolate
+    /// past an output time but never steps across the next barrier. A barrier
+    /// between outputs is visited internally and adds no row to the result.
+    /// A barrier beyond the last output can limit overshoot there as well.
+    pub tcrit: &'a [f64],
     /// Internal steps allowed between consecutive output times. Zero selects
     /// ODEPACK's default of 500 (`mxstep`).
     pub mxstep: usize,
@@ -190,6 +195,7 @@ impl Default for OdeintOptions<'_> {
             atol: ToleranceValue::Scalar(ODEINT_TOL),
             h0: 0.0,
             hmax: 0.0,
+            tcrit: &[],
             mxstep: 0,
             jac: None,
             bandwidth: None,
@@ -234,7 +240,7 @@ where
 ///
 /// # Errors
 /// In addition to [`odeint`]'s errors, rejects invalid tolerances, step limits,
-/// bandwidths, and malformed Jacobians.
+/// critical times, bandwidths, and malformed Jacobians.
 pub fn odeint_with_options<F>(
     func: &mut F,
     y0: &[f64],
@@ -263,6 +269,22 @@ where
     let decreasing = t.windows(2).all(|w| w[1] <= w[0]);
     if !increasing && !decreasing {
         return Err(IntegrateValidationError::TEvalNotSorted);
+    }
+
+    let before = |left: f64, right: f64| {
+        if increasing {
+            left < right
+        } else {
+            left > right
+        }
+    };
+    if options.tcrit.iter().any(|ti| !ti.is_finite())
+        || options.tcrit.windows(2).any(|w| before(w[1], w[0]))
+        || options.tcrit.first().is_some_and(|&ti| before(ti, t[0]))
+    {
+        return Err(IntegrateValidationError::IntegrationFailed {
+            message: "odeint tcrit must be finite, start at or beyond t[0], and follow integration order".into(),
+        });
     }
 
     // ODEPACK accepts pure absolute error control (rtol = 0). Do not apply
@@ -310,6 +332,11 @@ where
     if t0count == t.len() {
         return Ok(rows);
     }
+    let max_steps = if options.mxstep == 0 {
+        ODEINT_MXSTEP
+    } else {
+        options.mxstep
+    };
     let mut core = lsoda::Lsoda::new(
         y0.len(),
         lsoda::LsodaSetup {
@@ -317,11 +344,7 @@ where
             atol,
             h0: options.h0,
             hmax: options.hmax,
-            mxstep: if options.mxstep == 0 {
-                ODEINT_MXSTEP
-            } else {
-                options.mxstep
-            },
+            mxstep: max_steps,
             jac: options.jac.clone(),
             bandwidth: options.bandwidth,
         },
@@ -330,26 +353,44 @@ where
     let mut rhs = |ti: f64, yi: &[f64]| func(yi, ti);
     let mut y = y0.to_vec();
     let mut t_reached = t[0];
+    let mut barriers = options.tcrit.iter().copied().peekable();
+    while barriers.next_if_eq(&t_reached).is_some() {}
     for &tout in &t[t0count..] {
-        if let Err(failure) = core.call(
-            &mut rhs,
-            &mut y,
-            &mut t_reached,
-            tout,
-            lsoda::Task::Interpolate,
-            tout,
-        ) {
-            if let lsoda::LsodaFailure::Callback(StepFailure::InvalidJacobian(err)) = failure {
-                return Err(err);
+        let steps_at_previous_output = core.nst();
+        while tout != t_reached {
+            let next_barrier = barriers.peek().copied();
+            let target = match next_barrier {
+                Some(tcrit) if before(tcrit, tout) => tcrit,
+                _ => tout,
+            };
+            let task = if next_barrier.is_some() {
+                lsoda::Task::InterpolateToTcrit
+            } else {
+                lsoda::Task::Interpolate
+            };
+            // Interior barriers share the budget of this output interval.
+            core.set_step_budget(max_steps.saturating_sub(core.nst() - steps_at_previous_output));
+            if let Err(failure) = core.call(
+                &mut rhs,
+                &mut y,
+                &mut t_reached,
+                target,
+                task,
+                next_barrier.unwrap_or(target),
+            ) {
+                if let lsoda::LsodaFailure::Callback(StepFailure::InvalidJacobian(err)) = failure {
+                    return Err(err);
+                }
+                return Err(IntegrateValidationError::IntegrationFailed {
+                    message: format!(
+                        "{} (reached {} of {} requested times; stopped at t = {t_reached})",
+                        failure.message(),
+                        rows.len(),
+                        t.len()
+                    ),
+                });
             }
-            return Err(IntegrateValidationError::IntegrationFailed {
-                message: format!(
-                    "{} (reached {} of {} requested times; stopped at t = {t_reached})",
-                    failure.message(),
-                    rows.len(),
-                    t.len()
-                ),
-            });
+            while barriers.next_if_eq(&t_reached).is_some() {}
         }
         rows.push(y.clone());
     }
@@ -382,6 +423,153 @@ mod tests {
             "state must stay at the time reached, got t = {}",
             blowup.t
         );
+    }
+
+    #[test]
+    fn odeint_visits_interior_barriers_in_both_directions() {
+        for sign in [1.0, -1.0] {
+            let times = [0.0, 0.125 * sign, 0.125 * sign, 0.375 * sign, sign];
+            let tcrit = [0.0, 0.25 * sign, 0.25 * sign, sign];
+            let options = OdeintOptions {
+                h0: 0.8 * sign,
+                tcrit: &tcrit,
+                ..Default::default()
+            };
+            let mut calls = Vec::new();
+            let rows = odeint_with_options(
+                &mut |_, ti| {
+                    calls.push(sign * ti);
+                    vec![1.0]
+                },
+                &[0.0],
+                &times,
+                &options,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), times.len());
+            for (row, ti) in rows.iter().zip(times) {
+                assert!((row[0] - ti).abs() < 2e-13);
+            }
+            let first_crossing = calls.iter().position(|&ti| ti > 0.25).unwrap();
+            assert!(
+                calls[..first_crossing]
+                    .iter()
+                    .any(|&ti| (ti - 0.25).abs() < 2e-14)
+            );
+            assert!(calls.iter().all(|&ti| ti <= 1.0));
+            assert!(calls.iter().any(|&ti| (ti - 1.0).abs() < 2e-14));
+        }
+    }
+
+    #[test]
+    fn odeint_caps_overshoot_when_rhs_is_defined_only_through_a_critical_time() {
+        // The requested rows stop before the domain boundary. Even the first
+        // trial step must respect the boundary while interpolating these rows.
+        let tcrit = [1.0];
+        let mut rhs = |_: &[f64], ti: f64| vec![if ti <= 1.0 { 1.0 } else { f64::NAN }];
+        let times = [0.0, 0.3, 0.9];
+        let mut options = OdeintOptions {
+            h0: 2.0,
+            ..Default::default()
+        };
+        assert!(odeint_with_options(&mut rhs, &[0.0], &times, &options).is_err());
+        options.tcrit = &tcrit;
+        let rows = odeint_with_options(&mut rhs, &[0.0], &times, &options).unwrap();
+        for (row, ti) in rows.iter().zip(times) {
+            assert!((row[0] - ti).abs() < 2e-14);
+        }
+    }
+
+    #[test]
+    fn odeint_never_rounds_the_first_trial_past_a_barrier_across_zero() {
+        for sign in [1.0, -1.0] {
+            let start = -sign;
+            let end = 0.1 * sign;
+            let tcrit = [end];
+            let options = OdeintOptions {
+                h0: 2.0 * sign,
+                tcrit: &tcrit,
+                ..Default::default()
+            };
+            let rows = odeint_with_options(
+                &mut |_, ti| {
+                    assert!(ti * sign <= 0.1, "RHS sampled outside its domain at {ti}");
+                    vec![1.0]
+                },
+                &[0.0],
+                &[start, end],
+                &options,
+            )
+            .unwrap();
+            assert!((rows[1][0] - 1.1 * sign).abs() < 2e-14);
+        }
+    }
+
+    #[test]
+    fn odeint_interpolates_a_stiff_solution_between_critical_times() {
+        let times = [0.0, 0.001, 0.04, 0.32, 0.8, 1.0];
+        let options = OdeintOptions {
+            tcrit: &[0.025, 0.25, 1.0],
+            ..Default::default()
+        };
+        let rows = odeint_with_options(
+            &mut |y, ti| {
+                assert!(ti <= 1.0);
+                vec![-1000.0 * (y[0] - ti.cos()) - ti.sin()]
+            },
+            &[0.0],
+            &times,
+            &options,
+        )
+        .unwrap();
+        for (row, ti) in rows.iter().zip(times) {
+            let exact = ti.cos() - (-1000.0 * ti).exp();
+            assert!(
+                (row[0] - exact).abs() < 3e-7,
+                "t={ti}, got {}, expected {exact}", row[0]
+            );
+        }
+    }
+
+    #[test]
+    fn odeint_keeps_one_step_budget_between_requested_times() {
+        let options = OdeintOptions {
+            tcrit: &[0.25, 0.5, 1.0],
+            h0: 0.25,
+            mxstep: 1,
+            ..Default::default()
+        };
+        let mut rhs = |_: &[f64], _: f64| vec![1.0];
+        let err = odeint_with_options(&mut rhs, &[0.0], &[0.0, 1.0], &options).unwrap_err();
+        assert!(matches!(err, IntegrateValidationError::IntegrationFailed { message }
+            if message.contains("Excess work")));
+        let rows = odeint_with_options(&mut rhs, &[0.0], &[0.0, 0.25, 0.5], &options).unwrap();
+        assert!((rows[2][0] - 0.5).abs() < 2e-14);
+    }
+
+    #[test]
+    fn odeint_rejects_invalid_critical_times_before_evaluating_rhs() {
+        for (times, tcrit) in [
+            ([0.0, 1.0], [0.75, 0.25]),
+            ([0.0, -1.0], [-0.75, -0.25]),
+            ([0.0, 1.0], [-0.25, 0.5]),
+            ([0.0, -1.0], [0.25, -0.5]),
+            ([0.0, 1.0], [0.5, f64::NAN]),
+        ] {
+            let options = OdeintOptions {
+                tcrit: &tcrit,
+                ..Default::default()
+            };
+            let err = odeint_with_options(
+                &mut |_, _| panic!("invalid critical times must be rejected before stepping"),
+                &[1.0],
+                &times,
+                &options,
+            )
+            .unwrap_err();
+            assert!(matches!(err, IntegrateValidationError::IntegrationFailed { message }
+                if message.contains("tcrit")));
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@
 //! solution containing NaN. Finite inputs retain the original step arithmetic.
 //!
 //! What is deliberately NOT ported, and why:
-//! - `itask` 2, 3 and 4 (only `odeint`'s 1 and `solve_ivp`'s 5 have callers).
+//! - `itask` 2 and 3 (the public drivers use 1, 4 and 5).
 //! - `hmin`: SciPy 1.17.1's `lsoda()` reads `rwork[6]` into a local variable and never stores it
 //!   in the common block, so the stepper always runs with `hmin = 0` whatever `min_step` or
 //!   `odeint(hmin=...)` says (measured: `solve_ivp(..., method="LSODA", min_step=0.5)` takes the
@@ -96,6 +96,8 @@ impl LsodaMethod {
 pub(crate) enum Task {
     /// `itask = 1`: step past `tout` and interpolate there (`odeint`).
     Interpolate,
+    /// `itask = 4`: interpolate at `tout` without stepping past `tcrit`.
+    InterpolateToTcrit,
     /// `itask = 5`: take one step without passing `tcrit` (`solve_ivp`).
     OneStepToTcrit,
 }
@@ -681,6 +683,11 @@ impl<'a> Lsoda<'a> {
         }
     }
 
+    /// Remaining steps allowed for the next call.
+    pub(crate) fn set_step_budget(&mut self, remaining: usize) {
+        self.mxstep = remaining;
+    }
+
     /// NST (`iwork[10]`): accepted steps.
     pub(crate) fn nst(&self) -> usize {
         self.nst
@@ -763,7 +770,8 @@ impl<'a> Lsoda<'a> {
 
     /// One call of DLSODA (`istate` 1 on the first call, 2 after), advancing `(t, y)` per
     /// `task`: [`Task::Interpolate`] returns `y(tout)` from the history once the integrator has
-    /// passed `tout`; [`Task::OneStepToTcrit`] takes one step, never past `tcrit`, and returns
+    /// passed `tout`. [`Task::InterpolateToTcrit`] also bounds internal steps at `tcrit`.
+    /// [`Task::OneStepToTcrit`] takes one step, never past `tcrit`, and returns
     /// the step's end (exactly `tcrit` once within roundoff of it).
     ///
     /// On an error return `(t, y)` is the last point reached, as ODEPACK leaves it.
@@ -784,34 +792,17 @@ impl<'a> Lsoda<'a> {
         let mut refresh_weights = if self.started {
             // Block D: stop tests before taking a step.
             self.nslast = self.nst;
-            match task {
-                Task::Interpolate => {
-                    if !((self.tn - tout) * self.h < 0.0) {
-                        if !self.intdy(tout, y) {
-                            return Err(LsodaFailure::IllegalInput("tout outside the last step"));
-                        }
-                        *t = tout;
-                        return Ok(());
-                    }
-                }
-                Task::OneStepToTcrit => {
-                    if (self.tn - tcrit) * self.h > 0.0 {
-                        return Err(LsodaFailure::IllegalInput("tcrit behind tcur"));
-                    }
-                    let hmx = self.tn.abs() + self.h.abs();
-                    if (self.tn - tcrit).abs() <= 100.0 * self.uround * hmx {
-                        y.copy_from_slice(&self.yh[..n]);
-                        *t = tcrit;
-                        return Ok(());
-                    }
-                    let tnext = self.tn + self.h * (1.0 + 4.0 * self.uround);
-                    if !((tnext - tcrit) * self.h <= 0.0) {
-                        self.h = (tcrit - self.tn) * (1.0 - 4.0 * self.uround);
-                        if self.jstart >= 0 {
-                            self.jstart = -2;
-                        }
-                    }
-                }
+            if task != Task::OneStepToTcrit && (self.tn - tout) * self.h >= 0.0 {
+                return self.interpolated_output(tout, t, y);
+            }
+            if task != Task::Interpolate && self.limit_step_to_tcrit(tcrit)? {
+                y.copy_from_slice(&self.yh[..n]);
+                *t = if task == Task::InterpolateToTcrit {
+                    tout
+                } else {
+                    tcrit
+                };
+                return Ok(());
             }
             true
         } else {
@@ -869,26 +860,61 @@ impl<'a> Lsoda<'a> {
                 };
                 self.jstart = -1;
             }
-            match task {
-                Task::Interpolate => {
-                    if (self.tn - tout) * self.h < 0.0 {
-                        continue;
-                    }
-                    if !self.intdy(tout, y) {
-                        return Err(LsodaFailure::IllegalInput("tout outside the last step"));
-                    }
-                    *t = tout;
-                    return Ok(());
-                }
-                Task::OneStepToTcrit => {
-                    let hmx = self.tn.abs() + self.h.abs();
-                    let ihit = (self.tn - tcrit).abs() <= 100.0 * self.uround * hmx;
-                    y.copy_from_slice(&self.yh[..n]);
-                    *t = if ihit { tcrit } else { self.tn };
-                    return Ok(());
-                }
+            if task != Task::OneStepToTcrit && (self.tn - tout) * self.h >= 0.0 {
+                return self.interpolated_output(tout, t, y);
+            }
+            if task == Task::OneStepToTcrit {
+                y.copy_from_slice(&self.yh[..n]);
+                *t = if self.at_tcrit(tcrit) { tcrit } else { self.tn };
+                return Ok(());
+            }
+            if task == Task::InterpolateToTcrit && self.limit_step_to_tcrit(tcrit)? {
+                // The target lies between the internal time and the barrier,
+                // all within the roundoff allowance for landing on the barrier.
+                y.copy_from_slice(&self.yh[..n]);
+                *t = tout;
+                return Ok(());
             }
         }
+    }
+
+    fn interpolated_output(
+        &self,
+        tout: f64,
+        t: &mut f64,
+        y: &mut [f64],
+    ) -> Result<(), LsodaFailure> {
+        if !self.intdy(tout, y) {
+            return Err(LsodaFailure::IllegalInput("tout outside the last step"));
+        }
+        *t = tout;
+        Ok(())
+    }
+
+    fn at_tcrit(&self, tcrit: f64) -> bool {
+        (self.tn - tcrit).abs() <= 100.0 * self.uround * (self.tn.abs() + self.h.abs())
+    }
+
+    /// ODEPACK's block D/F critical-time test. Shortening the next step also
+    /// asks stoda to rescale the Nordsieck history before prediction.
+    fn limit_step_to_tcrit(&mut self, tcrit: f64) -> Result<bool, LsodaFailure> {
+        let past_barrier = |ti: f64| {
+            if self.h > 0.0 { ti > tcrit } else { ti < tcrit }
+        };
+        if past_barrier(self.tn) {
+            return Err(LsodaFailure::IllegalInput("tcrit behind tcur"));
+        }
+        if self.at_tcrit(tcrit) {
+            return Ok(true);
+        }
+        let tnext = self.tn + self.h * (1.0 + 4.0 * self.uround);
+        if past_barrier(tnext) {
+            self.h = (tcrit - self.tn) * (1.0 - 4.0 * self.uround);
+            if self.jstart >= 0 {
+                self.jstart = -2;
+            }
+        }
+        Ok(false)
     }
 
     /// Blocks A-C for istate = 1: check the inputs, evaluate f(t0, y0), load the history and
@@ -924,11 +950,11 @@ impl<'a> Lsoda<'a> {
         self.tn = t;
         self.tsw = t;
         self.maxord = self.mxordn;
-        if task == Task::OneStepToTcrit {
+        if task != Task::Interpolate {
             if (tcrit - tout) * (tout - t) < 0.0 {
                 return Err(LsodaFailure::IllegalInput("tcrit before tout"));
             }
-            if h0 != 0.0 && (t + h0 - tcrit) * h0 > 0.0 {
+            if (h0 > 0.0 && t + h0 > tcrit) || (h0 < 0.0 && t + h0 < tcrit) {
                 h0 = tcrit - t;
             }
         }
@@ -990,6 +1016,16 @@ impl<'a> Lsoda<'a> {
         let rh = h0.abs() * self.hmxi;
         if rh > 1.0 {
             h0 /= rh;
+        }
+        // Even t + (tcrit - t) can round past tcrit when crossing zero.
+        if task != Task::Interpolate
+            && ((h0 > 0.0 && t + h0 > tcrit) || (h0 < 0.0 && t + h0 < tcrit))
+        {
+            h0 = if h0 > 0.0 {
+                h0.next_down()
+            } else {
+                h0.next_up()
+            };
         }
         self.h = h0;
         for v in &mut self.yh[n..2 * n] {
