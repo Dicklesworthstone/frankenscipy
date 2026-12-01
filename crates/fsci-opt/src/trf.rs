@@ -1644,9 +1644,17 @@ where
             for (&i, &s) in free.iter().zip(&step_free) {
                 step[i] = s;
             }
-            x_new = (0..n)
-                .map(|i| (x[i] + step[i]).clamp(lb[i], ub[i]))
-                .collect();
+            // A bound displacement can lose the low bits of the endpoint:
+            // x + (ub - x) may be strictly inside the box. Evaluate the exact
+            // point that will be accepted, so residuals, cost and Jacobian agree.
+            x_new.clone_from(&x);
+            for (&i, &hit) in free.iter().zip(&hits) {
+                x_new[i] = match hit {
+                    -1 => lb[i],
+                    1 => ub[i],
+                    _ => (x[i] + step[i]).clamp(lb[i], ub[i]),
+                };
+            }
             f_new = fun(&x_new)?;
             nfev += 1;
             let step_h_norm = norm_inf(
@@ -1696,13 +1704,6 @@ where
                 on_bound[i] = hit;
             }
             x = x_new;
-            for i in 0..n {
-                if on_bound[i] == -1 {
-                    x[i] = lb[i];
-                } else if on_bound[i] == 1 {
-                    x[i] = ub[i];
-                }
-            }
             f = f_new;
             f_true = f.clone();
             cost = cost_new;
@@ -1757,6 +1758,36 @@ mod tests {
     };
     use fsci_runtime::RuntimeMode;
     use fsci_sparse::{CsrMatrix, DenseLinearOperator, Shape2D};
+
+    #[test]
+    fn dogbox_evaluates_the_exact_bound_before_accepting_it() {
+        for sign in [-1.0, 1.0] {
+            let (lower, upper) = if sign > 0.0 {
+                (f64::NEG_INFINITY, 1.0)
+            } else {
+                (-1.0, f64::INFINITY)
+            };
+            let residuals = |x: &[f64]| vec![x[0] - 3.0 * sign];
+            let fit = crate::least_squares_bounded(
+                residuals,
+                &[-1e16 * sign],
+                &[lower],
+                &[upper],
+                LeastSquaresOptions {
+                    method: Some(LeastSquaresMethod::Dogbox),
+                    jac: Some(LeastSquaresJacobian::new(|_| vec![vec![1.0]])),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(fit.success);
+            assert_eq!(fit.x, [sign]);
+            assert_eq!(fit.active_mask, [sign as i8]);
+            assert_eq!(fit.fun, residuals(&fit.x));
+            assert_eq!(fit.cost, 2.0);
+            assert_eq!(fit.grad, [-2.0 * sign]);
+        }
+    }
 
     #[test]
     fn trust_region_norms_preserve_representable_extreme_values() {
