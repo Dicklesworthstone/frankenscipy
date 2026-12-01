@@ -306,6 +306,7 @@ pub use linalg::{
     spmv,
     // Direct solvers
     spsolve,
+    spsolve_sparse_rhs,
     spsolve_triangular,
     spsolve_triangular_many,
     spsolve_triangular_with_options,

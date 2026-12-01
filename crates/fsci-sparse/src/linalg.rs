@@ -6205,6 +6205,92 @@ pub fn spsolve(a: &CsrMatrix, b: &[f64], options: SolveOptions) -> SparseResult<
     })
 }
 
+/// Solve `A X = B` with CSC coefficient and right-hand-side matrices.
+/// Native sparse LU factors `A` once. Only the current RHS and solution column
+/// are dense. Fill in `X` is retained, so dense solutions can require O(nk) output.
+pub fn spsolve_sparse_rhs(
+    a: &CscMatrix,
+    b: &CscMatrix,
+    options: LuOptions,
+) -> SparseResult<CscMatrix> {
+    if !a.shape().is_square() {
+        return Err(SparseError::InvalidShape {
+            message: "spsolve_sparse_rhs requires a square coefficient matrix".to_string(),
+        });
+    }
+    let mode = options.mode;
+    validate_sparse_rhs(a.shape().rows, b, mode)?;
+    let factor = splu_native(a, options)?;
+    solve_sparse_columns(b, mode, |rhs| splu_solve(&factor, rhs))
+}
+
+fn validate_sparse_rhs(rows: usize, b: &CscMatrix, mode: RuntimeMode) -> SparseResult<()> {
+    if b.shape().rows != rows {
+        return Err(SparseError::IncompatibleShape {
+            message: "right-hand side rows must match coefficient matrix rows".to_string(),
+        });
+    }
+    check_hardened_sparse_cap(b.shape(), b.nnz(), mode, None)?;
+    if b.data().iter().any(|v| !v.is_finite()) {
+        return Err(SparseError::NonFiniteInput {
+            message: "sparse right-hand side contains NaN or infinity".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn solve_sparse_columns(
+    b: &CscMatrix,
+    mode: RuntimeMode,
+    solve: impl Fn(&[f64]) -> SparseResult<Vec<f64>>,
+) -> SparseResult<CscMatrix> {
+    let shape = b.shape();
+    let mut rhs = vec![0.0; shape.rows];
+    let mut indptr = Vec::with_capacity(b.indptr().len());
+    let mut indices = Vec::new();
+    let mut data = Vec::new();
+    indptr.push(0);
+    for bounds in b.indptr().windows(2) {
+        let range = bounds[0]..bounds[1];
+        for i in range.clone() {
+            let value = &mut rhs[b.indices()[i]];
+            *value += b.data()[i];
+            if !value.is_finite() {
+                return Err(SparseError::NonFiniteInput {
+                    message: "summing duplicate right-hand side entries overflowed".to_string(),
+                });
+            }
+        }
+        if range.clone().any(|i| rhs[b.indices()[i]] != 0.0) {
+            let x = solve(&rhs)?;
+            for i in range {
+                rhs[b.indices()[i]] = 0.0;
+            }
+            let extra = x.iter().filter(|&&v| v != 0.0).count();
+            let size = data
+                .len()
+                .checked_add(extra)
+                .ok_or_else(|| SparseError::IndexOverflow {
+                    message: "sparse solution exceeds addressable storage".to_string(),
+                })?;
+            check_hardened_sparse_cap(shape, size, mode, None)?;
+            for (i, value) in x.into_iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(SparseError::NonFiniteInput {
+                        message: "sparse solution contains a non-finite value".to_string(),
+                    });
+                }
+                if value != 0.0 {
+                    indices.push(i);
+                    data.push(value);
+                }
+            }
+        }
+        indptr.push(data.len());
+    }
+    CscMatrix::from_components(shape, data, indices, indptr, false)
+}
+
 /// Factor a CSC matrix using native sparse LU at every matrix size.
 ///
 /// This entry point keeps the input and factors in sparse storage, including for
@@ -6576,6 +6662,18 @@ impl FactorizedSolve {
         right_hand_sides: &[Vec<f64>],
     ) -> SparseResult<Vec<Vec<f64>>> {
         splu_solve_transpose_many(&self.factorization, right_hand_sides)
+    }
+
+    /// Solve A·X = B using the cached factors, returning sparse CSC columns.
+    pub fn solve_sparse(&self, b: &CscMatrix) -> SparseResult<CscMatrix> {
+        validate_sparse_rhs(self.factorization.shape.0, b, RuntimeMode::Strict)?;
+        solve_sparse_columns(b, RuntimeMode::Strict, |rhs| self.solve(rhs))
+    }
+
+    /// Solve Aᵀ·X = B using the cached factors, returning sparse CSC columns.
+    pub fn solve_transpose_sparse(&self, b: &CscMatrix) -> SparseResult<CscMatrix> {
+        validate_sparse_rhs(self.factorization.shape.0, b, RuntimeMode::Strict)?;
+        solve_sparse_columns(b, RuntimeMode::Strict, |rhs| self.solve_transpose(rhs))
     }
 
     /// The cached factorization.
@@ -19924,6 +20022,92 @@ mod tests {
             sparse_power(&a, 2.0).matvec(&[1.0; 3]).unwrap(),
             [17.0, 1.0, 9.0]
         );
+    }
+
+    #[test]
+    fn sparse_rhs_solve_reuses_factor_and_preserves_empty_columns() {
+        let a = CscMatrix::from_components(
+            Shape2D::new(3, 3),
+            vec![2.0, 1.0, 2.0, 1.0, 2.0],
+            vec![0, 1, 1, 2, 2],
+            vec![0, 2, 4, 5],
+            false,
+        )
+        .unwrap();
+        let b = CscMatrix::from_components(
+            Shape2D::new(3, 4),
+            vec![3.0, 1.0, -1.0, 2.0, 1.0, -1.0],
+            vec![0, 1, 0, 1, 2, 2],
+            vec![0, 3, 3, 4, 6],
+            false,
+        )
+        .unwrap();
+        let x = spsolve_sparse_rhs(&a, &b, LuOptions::default()).unwrap();
+        assert_eq!(x.shape(), b.shape());
+        assert_eq!(x.indptr(), &[0, 1, 1, 3, 3]);
+        assert_eq!(x.indices(), &[0, 1, 2]);
+        assert_eq!(x.data(), &[1.0, 1.0, -0.5]);
+        let cached = factorized(&a).unwrap();
+        assert_eq!(cached.solve_sparse(&b).unwrap(), x);
+        let transposed = cached.solve_transpose_sparse(&b).unwrap();
+        assert_eq!(transposed.indptr(), &[0, 2, 2, 4, 4]);
+        assert_eq!(transposed.indices(), &[0, 1, 0, 1]);
+        assert_eq!(transposed.data(), &[0.75, 0.5, -0.5, 1.0]);
+    }
+
+    #[test]
+    fn sparse_rhs_solve_caps_fill_in_the_output() {
+        let a = CscMatrix::from_components(
+            Shape2D::new(4, 4),
+            vec![1.0; 7],
+            vec![0, 1, 1, 2, 2, 3, 3],
+            vec![0, 2, 4, 6, 7],
+            false,
+        )
+        .unwrap();
+        let b = eye(4).unwrap().to_csc().unwrap();
+        let options = LuOptions {
+            mode: fsci_runtime::RuntimeMode::Hardened,
+            ..LuOptions::default()
+        };
+        // Seven stored inputs suffice for A, but its inverse has ten entries.
+        crate::with_hardened_sparse_caps(4, 7, || {
+            assert!(matches!(
+                spsolve_sparse_rhs(&a, &b, options),
+                Err(SparseError::ResourceExhausted { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn sparse_rhs_solve_checks_shape_singularity_and_nonfinite_rhs() {
+        let a = eye(2).unwrap().to_csc().unwrap();
+        let mismatch = eye(3).unwrap().to_csc().unwrap();
+        assert!(matches!(
+            spsolve_sparse_rhs(&a, &mismatch, LuOptions::default()),
+            Err(SparseError::IncompatibleShape { .. })
+        ));
+        let b = CscMatrix::from_components(
+            Shape2D::new(2, 1),
+            vec![f64::NAN],
+            vec![0],
+            vec![0, 1],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            spsolve_sparse_rhs(&a, &b, LuOptions::default()),
+            Err(SparseError::NonFiniteInput { .. })
+        ));
+        let singular = CscMatrix::from_components(
+            Shape2D::new(2, 2),
+            vec![1.0],
+            vec![0],
+            vec![0, 1, 1],
+            false,
+        )
+        .unwrap();
+        assert!(spsolve_sparse_rhs(&singular, &a, LuOptions::default()).is_err());
     }
 
     #[test]
