@@ -222,6 +222,27 @@ pub struct InitialStepRequest<'a> {
     pub mode: RuntimeMode,
 }
 
+/// RMS with the usual operation order on ordinary inputs. Normalize by the
+/// largest entry when squaring loses range; even a representable RMS can have
+/// an unrepresentable sum of squares.
+fn initial_step_rms(values: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
+    let n = values.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let sum = values.clone().map(|x| x * x).sum::<f64>();
+    let mean = sum / n as f64;
+    if mean.is_normal() || mean.is_nan() {
+        return mean.sqrt();
+    }
+    let scale = values.clone().map(f64::abs).fold(0.0, f64::max);
+    if scale == 0.0 || scale.is_infinite() {
+        return scale;
+    }
+    let scaled_sum = values.map(|x| (x / scale).powi(2)).sum::<f64>();
+    scale * (scaled_sum / n as f64).sqrt()
+}
+
 /// Empirically select a good initial step size.
 ///
 /// Implements the algorithm from Hairer, Norsett & Wanner,
@@ -266,45 +287,21 @@ where
     // Compute scale = atol + |y0| * rtol and d0 = norm(y0 / scale).
     // This keeps the same formula as before, but avoids building temporary
     // scaled vectors solely for RMS computation.
-    let mut scale = Vec::with_capacity(n);
-    let mut scaled_y0_sum_sq = 0.0_f64;
-    match &request.atol {
-        ToleranceValue::Scalar(atol) => {
-            for &y in request.y0 {
-                let s = atol + y.abs() * request.rtol;
-                scale.push(s);
-                let scaled = y / s;
-                scaled_y0_sum_sq += scaled * scaled;
-            }
-        }
-        ToleranceValue::Vector(atol_vec) => {
-            for (&y, &a) in request.y0.iter().zip(atol_vec.iter()) {
-                let s = a + y.abs() * request.rtol;
-                scale.push(s);
-                let scaled = y / s;
-                scaled_y0_sum_sq += scaled * scaled;
-            }
-        }
-    }
-    let d0 = if scale.is_empty() {
-        0.0
-    } else {
-        (scaled_y0_sum_sq / scale.len() as f64).sqrt()
+    let scale: Vec<f64> = match &request.atol {
+        ToleranceValue::Scalar(atol) => request
+            .y0
+            .iter()
+            .map(|y| atol + y.abs() * request.rtol)
+            .collect(),
+        ToleranceValue::Vector(atol) => request
+            .y0
+            .iter()
+            .zip(atol)
+            .map(|(y, a)| a + y.abs() * request.rtol)
+            .collect(),
     };
-
-    // d1 = norm(f0 / scale)
-    let mut scaled_f0_sum_sq = 0.0_f64;
-    let mut scaled_f0_len = 0usize;
-    for (&f, &s) in request.f0.iter().zip(scale.iter()) {
-        let scaled = f / s;
-        scaled_f0_sum_sq += scaled * scaled;
-        scaled_f0_len += 1;
-    }
-    let d1 = if scaled_f0_len == 0 {
-        0.0
-    } else {
-        (scaled_f0_sum_sq / scaled_f0_len as f64).sqrt()
-    };
+    let d0 = initial_step_rms(request.y0.iter().zip(&scale).map(|(y, s)| y / s));
+    let d1 = initial_step_rms(request.f0.iter().zip(&scale).map(|(f, s)| f / s));
 
     // Initial guess h0
     let h0 = if d0 < 1e-5 || d1 < 1e-5 {
@@ -330,18 +327,13 @@ where
     }
 
     // d2 = norm((f1 - f0) / scale) / h0
-    let mut diff_scaled_sum_sq = 0.0_f64;
-    let mut diff_scaled_len = 0usize;
-    for ((&f1v, &f0v), &s) in f1.iter().zip(request.f0.iter()).zip(scale.iter()) {
-        let diff = (f1v - f0v) / s;
-        diff_scaled_sum_sq += diff * diff;
-        diff_scaled_len += 1;
-    }
-    let d2 = if diff_scaled_len == 0 {
-        0.0
-    } else {
-        (diff_scaled_sum_sq / diff_scaled_len as f64).sqrt() / h0
-    };
+    let difference = initial_step_rms(
+        f1.iter()
+            .zip(request.f0)
+            .zip(&scale)
+            .map(|((f1, f0), s)| (f1 - f0) / s),
+    );
+    let d2 = difference / h0;
 
     // Compute h1
     let h1 = if d1 <= 1e-15 && d2 <= 1e-15 {
@@ -360,10 +352,19 @@ where
         // deterministic root; only a caller-supplied non-integral order falls
         // back to the platform `powf`.
         let root = request.order + 1.0;
-        if root.fract() == 0.0 && (1.0..=64.0).contains(&root) {
-            kth_root(0.01 / max_d, root as u32)
+        let take_root = |x: f64| {
+            if root.fract() == 0.0 && (1.0..=64.0).contains(&root) {
+                kth_root(x, root as u32)
+            } else {
+                x.powf(1.0 / root)
+            }
+        };
+        if d1.is_finite() && d2.is_infinite() && difference.is_finite() && h0 > 0.0 {
+            // d2 = difference / h0 is too large to represent. Its inverse
+            // root is still usable, even when its reciprocal underflows.
+            take_root(0.01 / difference) * take_root(h0)
         } else {
-            (0.01 / max_d).powf(1.0 / root)
+            take_root(0.01 / max_d)
         }
     };
 
@@ -383,6 +384,12 @@ where
     } else {
         min_interval.min(request.max_step)
     };
+    if !final_h.is_finite() {
+        return Err(IntegrateValidationError::NonFiniteFirstStep);
+    }
+    if final_h <= 0.0 {
+        return Err(IntegrateValidationError::FirstStepMustBePositive);
+    }
     Ok(final_h)
 }
 
@@ -927,6 +934,54 @@ mod tests {
         assert_eq!(three_quarters, f64::EPSILON.powf(0.75));
         assert_eq!(quarter, f64::EPSILON.powf(0.25));
         assert_eq!(sqrt_eps, f64::EPSILON.powf(0.5));
+    }
+
+    #[test]
+    fn automatic_rk_step_integrates_finite_large_rates_in_both_directions() {
+        for end in [2e-180, -2e-180] {
+            let mut calls = 0;
+            let result = crate::solve_ivp(
+                &mut |_, _| {
+                    calls += 1;
+                    assert!(calls < 100, "automatic stepping must advance");
+                    vec![1e180]
+                },
+                &crate::SolveIvpOptions {
+                    t_span: (0.0, end),
+                    y0: &[1.0],
+                    rtol: 1e-9,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(result.success);
+            assert_eq!(result.t.last(), Some(&end));
+            assert!((result.y.last().unwrap()[0] - (1.0 + end * 1e180)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn initial_step_handles_overflowing_curvature_and_rejects_undefined_steps() {
+        let request = InitialStepRequest {
+            t0: 0.0,
+            y0: &[1.0],
+            t_bound: 1e-180,
+            max_step: f64::INFINITY,
+            f0: &[1e180],
+            direction: 1.0,
+            order: 4.0,
+            rtol: 1e-6,
+            atol: ToleranceValue::Scalar(1e-9),
+            mode: RuntimeMode::Strict,
+        };
+        // f' changes by 1% in the Euler probe; its scaled rate of change
+        // exceeds f64::MAX even though the selected step is representable.
+        let h = select_initial_step(&mut |_, y| vec![1e180 * y[0]], &request).unwrap();
+        assert!((h / 1e-180 - 1.0).abs() < 1e-12);
+        assert_eq!(
+            select_initial_step(&mut |_, _| vec![f64::NAN], &request),
+            Err(IntegrateValidationError::NonFiniteFirstStep)
+        );
     }
 
     #[test]
