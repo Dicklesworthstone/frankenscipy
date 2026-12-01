@@ -1519,7 +1519,13 @@ where
             for i in 0..n {
                 xp[i] = x[i] + steps[i];
                 let dx = xp[i] - x[i];
-                g[i] = (self.eval_raw(&xp)? - f0) / dx;
+                // Equal box limits leave no feasible direction along this axis.
+                // Keep the projected derivative zero without charging a duplicate call.
+                if steps[i] == 0.0 {
+                    g[i] = if f0.is_finite() { 0.0 } else { f64::NAN };
+                } else {
+                    g[i] = (self.eval_raw(&xp)? - f0) / dx;
+                }
                 xp[i] = x[i];
             }
             g
@@ -5333,7 +5339,11 @@ where
             for i in 0..n {
                 xp[i] = x[i] + steps[i];
                 let dx = xp[i] - x[i];
-                g[i] = (self.eval_f(&xp)? - fx) / dx;
+                if steps[i] == 0.0 {
+                    g[i] = if fx.is_finite() { 0.0 } else { f64::NAN };
+                } else {
+                    g[i] = (self.eval_f(&xp)? - fx) / dx;
+                }
                 xp[i] = x[i];
             }
         }
@@ -5347,6 +5357,10 @@ where
                 let mut cols = vec![vec![0.0; n]; size];
                 let mut xp = x.to_vec();
                 for i in 0..n {
+                    // A fixed variable contributes a zero column to the feasible Jacobian.
+                    if steps[i] == 0.0 {
+                        continue;
+                    }
                     xp[i] = x[i] + steps[i];
                     let dx = xp[i] - x[i];
                     let c1 = (con.fun)(&xp);
@@ -7872,6 +7886,66 @@ mod tests {
             let r = minimize(quad, &[1.0], free).expect("unbounded still runs");
             assert!((r.x[0] - 3.0).abs() < 1e-4, "{method:?} x={:?}", r.x);
         }
+    }
+
+    #[test]
+    fn bounded_finite_differences_optimize_the_free_coordinates() {
+        let bounds = [(Some(2.0), Some(2.0)), (Some(-5.0), Some(5.0))];
+        let constraints = [Constraint::ineq(|x: &[f64]| {
+            assert_eq!(x[0], 2.0);
+            vec![1.0 - x[1]]
+        })];
+        for method in [OptimizeMethod::LBfgsB, OptimizeMethod::Slsqp] {
+            let result = minimize(
+                |x| {
+                    assert_eq!(x[0], 2.0);
+                    (x[1] - 3.0).powi(2)
+                },
+                &[0.0, -1.0],
+                MinimizeOptions {
+                    method: Some(method),
+                    bounds: Some(&bounds),
+                    constraints: if method == OptimizeMethod::Slsqp {
+                        &constraints
+                    } else {
+                        &[]
+                    },
+                    ..MinimizeOptions::default()
+                },
+            )
+            .expect("mixed fixed and free variables");
+            assert!(result.success, "{method:?}: {}", result.message);
+            let expected = if method == OptimizeMethod::Slsqp {
+                1.0
+            } else {
+                3.0
+            };
+            assert!((result.x[1] - expected).abs() < 1e-5, "{:?}", result.x);
+            assert_eq!(result.x[0], 2.0);
+        }
+    }
+
+    #[test]
+    fn lbfgsb_all_fixed_evaluates_the_unique_point_once() {
+        let bounds = [(Some(2.0), Some(2.0)), (Some(4.0), Some(4.0))];
+        let calls = Cell::new(0);
+        let result = minimize(
+            |x| {
+                assert_eq!(x, &[2.0, 4.0]);
+                calls.set(calls.get() + 1);
+                x[0] + x[1]
+            },
+            &[0.0, 0.0],
+            MinimizeOptions {
+                method: Some(OptimizeMethod::LBfgsB),
+                bounds: Some(&bounds),
+                ..MinimizeOptions::default()
+            },
+        )
+        .expect("all variables fixed");
+        assert!(result.success);
+        assert_eq!(result.fun, Some(6.0));
+        assert_eq!((result.nfev, calls.get()), (1, 1));
     }
 
     // A method that cannot use constraints refuses them rather than returning the unconstrained
