@@ -20332,7 +20332,6 @@ fn least_squares_solution_from_svd(
 const LOW_RANK_PINV_MIN_COLS: usize = 512;
 const LOW_RANK_PINV_MAX_RANK: usize = 16;
 const LOW_RANK_PINV_BASIS_REL_TOL: f64 = 1e-8;
-const LOW_RANK_PINV_RECON_REL_TOL: f64 = 1e-8;
 const FULL_RANK_TALL_PINV_MIN_COLS: usize = 128;
 const FULL_RANK_TALL_PINV_RIGHT_INVERSE_REL_TOL: f64 = 1e-8;
 /// Runtime switch to force nalgebra's original generic COMPLEX LU solve inside the
@@ -20537,6 +20536,23 @@ const FULL_RANK_TALL_LSTSQ_REFINE_REL_TOL: f64 = 1e-4;
 struct LowRankTallFactor {
     basis: Vec<Vec<f64>>,
     coefficients: Vec<Vec<f64>>,
+    residual_norm: f64,
+}
+
+impl LowRankTallFactor {
+    // Weyl's bound: each singular value (including an omitted one) can move by
+    // at most ||A - QC||_2 <= ||A - QC||_F. The relative cutoff itself can
+    // move by rtol times that error. Resolve ambiguous ranks using the full SVD.
+    fn certifies_cutoff(&self, singular_values: &[f64], cutoff: f64, rtol: f64) -> bool {
+        if self.residual_norm == 0.0 {
+            return true;
+        }
+        let uncertainty = self.residual_norm + rtol * self.residual_norm;
+        uncertainty < cutoff
+            && singular_values
+                .iter()
+                .all(|s| (*s - cutoff).abs() > uncertainty)
+    }
 }
 
 fn tall_pinv_trsm_disabled() -> bool {
@@ -21294,93 +21310,160 @@ fn lstsq_min_norm_wide_cholesky(
     })
 }
 
+// A full-rank matrix normally reveals more than max_rank independent columns
+// in a small sample. Reject it before copying or repeatedly scanning all
+// columns. An inconclusive sample always proceeds to the certified factor.
+fn sampled_columns_exceed_rank(a: &[Vec<f64>], cols: usize, max_rank: usize) -> bool {
+    if max_rank == 0 || cols <= max_rank {
+        return false;
+    }
+    let stride = (cols - 1) / max_rank;
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_rank);
+    let mut largest = 0.0_f64;
+    for sample in 0..=max_rank {
+        let mut column: Vec<_> = a.iter().map(|row| row[sample * stride]).collect();
+        let original_norm = jacobi_column_norm(&column);
+        if !original_norm.is_finite() || original_norm == 0.0 {
+            return false;
+        }
+        largest = largest.max(original_norm);
+        for _ in 0..2 {
+            for q in &basis {
+                let dot: f64 = q.iter().zip(&column).map(|(x, y)| x * y).sum();
+                for (v, &u) in column.iter_mut().zip(q) {
+                    *v = (-dot).mul_add(u, *v);
+                }
+            }
+        }
+        let norm = jacobi_column_norm(&column);
+        if !norm.is_finite()
+            || norm.is_subnormal()
+            || norm <= largest * LOW_RANK_PINV_BASIS_REL_TOL
+        {
+            return false;
+        }
+        if sample == max_rank {
+            return true;
+        }
+        for value in &mut column {
+            *value /= norm;
+        }
+        basis.push(column);
+    }
+    false
+}
+
 fn low_rank_tall_factor(
     a: &[Vec<f64>],
     rows: usize,
     cols: usize,
     max_rank: usize,
 ) -> Option<LowRankTallFactor> {
-    let mut max_col_norm_sq = 0.0_f64;
-    for col in 0..cols {
-        let mut norm_sq = 0.0_f64;
-        for row in a.iter().take(rows) {
-            let value = row[col];
-            if !value.is_finite() {
-                return None;
-            }
-            norm_sq += value * value;
-        }
-        max_col_norm_sq = max_col_norm_sq.max(norm_sq);
+    if sampled_columns_exceed_rank(a, cols, max_rank) {
+        return None;
     }
-    let max_col_norm = max_col_norm_sq.sqrt();
+    // Pivot on the largest remaining column. Consecutive columns can be
+    // nearly parallel even when a well-conditioned basis exists elsewhere.
+    let mut residuals = Vec::with_capacity(cols);
+    let mut norms = Vec::with_capacity(cols);
+    for j in 0..cols {
+        let column: Vec<_> = a.iter().take(rows).map(|row| row[j]).collect();
+        if column.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        norms.push(jacobi_column_norm(&column));
+        residuals.push(column);
+    }
+    let max_col_norm = norms.iter().copied().fold(0.0_f64, f64::max);
     if max_col_norm == 0.0 {
         return Some(LowRankTallFactor {
             basis: Vec::new(),
             coefficients: Vec::new(),
+            residual_norm: 0.0,
         });
     }
-
+    // Normalization using a rounded subnormal length can destroy orthogonality.
+    if !max_col_norm.is_finite() || max_col_norm.is_subnormal() {
+        return None;
+    }
     let basis_tol = LOW_RANK_PINV_BASIS_REL_TOL * max_col_norm;
     let mut basis: Vec<Vec<f64>> = Vec::new();
-    let mut work = vec![0.0_f64; rows];
-    for col in 0..cols {
-        for (row_idx, row) in a.iter().enumerate().take(rows) {
-            work[row_idx] = row[col];
+    let mut coefficients = Vec::new();
+    loop {
+        let pivot = (0..cols).max_by(|&i, &j| norms[i].total_cmp(&norms[j]))?;
+        if norms[pivot] <= basis_tol {
+            break;
         }
-        for _ in 0..2 {
-            for vector in &basis {
-                let mut projection = 0.0_f64;
-                for row in 0..rows {
-                    projection += vector[row] * work[row];
-                }
-                if projection != 0.0 {
-                    for row in 0..rows {
-                        work[row] -= projection * vector[row];
-                    }
-                }
-            }
-        }
-        let norm = work.iter().map(|value| value * value).sum::<f64>().sqrt();
-        if norm > basis_tol {
-            if basis.len() == max_rank {
-                return None;
-            }
-            let inv_norm = 1.0 / norm;
-            basis.push(work.iter().map(|value| value * inv_norm).collect());
-        }
-    }
-
-    let rank = basis.len();
-    let mut coefficients = vec![vec![0.0_f64; cols]; rank];
-    for col in 0..cols {
-        for (basis_idx, vector) in basis.iter().enumerate() {
-            let mut coefficient = 0.0_f64;
-            for row in 0..rows {
-                coefficient += vector[row] * a[row][col];
-            }
-            coefficients[basis_idx][col] = coefficient;
-        }
-    }
-
-    let recon_tol = LOW_RANK_PINV_RECON_REL_TOL * max_col_norm;
-    for col in 0..cols {
-        let mut residual_sq = 0.0_f64;
-        for row in 0..rows {
-            let mut reconstructed = 0.0_f64;
-            for basis_idx in 0..rank {
-                reconstructed += basis[basis_idx][row] * coefficients[basis_idx][col];
-            }
-            let residual = a[row][col] - reconstructed;
-            residual_sq += residual * residual;
-        }
-        if residual_sq.sqrt() > recon_tol {
+        if basis.len() == max_rank {
             return None;
         }
+        let mut q = residuals[pivot].clone();
+        // Reorthogonalize before normalization, including when the pivot is
+        // several orders of magnitude smaller than the original matrix.
+        for prior in &basis {
+            let dot: f64 = q.iter().zip(prior).map(|(x, y)| x * y).sum();
+            for (v, &p) in q.iter_mut().zip(prior) {
+                *v = (-dot).mul_add(p, *v);
+            }
+        }
+        let norm = jacobi_column_norm(&q);
+        if !norm.is_finite() || norm <= basis_tol || norm.is_subnormal() {
+            return None;
+        }
+        for v in &mut q {
+            *v /= norm;
+        }
+        let mut coeffs = Vec::with_capacity(cols);
+        for (j, column) in residuals.iter_mut().enumerate() {
+            // Compensated projections limit cancellation on tall inputs.
+            let mut dot = 0.0;
+            let mut correction = 0.0;
+            for (&u, &v) in q.iter().zip(column.iter()) {
+                let term = u.mul_add(v, -correction);
+                let next = dot + term;
+                correction = (next - dot) - term;
+                dot = next;
+            }
+            if !dot.is_finite() {
+                return None;
+            }
+            coeffs.push(dot);
+            for (v, &u) in column.iter_mut().zip(&q) {
+                *v = (-dot).mul_add(u, *v);
+            }
+            norms[j] = jacobi_column_norm(column);
+            if !norms[j].is_finite() {
+                return None;
+            }
+        }
+        basis.push(q);
+        coefficients.push(coeffs);
     }
 
+    // Measure the actual reconstruction, independently of the recursively
+    // updated work columns. Coherent small residuals can combine into an
+    // above-cutoff singular direction even if every column passes on its own.
+    for (j, column) in residuals.iter_mut().enumerate() {
+        for (i, value) in column.iter_mut().enumerate() {
+            let mut error = a[i][j];
+            for (q, c) in basis.iter().zip(&coefficients) {
+                error = (-c[j]).mul_add(q[i], error);
+            }
+            if !error.is_finite() {
+                return None;
+            }
+            *value = error;
+        }
+        norms[j] = jacobi_column_norm(column);
+    }
+    let residual_norm = jacobi_column_norm(&norms);
+    if !residual_norm.is_finite() {
+        return None;
+    }
     Some(LowRankTallFactor {
         basis,
         coefficients,
+        residual_norm,
     })
 }
 
@@ -21447,6 +21530,9 @@ fn pinv_low_rank_tall_with_limits(
     }
 
     let threshold = atol + rtol * max_s;
+    if !factor.certifies_cutoff(&singular_values, threshold, rtol) {
+        return None;
+    }
     let rank = singular_values
         .iter()
         .filter(|singular| **singular > threshold)
@@ -21571,6 +21657,9 @@ fn lstsq_low_rank_tall(
     }
 
     let threshold = cond * max_s;
+    if !factor.certifies_cutoff(&compact_singular_values, threshold, cond) {
+        return None;
+    }
     let rank = compact_singular_values
         .iter()
         .filter(|singular| **singular > threshold)
@@ -34934,6 +35023,15 @@ mod tests {
             .collect()
     }
 
+    // The sine-addition model has rank three. Rounding the arguments to
+    // sin introduces several additional singular values near machine epsilon.
+    fn low_rank_trig_options() -> LstsqOptions {
+        LstsqOptions {
+            cond: Some(1e-12),
+            ..Default::default()
+        }
+    }
+
     fn low_rank_rhs(rows: usize) -> Vec<f64> {
         (0..rows)
             .map(|i| (i as f64 * 0.017 + 0.2).cos() - 0.25)
@@ -34966,7 +35064,7 @@ mod tests {
         let cols = 512;
         let a = low_rank_trig_matrix(rows, cols);
         let b = low_rank_rhs(rows);
-        let result = lstsq(&a, &b, LstsqOptions::default()).expect("public lstsq");
+        let result = lstsq(&a, &b, low_rank_trig_options()).expect("public lstsq");
         let certificate = result.certificate.as_ref().expect("certificate");
 
         assert_eq!(result.rank, 3);
@@ -35022,7 +35120,7 @@ mod tests {
         let public_a = low_rank_trig_matrix(public_rows, public_cols);
         let public_b = low_rank_rhs(public_rows);
         let public =
-            lstsq(&public_a, &public_b, LstsqOptions::default()).expect("public low-rank lstsq");
+            lstsq(&public_a, &public_b, low_rank_trig_options()).expect("public low-rank lstsq");
         let certificate = public.certificate.as_ref().expect("certificate");
         assert_eq!(public.rank, 3);
         assert_eq!(public.singular_values.len(), public_cols);
@@ -35062,6 +35160,59 @@ mod tests {
             );
         }
         println!("LSTSQ_LOW_RANK_TALL_GOLDEN_END");
+    }
+
+    #[test]
+    fn low_rank_cutoff_detects_weak_orthogonal_and_nearly_parallel_directions() {
+        for dominant in [0.0, 1.0] {
+            let mut a = vec![vec![0.0; 4]; 8];
+            a[0][0] = 1.0;
+            a[0][1] = dominant;
+            a[1][1] = 1e-10;
+            let mut b = vec![0.0; 8];
+            b[1] = 1.0;
+            // The coarse trial basis omits a resolvable second singular value.
+            assert!(lstsq_low_rank_tall(&a, &b, 8, 4, 1e-12, 1).is_none());
+            assert!(pinv_low_rank_tall_with_limits(&a, 8, 4, 0.0, 1e-12, 1).is_none());
+            let solved = lstsq(
+                &a,
+                &b,
+                LstsqOptions {
+                    cond: Some(1e-12),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(solved.rank, 2);
+            assert!((solved.x[1] * 1e-10 - 1.0).abs() < 1e-9);
+            let inverse = pinv(
+                &a,
+                PinvOptions {
+                    rtol: Some(1e-12),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(inverse.rank, 2);
+            assert!((inverse.pseudo_inverse[1][1] * 1e-10 - 1.0).abs() < 1e-9);
+            let loose = pinv_low_rank_tall_with_limits(&a, 8, 4, 1e-8, 0.0, 1).unwrap();
+            assert_eq!(loose.rank, 1);
+        }
+    }
+
+    #[test]
+    fn low_rank_cutoff_bounds_accumulated_residual_across_columns_and_scales() {
+        // Each omitted column is below 1e-10 of the dominant singular value,
+        // but their common direction has singular value sqrt(8) * 5e-11.
+        for scale in [1e-200, 1.0, 1e200] {
+            let mut a = vec![vec![0.0; 9]; 18];
+            a[0][0] = scale;
+            a[1][1..].fill(5e-11 * scale);
+            let factor = low_rank_tall_factor(&a, 18, 9, 16).unwrap();
+            assert_eq!(factor.basis.len(), 1);
+            assert!(!factor.certifies_cutoff(&[scale], 1e-10 * scale, 1e-10));
+            assert!(factor.certifies_cutoff(&[scale], 2e-10 * scale, 2e-10));
+        }
     }
 
     #[test]

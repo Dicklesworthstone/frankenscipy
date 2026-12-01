@@ -32,7 +32,9 @@
 //!
 //! A non-finite RHS or state stops integration. ODEPACK's weighted maximum
 //! norm can skip a NaN component; accepting that step would report a successful
-//! solution containing NaN. Finite inputs retain the original step arithmetic.
+//! solution containing NaN. Time comparisons use the integration direction directly,
+//! and initial-step selection rescales an unrepresentable reciprocal sum of squares.
+//! These checks allow the same equations to run in very short physical time units.
 //!
 //! What is deliberately NOT ported, and why:
 //! - `itask` 2 and 3 (the public drivers use 1, 4 and 5).
