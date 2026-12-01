@@ -14689,7 +14689,7 @@ fn solve_triangular_internal(
         }
         if is_lower {
             for i in 0..n {
-                let dstored = mat[i][i];
+                let diag = if unit_diagonal { 1.0 } else { mat[i][i] };
                 let row = &mat[i][..i];
                 let x_prefix = &x[..i];
                 let mut sum = 0.0_f64;
@@ -14701,7 +14701,7 @@ fn solve_triangular_internal(
                     }
                     let mut xi = b[i] - sum;
                     if !unit_diagonal {
-                        xi /= dstored;
+                        xi /= diag;
                     }
                     xi
                 } else {
@@ -14713,18 +14713,18 @@ fn solve_triangular_internal(
                         row_nsq += aij * aij;
                     }
                     if !unit_diagonal {
-                        xi /= dstored;
+                        xi /= diag;
                     }
                     xi
                 };
                 x[i] = xi;
-                let res_i = sum + dstored * xi - b[i];
+                let res_i = sum + diag * xi - b[i];
                 residual_sum_sq += res_i * res_i;
-                a_sum_sq += row_nsq + dstored * dstored;
+                a_sum_sq += row_nsq + diag * diag;
             }
         } else {
             for i in (0..n).rev() {
-                let dstored = mat[i][i];
+                let diag = if unit_diagonal { 1.0 } else { mat[i][i] };
                 let row = &mat[i][(i + 1)..n];
                 let x_suffix = &x[(i + 1)..n];
                 let mut sum = 0.0_f64;
@@ -14736,7 +14736,7 @@ fn solve_triangular_internal(
                     }
                     let mut xi = b[i] - sum;
                     if !unit_diagonal {
-                        xi /= dstored;
+                        xi /= diag;
                     }
                     xi
                 } else {
@@ -14748,43 +14748,41 @@ fn solve_triangular_internal(
                         row_nsq += aij * aij;
                     }
                     if !unit_diagonal {
-                        xi /= dstored;
+                        xi /= diag;
                     }
                     xi
                 };
                 x[i] = xi;
-                let res_i = sum + dstored * xi - b[i];
+                let res_i = sum + diag * xi - b[i];
                 residual_sum_sq += res_i * res_i;
-                a_sum_sq += row_nsq + dstored * dstored;
+                a_sum_sq += row_nsq + diag * diag;
             }
         }
     } else if is_lower {
         for i in 0..n {
             let (sum, row_nsq) = simd_dot_and_normsq(&mat[i][..i], &x[..i]);
-            let dstored = mat[i][i];
-            let diag = if unit_diagonal { 1.0 } else { dstored };
+            let diag = if unit_diagonal { 1.0 } else { mat[i][i] };
             if diag == 0.0 {
                 return Err(LinalgError::SingularMatrix);
             }
             let xi = (b[i] - sum) / diag;
             x[i] = xi;
-            let res_i = sum + dstored * xi - b[i];
+            let res_i = sum + diag * xi - b[i];
             residual_sum_sq += res_i * res_i;
-            a_sum_sq += row_nsq + dstored * dstored;
+            a_sum_sq += row_nsq + diag * diag;
         }
     } else {
         for i in (0..n).rev() {
             let (sum, row_nsq) = simd_dot_and_normsq(&mat[i][(i + 1)..n], &x[(i + 1)..n]);
-            let dstored = mat[i][i];
-            let diag = if unit_diagonal { 1.0 } else { dstored };
+            let diag = if unit_diagonal { 1.0 } else { mat[i][i] };
             if diag == 0.0 {
                 return Err(LinalgError::SingularMatrix);
             }
             let xi = (b[i] - sum) / diag;
             x[i] = xi;
-            let res_i = sum + dstored * xi - b[i];
+            let res_i = sum + diag * xi - b[i];
             residual_sum_sq += res_i * res_i;
-            a_sum_sq += row_nsq + dstored * dstored;
+            a_sum_sq += row_nsq + diag * diag;
         }
     }
 
@@ -34606,6 +34604,35 @@ mod tests {
         .expect("unit diagonal works");
         // [1, 0; 3, 1] x = [5, 14] => x = [5, -1]
         assert_close_slice(&result.x, &[5.0, -1.0], 1e-14, 1e-14);
+    }
+
+    #[test]
+    fn triangular_backward_error_uses_implicit_diagonal() {
+        for n in [4, 65] {
+            let b: Vec<f64> = (0..n).map(|i| (i + 1) as f64).collect();
+            let mut a = vec![vec![0.0; n]; n];
+            for (i, row) in a.iter_mut().enumerate() {
+                row[i] = f64::NAN; // unchecked padding, never part of the operator
+            }
+            for lower in [false, true] {
+                for trans in [TriangularTranspose::NoTranspose, TriangularTranspose::Transpose] {
+                    let result = solve_triangular(
+                        &a,
+                        &b,
+                        TriangularSolveOptions {
+                            lower,
+                            trans,
+                            unit_diagonal: true,
+                            check_finite: false,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(result.x, b);
+                    assert_eq!(result.backward_error, Some(0.0));
+                }
+            }
+        }
     }
 
     #[test]
