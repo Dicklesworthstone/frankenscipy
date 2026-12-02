@@ -1291,3 +1291,257 @@ print(json.dumps({'value': value.tolist(), 'error': float(error),
     assert_eq!(comparisons, 15);
     eprintln!("quad_vec: 15 component comparisons against normalized SciPy 1.17.1 integrals");
 }
+
+const RADAU_TIME_UNIT_SAMPLES: [f64; 6] = [0.0, 0.17, 0.41, 0.69, 0.87, 1.0];
+const RADAU_TIME_UNIT_DENSE: [f64; 5] = [0.029, 0.233, 0.613, 0.971, 0.233];
+
+fn radau_time_unit_exact(time: f64, coupled: bool) -> [f64; 2] {
+    let slow = (-time).exp();
+    let fast = (-2.0 * time).exp();
+    [if coupled { 2.0 * slow - fast } else { slow }, fast]
+}
+
+fn radau_time_unit_problem(
+    unit: f64,
+    backward: bool,
+    storage: usize,
+    mode: RuntimeMode,
+) -> fsci_integrate::SolveIvpResult {
+    use fsci_integrate::{
+        DenseJacobian, JacobianSparsity, SolveIvpOptions, SolverKind, SparseJacobian, solve_ivp,
+    };
+    use fsci_sparse::{CscMatrix, Shape2D};
+
+    let coupled = storage != 0;
+    let coupling = if coupled { 1.0 } else { 0.0 };
+    let start = if backward { 1.0 } else { 0.0 };
+    let stop = 1.0 - start;
+    let y0 = radau_time_unit_exact(start, coupled);
+    let mut times = RADAU_TIME_UNIT_SAMPLES.map(|time| time * unit);
+    if backward {
+        times.reverse();
+    }
+    let pattern = JacobianSparsity::from_rows(&[vec![0, 1], vec![1]]).unwrap();
+    let mut options = SolveIvpOptions {
+        t_span: (start * unit, stop * unit),
+        y0: &y0,
+        method: SolverKind::Radau,
+        t_eval: Some(&times),
+        dense_output: true,
+        rtol: 1e-8,
+        atol: ToleranceValue::Scalar(1e-11),
+        first_step: Some(0.13 * unit),
+        max_step: 0.17 * unit,
+        mode,
+        ..Default::default()
+    };
+    match storage {
+        0 | 1 => {
+            options.jac = Some(DenseJacobian::constant(vec![
+                vec![-1.0 / unit, coupling / unit],
+                vec![0.0, -2.0 / unit],
+            ]));
+        }
+        2 => {
+            options.jac_sparse = Some(SparseJacobian::constant(
+                CscMatrix::from_components(
+                    Shape2D::new(2, 2),
+                    vec![-1.0 / unit, 1.0 / unit, -2.0 / unit],
+                    vec![0, 0, 1],
+                    vec![0, 1, 3],
+                    true,
+                )
+                .unwrap(),
+            ));
+        }
+        3 => options.jac_sparsity = Some(&pattern),
+        _ => panic!("unknown Radau Jacobian storage {storage}"),
+    }
+    let fit = solve_ivp(
+        &mut |_, y| vec![(-y[0] + coupling * y[1]) / unit, -2.0 * y[1] / unit],
+        &options,
+    )
+    .unwrap_or_else(|error| {
+        panic!("{mode:?}/{storage}/unit={unit:e}/backward={backward}: {error}")
+    });
+    assert!(
+        fit.success,
+        "{mode:?}/{storage}/unit={unit:e}/backward={backward}: {fit:?}"
+    );
+    assert_eq!(fit.status, 0);
+    assert_eq!(fit.t, times);
+    assert_eq!(fit.y.len(), times.len());
+    assert!(fit.nfev > 0 && fit.nlu > 0);
+    let solution = fit.sol.as_ref().expect("dense output was requested");
+    assert_eq!(solution.knots.first(), Some(&(start * unit)));
+    assert_eq!(solution.knots.last(), Some(&(stop * unit)));
+    assert!(solution.knots.len() > 3);
+    assert!(solution.knots.windows(2).all(|times| {
+        let step = (times[1] - times[0]).abs() / unit;
+        step > 0.0 && step <= 0.17 * (1.0 + 8.0 * f64::EPSILON)
+    }));
+    fit
+}
+
+fn radau_time_unit_agrees(actual: f64, expected: f64) -> bool {
+    actual.is_finite()
+        && expected.is_finite()
+        && (actual - expected).abs() <= 5e-8 * (1.0 + expected.abs())
+}
+
+/// Changing time units leaves the dimensionless IVP unchanged. The closed-form
+/// solution is independent of SciPy, including ranges where an unscaled complex
+/// Newton factor overflows or underflows while the solution remains ordinary.
+#[test]
+fn radau_extreme_time_units_preserve_public_solution_and_dense_output() {
+    assert!(radau_time_unit_agrees(1.0, 1.0));
+    assert!(!radau_time_unit_agrees(1.001, 1.0));
+    assert!(!radau_time_unit_agrees(f64::NAN, 1.0));
+
+    let mut comparisons = 0;
+    for unit in [1e-300, 1e-200, 1.0, 1e200, 1e300] {
+        for backward in [false, true] {
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                // Constant diagonal, constant dense, constant CSC, and grouped
+                // sparse finite differences all solve the same two-state IVP.
+                for storage in 0..4 {
+                    let fit = radau_time_unit_problem(unit, backward, storage, mode);
+                    let solution = fit.sol.as_ref().unwrap();
+                    let dense_times = RADAU_TIME_UNIT_DENSE.map(|time| time * unit);
+                    let dense = solution.evaluate_many(&dense_times).unwrap();
+                    assert_eq!(dense.len(), dense_times.len());
+                    assert_eq!(dense[1], dense[4], "duplicate queries must agree");
+                    for (&time, actual) in fit
+                        .t
+                        .iter()
+                        .zip(&fit.y)
+                        .chain(dense_times.iter().zip(&dense))
+                    {
+                        let expected = radau_time_unit_exact(time / unit, storage != 0);
+                        assert_eq!(actual.len(), expected.len());
+                        for (&actual, expected) in actual.iter().zip(expected) {
+                            assert!(
+                                radau_time_unit_agrees(actual, expected),
+                                "{mode:?}/{storage}/unit={unit:e}/backward={backward}, \
+                                 t/unit={}: {actual:e} != {expected:e}",
+                                time / unit
+                            );
+                            comparisons += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(comparisons, 1760);
+}
+
+/// Check the ordinary factor path against live SciPy in three time units.
+/// Every reference row must be consumed; extreme units are checked separately
+/// against the exact solution rather than treating a failed oracle as a pass.
+#[test]
+fn radau_ordinary_time_units_match_live_scipy() {
+    use std::process::Command;
+
+    let python = std::env::var("FSCI_PYTHON")
+        .or_else(|_| std::env::var("SCIPY_PYTHON"))
+        .unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let available = Command::new(&python)
+        .args(["-c", "import scipy, numpy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(!required, "required SciPy oracle unavailable via {python}");
+        eprintln!("SKIP Radau time units: SciPy unavailable; compared cases = 0");
+        return;
+    }
+    let script = r#"
+import json, os
+import numpy as np
+import scipy
+from scipy.integrate import solve_ivp
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+grid = np.array([0., .17, .41, .69, .87, 1.])
+dense_grid = np.array([.029, .233, .613, .971, .233])
+rows = []
+for unit in [1e-100, 1., 1e100]:
+    for coupled in [False, True]:
+        matrix = np.array([[-1., float(coupled)], [0., -2.]])
+        for backward in [False, True]:
+            start, stop = (1., 0.) if backward else (0., 1.)
+            slow, fast = np.exp(-start), np.exp(-2.*start)
+            y0 = [2.*slow-fast if coupled else slow, fast]
+            times = grid[::-1] if backward else grid
+            fit = solve_ivp(lambda t, y: matrix@y/unit, (start*unit, stop*unit), y0,
+                            method='Radau', jac=matrix/unit, t_eval=times*unit,
+                            dense_output=True, rtol=1e-8, atol=1e-11,
+                            first_step=.13*unit, max_step=.17*unit)
+            assert fit.success and fit.nlu > 0, fit.message
+            rows.append(dict(unit=unit, coupled=coupled, backward=backward,
+                             y=fit.y.T.tolist(), dense=fit.sol(dense_grid*unit).T.tolist()))
+print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
+                 allow_nan=False))
+"#;
+    let output = Command::new(&python)
+        .args(["-c", script])
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .output()
+        .expect("launch Radau time-unit oracle");
+    assert!(
+        output.status.success(),
+        "SciPy Radau failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = oracle["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 12, "all declared oracle cases must be present");
+    let mut compared_solutions = 0;
+    let mut comparisons = 0;
+    for row in rows {
+        let unit = row["unit"].as_f64().unwrap();
+        let backward = row["backward"].as_bool().unwrap();
+        let coupled = row["coupled"].as_bool().unwrap();
+        let expected = row["y"].as_array().unwrap();
+        let expected_dense = row["dense"].as_array().unwrap();
+        assert_eq!(expected.len(), RADAU_TIME_UNIT_SAMPLES.len());
+        assert_eq!(expected_dense.len(), RADAU_TIME_UNIT_DENSE.len());
+        let storages = if coupled { 1..4 } else { 0..1 };
+        for storage in storages {
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                let fit = radau_time_unit_problem(unit, backward, storage, mode);
+                let dense_times = RADAU_TIME_UNIT_DENSE.map(|time| time * unit);
+                let dense = fit.sol.as_ref().unwrap().evaluate_many(&dense_times).unwrap();
+                assert_eq!(dense.len(), expected_dense.len());
+                for (actual, expected) in fit
+                    .y
+                    .iter()
+                    .chain(&dense)
+                    .zip(expected.iter().chain(expected_dense))
+                {
+                    let expected = expected.as_array().unwrap();
+                    assert_eq!(actual.len(), expected.len());
+                    for (&actual, expected) in actual.iter().zip(expected) {
+                        let expected = expected.as_f64().unwrap();
+                        assert!(
+                            radau_time_unit_agrees(actual, expected),
+                            "{mode:?}/{storage}/unit={unit:e}/backward={backward}: \
+                             {actual:e} != SciPy {expected:e}"
+                        );
+                        comparisons += 1;
+                    }
+                }
+                compared_solutions += 1;
+            }
+        }
+    }
+    assert_eq!(compared_solutions, 48);
+    assert_eq!(comparisons, 1056);
+    eprintln!(
+        "Radau time units: {compared_solutions} solutions, {comparisons} values against \
+         SciPy {} / NumPy {}",
+        oracle["scipy"], oracle["numpy"]
+    );
+}

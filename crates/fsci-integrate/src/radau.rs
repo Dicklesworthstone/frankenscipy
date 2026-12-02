@@ -12,7 +12,9 @@
 //! the step size is held (predicted factor below 1.2 and no Jacobian refresh), and the step
 //! size comes from SciPy's two-step predictive controller. The embedded order-3 error
 //! estimate, its re-evaluation after a rejection, the dense output and every `nfev` / `njev` /
-//! `nlu` count follow SciPy.
+//! `nlu` count follow SciPy. At extreme coefficient scales the Newton equations
+//! are normalized together with their right-hand sides, preserving the method
+//! when changing time units would overflow or underflow a complex factor.
 //!
 //! Retired with this port (they selected behaviour SciPy does not have): the elementary
 //! step-size controller and its `RADAU_ENABLE_PREDICTIVE_CONTROLLER` opt-in, the
@@ -195,17 +197,80 @@ enum NewtonFactors {
         real: Box<SparseLuFactorization>,
         complex: Box<SparseLuFactorization>,
     },
+    /// An equivalent factorization of scale * ((MU / h) I - J).
+    /// Retain the signed scale with the factors: a clipped final step can reuse
+    /// a factor built at a different h, so its RHS must use this same scale.
+    Scaled {
+        factors: Box<NewtonFactors>,
+        scale: f64,
+    },
     /// A singular or overflowing sparse factor requests the ordinary Jacobian
     /// refresh and step reduction without converting the system to dense storage.
     SparseUnusable,
 }
 
+/// Complex division squares the pivot magnitude. Keep ordinary factors and
+/// their operation order while those squares are representable; outside that
+/// range, multiply the entire Newton equation by a common scale. Bounding the
+/// scale by 1 / max|J| avoids introducing overflow on a long, stiff interval.
+fn newton_factor_scale(mu_real: f64, h: f64, jac_max: f64) -> Option<f64> {
+    if !h.is_finite() || h == 0.0 || !jac_max.is_finite() {
+        return None;
+    }
+    let shift = (mu_real / h).abs();
+    let lower = f64::MIN_POSITIVE.sqrt();
+    let upper = f64::MAX.sqrt() / 8.0;
+    // A large, inactive Jacobian coordinate must not rescale an otherwise
+    // ordinary system: doing so could erase a small but representable RHS in
+    // another coordinate. This recovery is for extreme time units.
+    if (lower..=upper).contains(&shift) || (lower..=upper).contains(&shift.max(jac_max)) {
+        return None;
+    }
+    Some(if jac_max * h.abs() > 1.0 {
+        h.signum() / jac_max
+    } else {
+        h
+    })
+}
+
 impl NewtonFactors {
     /// `diagonal`: `J`'s diagonal when `J` is exactly diagonal, else `None` for the dense
-    /// factorization. The matrices are formed as SciPy forms `M / h * I - J`.
+    /// factorization. The matrices are formed as SciPy forms `M / h * I - J`
+    /// unless the common coefficient scale would lose floating-point range.
     fn build(jac: &DMatrix<f64>, diagonal: Option<&[f64]>, mu_real: f64, h: f64) -> Self {
-        let m_real = mu_real / h;
-        let m_complex = Complex::new(MU_COMPLEX.re / h, MU_COMPLEX.im / h);
+        let jac_max = match diagonal {
+            Some(values) => values.iter().fold(0.0_f64, |m, value| m.max(value.abs())),
+            None => jac.iter().fold(0.0_f64, |m, value| m.max(value.abs())),
+        };
+        if let Some(scale) = newton_factor_scale(mu_real, h, jac_max) {
+            let scaled_jac = jac.map(|value| scale * value);
+            let scaled_diagonal =
+                diagonal.map(|values| values.iter().map(|value| scale * value).collect::<Vec<_>>());
+            let ratio = scale / h;
+            return Self::Scaled {
+                factors: Box::new(Self::build_dense(
+                    &scaled_jac,
+                    scaled_diagonal.as_deref(),
+                    mu_real * ratio,
+                    Complex::new(MU_COMPLEX.re * ratio, MU_COMPLEX.im * ratio),
+                )),
+                scale,
+            };
+        }
+        Self::build_dense(
+            jac,
+            diagonal,
+            mu_real / h,
+            Complex::new(MU_COMPLEX.re / h, MU_COMPLEX.im / h),
+        )
+    }
+
+    fn build_dense(
+        jac: &DMatrix<f64>,
+        diagonal: Option<&[f64]>,
+        m_real: f64,
+        m_complex: Complex<f64>,
+    ) -> Self {
         match diagonal {
             Some(diagonal) => Self::Diagonal {
                 real: diagonal.iter().map(|&j| m_real - j).collect(),
@@ -224,7 +289,7 @@ impl NewtonFactors {
                     }
                 });
                 Self::Dense {
-                    real: dense_real_newton_matrix(jac, mu_real, h).lu(),
+                    real: dense_real_newton_matrix(jac, m_real).lu(),
                     complex: complex.lu(),
                 }
             }
@@ -237,9 +302,44 @@ impl NewtonFactors {
         h: f64,
         mode: RuntimeMode,
     ) -> Result<Self, StepFailure> {
-        let real = sparse_shifted_jacobian(jac, mu_real / h, mode)?;
-        let complex_real = sparse_shifted_jacobian(jac, MU_COMPLEX.re / h, mode)?;
-        let complex = sparse_complex_system(&complex_real, MU_COMPLEX.im / h, mode)?;
+        let jac_max = jac.data().iter().fold(0.0_f64, |m, value| m.max(value.abs()));
+        if let Some(scale) = newton_factor_scale(mu_real, h, jac_max) {
+            let scaled_jac = CscMatrix::from_components(
+                jac.shape(),
+                jac.data().iter().map(|value| scale * value).collect(),
+                jac.indices().to_vec(),
+                jac.indptr().to_vec(),
+                true,
+            )
+            .map_err(sparse_factor_error)?;
+            let ratio = scale / h;
+            return Ok(Self::Scaled {
+                factors: Box::new(Self::build_sparse_shifted(
+                    &scaled_jac,
+                    mu_real * ratio,
+                    Complex::new(MU_COMPLEX.re * ratio, MU_COMPLEX.im * ratio),
+                    mode,
+                )?),
+                scale,
+            });
+        }
+        Self::build_sparse_shifted(
+            jac,
+            mu_real / h,
+            Complex::new(MU_COMPLEX.re / h, MU_COMPLEX.im / h),
+            mode,
+        )
+    }
+
+    fn build_sparse_shifted(
+        jac: &CscMatrix,
+        real_shift: f64,
+        complex_shift: Complex<f64>,
+        mode: RuntimeMode,
+    ) -> Result<Self, StepFailure> {
+        let real = sparse_shifted_jacobian(jac, real_shift, mode)?;
+        let complex_real = sparse_shifted_jacobian(jac, complex_shift.re, mode)?;
+        let complex = sparse_complex_system(&complex_real, complex_shift.im, mode)?;
         if real
             .data()
             .iter()
@@ -272,9 +372,28 @@ impl NewtonFactors {
         })
     }
 
+    fn rhs_scale(&self) -> Option<f64> {
+        match self {
+            Self::Scaled { scale, .. } => Some(*scale),
+            _ => None,
+        }
+    }
+
+    /// The embedded error has derivative units before the Newton solve.
+    /// Scale its two terms separately so neither a large derivative nor 1/h
+    /// can overflow before their product with the factor's scale is formed.
+    fn error_rhs(&self, derivative: f64, embedded: f64, h: f64) -> f64 {
+        match self.rhs_scale() {
+            Some(scale) => scale * derivative + (scale / h) * embedded,
+            None => derivative + embedded / h,
+        }
+    }
+
     /// Solve with the real factor in place; `false` when it is singular.
+    /// The caller has already expressed b in this factor's units.
     fn solve_real(&self, b: &mut DVector<f64>) -> bool {
         match self {
+            Self::Scaled { factors, .. } => factors.solve_real(b),
             Self::Dense { real, .. } => real.solve_mut(b),
             Self::Diagonal { real, .. } => {
                 if real.contains(&0.0) {
@@ -302,6 +421,7 @@ impl NewtonFactors {
     /// Solve with the complex factor in place; `false` when it is singular.
     fn solve_complex(&self, b: &mut DVector<Complex<f64>>) -> bool {
         match self {
+            Self::Scaled { factors, .. } => factors.solve_complex(b),
             Self::Dense { complex, .. } => complex.solve_mut(b),
             Self::Diagonal { complex, .. } => {
                 if complex.iter().any(|d| d.re == 0.0 && d.im == 0.0) {
@@ -461,10 +581,9 @@ impl RadauDense {
     }
 }
 
-/// Materialize `(mu_real / h) I - jac` without first building a zero-filled
+/// Materialize `shift I - jac` without first building a zero-filled
 /// identity matrix and then overwriting every entry during subtraction.
-fn dense_real_newton_matrix(jac: &DMatrix<f64>, mu_real: f64, h: f64) -> DMatrix<f64> {
-    let shift = mu_real / h;
+fn dense_real_newton_matrix(jac: &DMatrix<f64>, shift: f64) -> DMatrix<f64> {
     DMatrix::<f64>::from_fn(jac.nrows(), jac.ncols(), |row, col| {
         if row == col {
             shift - jac[(row, col)]
@@ -983,10 +1102,11 @@ impl<'a> RadauSolver<'a> {
             let y_new: Vec<f64> = (0..n).map(|j| y[j] + z[2][j]).collect();
             let e = self.tableau.e;
             let ze: Vec<f64> = (0..n)
-                .map(|j| (z[0][j] * e[0] + z[1][j] * e[1] + z[2][j] * e[2]) / h)
+                .map(|j| z[0][j] * e[0] + z[1][j] * e[1] + z[2][j] * e[2])
                 .collect();
             let factors = self.factors.as_ref().expect("factors built above");
-            let mut error = DVector::from_iterator(n, (0..n).map(|j| f[j] + ze[j]));
+            let mut error =
+                DVector::from_iterator(n, (0..n).map(|j| factors.error_rhs(f[j], ze[j], h)));
             let mut error_ok = factors.solve_real(&mut error);
             let scale: Vec<f64> = (0..n)
                 .map(|j| self.atol[j] + y[j].abs().max(y_new[j].abs()) * self.rtol)
@@ -1003,7 +1123,10 @@ impl<'a> RadauSolver<'a> {
                 self.nfev += 1;
                 crate::solver::validate_step_rhs(&f_err, n)?;
                 let factors = self.factors.as_ref().expect("factors built above");
-                error = DVector::from_iterator(n, (0..n).map(|j| f_err[j] + ze[j]));
+                error = DVector::from_iterator(
+                    n,
+                    (0..n).map(|j| factors.error_rhs(f_err[j], ze[j], h)),
+                );
                 error_ok = factors.solve_real(&mut error);
                 error_norm = if error_ok {
                     scaled_rms(error.iter(), &scale, n)
@@ -1093,8 +1216,20 @@ impl<'a> RadauSolver<'a> {
     {
         let n = self.n;
         let factors = self.factors.as_ref().expect("factors built before Newton");
-        let m_real = self.tableau.mu_real / h;
-        let m_complex = Complex::new(MU_COMPLEX.re / h, MU_COMPLEX.im / h);
+        let rhs_scale = factors.rhs_scale();
+        let (m_real, m_complex) = match rhs_scale {
+            Some(scale) => {
+                let ratio = scale / h;
+                (
+                    self.tableau.mu_real * ratio,
+                    Complex::new(MU_COMPLEX.re * ratio, MU_COMPLEX.im * ratio),
+                )
+            }
+            None => (
+                self.tableau.mu_real / h,
+                Complex::new(MU_COMPLEX.re / h, MU_COMPLEX.im / h),
+            ),
+        };
         let ch = [
             h * self.tableau.c[0],
             h * self.tableau.c[1],
@@ -1145,7 +1280,16 @@ impl<'a> RadauSolver<'a> {
             }
 
             for j in 0..n {
-                let (s0, s1, s2) = (stage[0][j], stage[1][j], stage[2][j]);
+                // Multiply before the transform: TI*f itself can overflow in
+                // fine time units even when the state increment scale*f is small.
+                let (s0, s1, s2) = match rhs_scale {
+                    Some(scale) => (
+                        scale * stage[0][j],
+                        scale * stage[1][j],
+                        scale * stage[2][j],
+                    ),
+                    None => (stage[0][j], stage[1][j], stage[2][j]),
+                };
                 let fr = s0 * RADAU_TI[0][0] + s1 * RADAU_TI[0][1] + s2 * RADAU_TI[0][2];
                 f_real[j] = fr - m_real * w[0][j];
                 let fc = Complex::new(
@@ -1214,6 +1358,148 @@ mod tests {
     }
 
     #[test]
+    fn radau_extreme_time_units_preserve_newton_steps_and_solution() {
+        // The same two-mode decay in different time units. Squaring the
+        // unscaled complex pivots used to fail or take vanishing steps.
+        for time_unit in [1e-200_f64, 1e200, 1e-300, 1e300, 1.0] {
+            for direction in [1.0, -1.0] {
+                for sparse in [false, true] {
+                    for coupled in [false, true] {
+                        let y0 = [1.0, 2.0];
+                        let coupling = if coupled { 0.5 } else { 0.0 };
+                        let mut rhs = |_t: f64, y: &[f64]| {
+                            vec![
+                                (-y[0] + coupling * y[1]) / time_unit,
+                                -2.0 * y[1] / time_unit,
+                            ]
+                        };
+                        let mut config = sparse_test_config(&y0, direction * time_unit);
+                        config.first_step = Some(0.1 * time_unit);
+                        let mut solver = if sparse {
+                            let jacobian = CscMatrix::from_components(
+                                Shape2D::new(2, 2),
+                                vec![
+                                    -1.0 / time_unit,
+                                    coupling / time_unit,
+                                    -2.0 / time_unit,
+                                ],
+                                vec![0, 0, 1],
+                                vec![0, 1, 3],
+                                true,
+                            )
+                            .unwrap();
+                            RadauSolver::new_with_sparse_jacobian(
+                                &mut rhs,
+                                config,
+                                crate::SparseJacobian::constant(jacobian),
+                            )
+                        } else {
+                            RadauSolver::new_with_jacobian(
+                                &mut rhs,
+                                config,
+                                Some(crate::DenseJacobian::constant(vec![
+                                    vec![-1.0 / time_unit, coupling / time_unit],
+                                    vec![0.0, -2.0 / time_unit],
+                                ])),
+                            )
+                        }
+                        .unwrap();
+                        solver.step_with(&mut rhs).unwrap_or_else(|error| {
+                            panic!(
+                                "time_unit={time_unit:e}, direction={direction}, \
+                                 sparse={sparse}, coupled={coupled}: {error:?}"
+                            )
+                        });
+                        assert!(
+                            (solver.t() / time_unit).abs() > 1e-3,
+                            "time_unit={time_unit:e}, sparse={sparse}: first step {}",
+                            solver.t()
+                        );
+                        for _ in 0..512 {
+                            if solver.state() == OdeSolverState::Finished {
+                                break;
+                            }
+                            solver.step_with(&mut rhs).unwrap();
+                        }
+                        assert_eq!(solver.state(), OdeSolverState::Finished);
+                        let slow = (-direction).exp();
+                        let fast = (-2.0 * direction).exp();
+                        let expected =
+                            [slow + 2.0 * coupling * (slow - fast), 2.0 * fast];
+                        for (&actual, expected) in solver.y().iter().zip(expected) {
+                            assert!(
+                                (actual - expected).abs() < 2e-8 * expected.abs(),
+                                "time_unit={time_unit:e}, sparse={sparse}, \
+                                 coupled={coupled}: {actual} != {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radau_ordinary_time_units_keep_inactive_stiff_coordinates() {
+        // A huge Jacobian entry in a zero state must not force a global scale
+        // that underflows the complex pivot of the active, ordinary coordinate.
+        let y0 = [0.0, 1.0];
+        let mut rhs = |_t: f64, y: &[f64]| vec![-1e200 * y[0], -y[1]];
+        let mut config = sparse_test_config(&y0, 1.0);
+        config.first_step = Some(0.1);
+        let mut solver = RadauSolver::new_with_jacobian(
+            &mut rhs,
+            config,
+            Some(crate::DenseJacobian::constant(vec![
+                vec![-1e200, 0.0],
+                vec![0.0, -1.0],
+            ])),
+        )
+        .unwrap();
+        solver.step_with(&mut rhs).unwrap();
+        assert!(solver.t() > 1e-3);
+        for _ in 0..512 {
+            if solver.state() == OdeSolverState::Finished {
+                break;
+            }
+            solver.step_with(&mut rhs).unwrap();
+        }
+        assert_eq!(solver.state(), OdeSolverState::Finished);
+        assert_eq!(solver.y()[0], 0.0);
+        assert!((solver.y()[1] - (-1.0_f64).exp()).abs() < 2e-9);
+    }
+
+    #[test]
+    fn radau_factor_scaling_bounds_the_jacobian_and_keeps_factor_units() {
+        let mu_real = Tableau::scipy().mu_real;
+        assert_eq!(newton_factor_scale(mu_real, 1.0, 3.0), None);
+        // A huge step alone does not require scaling an ordinary Jacobian.
+        assert_eq!(newton_factor_scale(mu_real, 1e300, 3.0), None);
+        for h in [1e-300_f64, -1e-300, 1e300, -1e300] {
+            for magnitude in [1e-300_f64, 1.0, 1e300] {
+                if let Some(scale) = newton_factor_scale(mu_real, h, magnitude) {
+                    assert!(scale.is_finite() && scale != 0.0);
+                    assert_eq!(scale.is_sign_negative(), h.is_sign_negative());
+                    assert!((scale * magnitude).abs() <= 1.0 + f64::EPSILON);
+                    assert!((scale / h).is_finite());
+                }
+            }
+        }
+
+        // Reusing a factor at a clipped final step must scale the embedded
+        // residual by the factor's original scale, not by the new step.
+        let scale = 1e-200;
+        let factors = NewtonFactors::Scaled {
+            factors: Box::new(NewtonFactors::Diagonal {
+                real: vec![2.0],
+                complex: vec![Complex::new(2.0, 1.0)],
+            }),
+            scale,
+        };
+        assert!((factors.error_rhs(2e200, 3.0, 0.5 * scale) - 8.0).abs() < 2e-15);
+    }
+
+    #[test]
     fn sparse_newton_factors_solve_real_and_complex_equations_in_both_directions() {
         fn callback(_t: f64, _y: &[f64]) -> CscMatrix {
             // Unsorted duplicates, an absent diagonal and an empty column.
@@ -1260,7 +1546,7 @@ mod tests {
                 assert!(factors.solve_real(&mut real_solution));
                 assert!(factors.solve_complex(&mut complex_solution));
                 let real_residual =
-                    dense_real_newton_matrix(&dense, mu_real, h) * real_solution - rhs_real;
+                    dense_real_newton_matrix(&dense, mu_real / h) * real_solution - rhs_real;
                 let complex_system = DMatrix::from_fn(3, 3, |row, column| {
                     let diagonal = row == column;
                     Complex::new(
@@ -1482,7 +1768,7 @@ mod tests {
         let mu_real = 3.637_834_252_744_496;
         let h = 0.0375;
         let original = DMatrix::<f64>::identity(3, 3) * (mu_real / h) - &jac;
-        let candidate = dense_real_newton_matrix(&jac, mu_real, h);
+        let candidate = dense_real_newton_matrix(&jac, mu_real / h);
 
         for (index, (&expected, &actual)) in original.iter().zip(candidate.iter()).enumerate() {
             assert_eq!(
