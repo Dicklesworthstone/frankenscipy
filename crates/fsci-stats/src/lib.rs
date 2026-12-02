@@ -1258,6 +1258,128 @@ pub trait ContinuousDistribution {
     }
 }
 
+/// A bracketed mode score crossing from positive to negative. Stop on adjacent representable values,
+/// rather than an absolute parameter tolerance that would erase small modes.
+/// The callers establish uniqueness and the support-specific bracket.
+fn distribution_mode_root(mut lower: f64, mut upper: f64, score: impl Fn(f64) -> f64) -> f64 {
+    if !lower.is_finite() || !upper.is_finite() || lower > upper {
+        return f64::NAN;
+    }
+    if lower == upper {
+        return lower;
+    }
+    let at_lower = score(lower);
+    let at_upper = score(upper);
+    if at_lower.is_nan() || at_upper.is_nan() || at_lower < 0.0 || at_upper > 0.0 {
+        return f64::NAN;
+    }
+    if at_lower == 0.0 {
+        return lower;
+    }
+    if at_upper == 0.0 {
+        return upper;
+    }
+    for _ in 0..256 {
+        let middle = lower + 0.5 * (upper - lower);
+        if middle == lower || middle == upper {
+            return middle;
+        }
+        let value = score(middle);
+        if value.is_nan() {
+            return f64::NAN;
+        }
+        if value > 0.0 {
+            lower = middle;
+        } else if value < 0.0 {
+            upper = middle;
+        } else {
+            return middle;
+        }
+    }
+    f64::NAN
+}
+
+/// log(phi(x)/Phi(x)), retaining the inverse Mills ratio in the negative tail.
+fn normal_log_left_hazard(x: f64) -> f64 {
+    if x < 0.0 {
+        0.5 * (2.0 / PI).ln() - fsci_special::convenience::erfcx_scalar(-x * FRAC_1_SQRT_2).ln()
+    } else {
+        -0.5 * x * x - 0.5 * (2.0 * PI).ln() - fsci_special::log_ndtr_scalar(x)
+    }
+}
+
+/// x * (phi(x)/Phi(-x) - x). Its limit is one, although the subtraction
+/// loses every digit for a sufficiently large x. The coefficients follow
+/// from H' = H(H-x); at x >= 16 the omitted asymptotic term is below an ULP.
+fn normal_right_hazard_remainder(x: f64) -> f64 {
+    if x < 16.0 {
+        return x
+            * ((2.0 / PI).sqrt() / fsci_special::convenience::erfcx_scalar(x * FRAC_1_SQRT_2) - x);
+    }
+    const COEFFICIENTS: [f64; 16] = [
+        1.0,
+        -2.0,
+        10.0,
+        -74.0,
+        706.0,
+        -8162.0,
+        110410.0,
+        -1708394.0,
+        29752066.0,
+        -576037442.0,
+        12277827850.0,
+        -285764591114.0,
+        7213364729026.0,
+        -196316804255522.0,
+        5731249477826890.0,
+        -178676789473121834.0,
+    ];
+    let inverse_square = x.recip().powi(2);
+    COEFFICIENTS
+        .iter()
+        .rev()
+        .fold(0.0, |sum, &coefficient| coefficient + inverse_square * sum)
+}
+
+/// Maximize log f_PowerNorm(z) - tilt*z. The strictly decreasing score
+/// gives both the PowerNorm mode and the log-coordinate PowerLognorm mode.
+fn power_normal_mode_with_tilt(c: f64, tilt: f64) -> f64 {
+    if c == 1.0 {
+        return -tilt;
+    }
+    let zero_hazard = (2.0 / PI).sqrt();
+    if c < 1.0 && tilt < (1.0 - c) * zero_hazard {
+        let root_c = c.sqrt();
+        let mut upper = (1.0 - c).sqrt() / root_c;
+        if tilt > 0.0 {
+            upper = upper.min((1.0 - c) / tilt);
+        }
+        // Division can round an analytic upper bound inward. The score
+        // must still bracket the maximum when c is a subnormal number.
+        upper = upper.next_up();
+        distribution_mode_root(0.0, upper, |z| {
+            if z >= 16.0 {
+                // Multiply the score by z, combining its cancelling terms
+                // first. c*z*z is finite even for the smallest positive c.
+                (1.0 - c) * normal_right_hazard_remainder(z) - (root_c * z).powi(2) - tilt * z
+            } else {
+                (1.0 - c) * normal_log_left_hazard(-z).exp() - z - tilt
+            }
+        })
+    } else {
+        let gain = c - 1.0;
+        let log_gain = gain.abs().ln();
+        let upper = if gain < 0.0 {
+            tilt
+        } else {
+            tilt + (2.0 * log_gain.max(0.0)).sqrt().max(1.0)
+        };
+        -distribution_mode_root(0.0, upper, |z| {
+            tilt - z + gain.signum() * (log_gain + normal_log_left_hazard(z)).exp()
+        })
+    }
+}
+
 /// Generic fitting helper for continuous distributions with built-in MLE support.
 ///
 /// This is the Rust-generic equivalent of SciPy's distribution-specific fit surface
@@ -19924,6 +20046,30 @@ impl ExponNorm {
 }
 
 impl ContinuousDistribution for ExponNorm {
+    fn mode(&self) -> f64 {
+        let k = self.k;
+        if !k.is_finite() || k <= 0.0 {
+            return f64::NAN;
+        }
+        if k <= 1.0 / 32.0 {
+            // Solve for mode/k. Directly subtracting 1/k from the inverse
+            // Mills ratio loses the entire small-k correction to the mode.
+            return k * distribution_mode_root(0.0, 1.0, |scaled| {
+                let denominator = 1.0 - k * (k * scaled);
+                normal_right_hazard_remainder(denominator / k) / denominator - scaled
+            });
+        }
+        let inverse_k = k.recip();
+        let upper = if k <= 1.0 {
+            k
+        } else {
+            inverse_k + (2.0 * k.ln()).sqrt()
+        };
+        distribution_mode_root(0.0, upper, |x| {
+            k.ln() + normal_log_left_hazard(x - inverse_k)
+        })
+    }
+
     // erf/ndtr-class cdf (~25-50ns): intermediate cost, pessimized ~3-4x@4096 under the
     // default 2048 gate (break-even ~45-70k). Moderate gate -> parallel only at ~65k+.
     fn cdf_sf_par_min(&self) -> usize {
@@ -20114,6 +20260,13 @@ impl PowerNorm {
 }
 
 impl ContinuousDistribution for PowerNorm {
+    fn mode(&self) -> f64 {
+        if !self.c.is_finite() || self.c <= 0.0 {
+            return f64::NAN;
+        }
+        power_normal_mode_with_tilt(self.c, 0.0)
+    }
+
     fn pdf(&self, x: f64) -> f64 {
         self.logpdf(x).exp()
     }
@@ -20364,6 +20517,18 @@ impl PowerLognorm {
 }
 
 impl ContinuousDistribution for PowerLognorm {
+    fn mode(&self) -> f64 {
+        if !self.valid_shapes() {
+            return f64::NAN;
+        }
+        // For s>30 the mode is below the smallest representable positive
+        // value: its normal coordinate is at most -(s-sqrt(2/pi)).
+        if self.s > 30.0 {
+            return 0.0;
+        }
+        (self.s * power_normal_mode_with_tilt(self.c, self.s)).exp()
+    }
+
     // ndtri-class ppf (~50ns, break-even ~67-90k): pessimized ~5x@4096; gate parallel@131k.
     fn ppf_isf_par_min(&self) -> usize {
         65536
@@ -22635,6 +22800,32 @@ impl Rice {
 }
 
 impl ContinuousDistribution for Rice {
+    fn mode(&self) -> f64 {
+        let b = self.b;
+        if !b.is_finite() || b < 0.0 {
+            return f64::NAN;
+        }
+        if b == 0.0 {
+            return 1.0;
+        }
+        // I1/I0 < 1 brackets the positive root of
+        // 1/x - x + b*I1(b*x)/I0(b*x) between max(1,b) and this bound.
+        let upper = 0.5 * b + 0.5 * b.hypot(2.0);
+        distribution_mode_root(b.max(1.0), upper, |x| {
+            let z = b * x;
+            if b < 1.0 {
+                1.0 / x - x + b * fsci_special::i1e_scalar(z) / fsci_special::i0e_scalar(z)
+            } else {
+                let correction = if z.is_infinite() {
+                    0.5 / x
+                } else {
+                    b * mle::von_mises_ratio_complement(z)
+                };
+                1.0 / x - (x - b) - correction
+            }
+        })
+    }
+
     fn pdf(&self, x: f64) -> f64 {
         self.logpdf(x).exp()
     }
@@ -24210,6 +24401,30 @@ impl SkewNorm {
 }
 
 impl ContinuousDistribution for SkewNorm {
+    fn mode(&self) -> f64 {
+        let a = self.a.abs();
+        if !a.is_finite() {
+            return f64::NAN;
+        }
+        if a == 0.0 {
+            return 0.0;
+        }
+        let mode = if a <= 1.0 {
+            // x/a is well scaled even when a*a underflows.
+            a * distribution_mode_root(0.0, (2.0 / PI).sqrt(), |scaled| {
+                normal_log_left_hazard(a * (a * scaled)).exp() - scaled
+            })
+        } else {
+            // Solve in z=a*x and logarithms so a*a never overflows and
+            // an underflowing normal density cannot turn the score to zero.
+            let log_gain = 2.0 * a.ln();
+            distribution_mode_root(0.0, (2.0 * log_gain).sqrt().max(1.0), |z| {
+                log_gain + normal_log_left_hazard(z) - z.ln()
+            }) / a
+        };
+        mode.copysign(self.a)
+    }
+
     fn pdf(&self, x: f64) -> f64 {
         // 2 · φ(x) · Φ(a · x). Clamp Φ to [0, 1] before multiplying:
         // standard_normal_cdf can drift slightly outside [0, 1] at
@@ -62952,6 +63167,14 @@ impl FoldedNormal {
 }
 
 impl ContinuousDistribution for FoldedNormal {
+    fn mode(&self) -> f64 {
+        // Its density score x=c*tanh(c*x) is exactly the folded-normal
+        // shape likelihood equation for the one-observation sample [c].
+        // Reuse its stable boundary expansion: c<=1 has mode zero, while
+        // c>1 has a unique positive maximum, including c just above one.
+        mle::folded_normal_shape_mle(&[self.c]).unwrap_or(f64::NAN)
+    }
+
     // erf/ndtr-class cdf (~25-50ns): intermediate cost, pessimized ~3-4x@4096 under the
     // default 2048 gate (break-even ~45-70k). Moderate gate -> parallel only at ~65k+.
     fn cdf_sf_par_min(&self) -> usize {
