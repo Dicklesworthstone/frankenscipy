@@ -55,7 +55,7 @@
 //! and Prescott alike; a BLAS kernel that rounded these small updates differently would move last
 //! bits, and through them possibly a step decision, on SciPy's side.
 
-use crate::solver::StepFailure;
+use crate::solver::{IntoRhsResult, StepFailure};
 
 /// Signature of a bare Jacobian function. Wrap functions or parameter-capturing
 /// closures with [`crate::DenseJacobian::new`] for the solver options.
@@ -161,7 +161,7 @@ const NONFINITE_JACOBIAN: StepFailure =
 const JAC_WRONG_SHAPE: &str = "The Jacobian returned an array of the wrong shape.";
 
 /// Evaluate the right-hand side into `out` (the C `f(neq, t, y, out)` callback).
-fn eval<F>(
+fn eval<F, R>(
     f: &mut F,
     t: f64,
     y: &[f64],
@@ -169,12 +169,15 @@ fn eval<F>(
     nonfinite: StepFailure,
 ) -> Result<(), LsodaFailure>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
 {
     if !t.is_finite() || y.iter().any(|v| !v.is_finite()) {
         return Err(LsodaFailure::Callback(nonfinite));
     }
-    let value = f(t, y);
+    let value = f(t, y)
+        .into_rhs_result()
+        .map_err(|error| LsodaFailure::Callback(StepFailure::InvalidRhs(error)))?;
     if value.len() != out.len() {
         return Err(LsodaFailure::Callback(StepFailure::RuntimeError(
             RHS_WRONG_SHAPE,
@@ -777,7 +780,7 @@ impl<'a> Lsoda<'a> {
     /// the step's end (exactly `tcrit` once within roundoff of it).
     ///
     /// On an error return `(t, y)` is the last point reached, as ODEPACK leaves it.
-    pub(crate) fn call<F>(
+    pub(crate) fn call<F, R>(
         &mut self,
         f: &mut F,
         y: &mut [f64],
@@ -787,7 +790,8 @@ impl<'a> Lsoda<'a> {
         tcrit: f64,
     ) -> Result<(), LsodaFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         // Block E's bookkeeping (mxstep, ewset) is skipped once, right after initialization.
@@ -931,7 +935,7 @@ impl<'a> Lsoda<'a> {
 
     /// Blocks A-C for istate = 1: check the inputs, evaluate f(t0, y0), load the history and
     /// the (inverted) error weights, and choose the first step.
-    fn initialize<F>(
+    fn initialize<F, R>(
         &mut self,
         f: &mut F,
         y: &[f64],
@@ -941,7 +945,8 @@ impl<'a> Lsoda<'a> {
         tcrit: f64,
     ) -> Result<(), LsodaFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         if tout == t {
@@ -1081,9 +1086,10 @@ impl<'a> Lsoda<'a> {
     /// DSTODA: one step of the current method, with its error test, order and step selection
     /// and the Adams <-> BDF switching test. `kflag` reports the outcome (0, or -1 / -2 after
     /// repeated error-test / convergence failures).
-    fn stoda<F>(&mut self, f: &mut F) -> Result<(), LsodaFailure>
+    fn stoda<F, R>(&mut self, f: &mut F) -> Result<(), LsodaFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         let told = self.tn;
@@ -1549,9 +1555,10 @@ impl<'a> Lsoda<'a> {
     /// Labels 220-410: the corrector. Functional iteration on Adams (miter = 0), the chord
     /// method with `P = I - h el0 J` on BDF, at most `maxcor` (3) iterations, accumulating the
     /// correction in `acor` and, on convergence, the Lipschitz estimate `pdest`/`pdlast`.
-    fn corrector<F>(&mut self, f: &mut F, pnorm: f64) -> Result<Corrector, LsodaFailure>
+    fn corrector<F, R>(&mut self, f: &mut F, pnorm: f64) -> Result<Corrector, LsodaFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         let mut m = 0_usize;
@@ -1670,9 +1677,10 @@ impl<'a> Lsoda<'a> {
     /// DPRJA (full matrix): `J` from the user (miter = 1) or by forward differences (miter = 2,
     /// `n` evaluations with increments `max(sqrt(uround)|y_j|, r0/ewt_j)`), `pdnorm = ||J||`,
     /// then `P = I - h el0 J` factored in place.
-    fn prja<F>(&mut self, f: &mut F) -> Result<(), LsodaFailure>
+    fn prja<F, R>(&mut self, f: &mut F) -> Result<(), LsodaFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         self.nje += 1;
@@ -1733,7 +1741,7 @@ impl<'a> Lsoda<'a> {
     /// Banded DPRJA: disjoint column supports allow `lower + upper + 1`
     /// perturbation groups. Both analytic and numerical paths build only the
     /// declared band and keep the factors compact throughout Newton iteration.
-    fn prja_banded<F>(
+    fn prja_banded<F, R>(
         &mut self,
         f: &mut F,
         lower: usize,
@@ -1741,7 +1749,8 @@ impl<'a> Lsoda<'a> {
         hl0: f64,
     ) -> Result<(), LsodaFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         let width = lower + upper + 1;

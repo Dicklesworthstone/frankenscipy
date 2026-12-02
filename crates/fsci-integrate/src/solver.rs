@@ -2,6 +2,24 @@
 
 use fsci_runtime::RuntimeMode;
 
+/// Keep fallible evaluation inside the kernels while preserving the existing
+/// Vec-returning public callback signatures and their type inference.
+pub(crate) trait IntoRhsResult {
+    fn into_rhs_result(self) -> Result<Vec<f64>, crate::IntegrateValidationError>;
+}
+
+impl IntoRhsResult for Vec<f64> {
+    fn into_rhs_result(self) -> Result<Vec<f64>, crate::IntegrateValidationError> {
+        Ok(self)
+    }
+}
+
+impl IntoRhsResult for Result<Vec<f64>, crate::IntegrateValidationError> {
+    fn into_rhs_result(self) -> Result<Vec<f64>, crate::IntegrateValidationError> {
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OdeSolverState {
     Running,

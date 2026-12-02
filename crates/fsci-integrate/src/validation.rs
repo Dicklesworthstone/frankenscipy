@@ -243,6 +243,11 @@ pub enum IntegrateValidationError {
     IntegrationFailed {
         message: String,
     },
+    /// A fallible right-hand-side callback could not evaluate its model.
+    /// The caller's message is preserved; the solver does not retry the callback.
+    CallbackFailed {
+        message: String,
+    },
     /// Hardened-mode resource cap exceeded (`HARDENED_MAX_STATE_DIM`, `HARDENED_MAX_STEPS`,
     /// `HARDENED_MAX_NFEV`, or `max_step = inf` without a step cap).
     ResourceExhausted {
@@ -326,6 +331,9 @@ impl std::fmt::Display for IntegrateValidationError {
                  65, 71, 77, 83, 89, 95, 101, 107, 113, 119, 125, 131."
             ),
             Self::IntegrationFailed { message } => write!(f, "integration failed: {message}"),
+            Self::CallbackFailed { message } => {
+                write!(f, "right-hand-side callback failed: {message}")
+            }
             Self::ResourceExhausted { message } => write!(f, "resource exhausted: {message}"),
         }
     }
@@ -371,6 +379,7 @@ impl IntegrateValidationError {
             Self::QuadInvalidTolerance { .. } => "quad_invalid_tolerance",
             Self::LebedevOrderUnavailable { .. } => "lebedev_order_unavailable",
             Self::IntegrationFailed { .. } => "integration_failed",
+            Self::CallbackFailed { .. } => "rhs_callback_failed",
             Self::ResourceExhausted { .. } => "resource_exhausted",
         }
     }

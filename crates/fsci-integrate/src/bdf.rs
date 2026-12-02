@@ -11,9 +11,9 @@
 //! orders `k-1`, `k`, `k+1` (frankenscipy-3y5p9). `SolverKind::Radau` now has its
 //! own genuine Radau IIA solver (see `radau.rs`).
 
-use crate::solver::{OdeSolverState, StepFailure, StepOutcome};
+use crate::solver::{IntoRhsResult, OdeSolverState, StepFailure, StepOutcome};
 use crate::step_size::{
-    InitialStepRequest, JacobianSparsity, num_jac, num_jac_sparse, select_initial_step,
+    InitialStepRequest, JacobianSparsity, num_jac, num_jac_sparse, select_initial_step_impl,
 };
 use crate::validation::{
     ToleranceValue, evaluate_jacobian, validate_first_step, validate_max_step, validate_rhs_shape,
@@ -770,7 +770,7 @@ impl<'a> BdfSolver<'a> {
         Self::new_with_jacobians(fun, config, None, Some(jac_callback), None)
     }
 
-    fn new_with_jacobians<F>(
+    pub(crate) fn new_with_jacobians<F, R>(
         fun: &mut F,
         config: BdfSolverConfig<'_>,
         jac_callback: Option<crate::DenseJacobian<'a>>,
@@ -778,7 +778,8 @@ impl<'a> BdfSolver<'a> {
         jac_sparsity: Option<&JacobianSparsity>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = config.y0.len();
         crate::validation::check_hardened_integrate_cap(n, config.max_step, config.mode, None)?;
@@ -826,7 +827,7 @@ impl<'a> BdfSolver<'a> {
         // evaluated f0 a second time, reported nfev = 1 for three calls, and skipped SciPy's
         // interval-length caps.
         let y0 = config.y0.to_vec();
-        let f0 = fun(config.t0, &y0);
+        let f0 = fun(config.t0, &y0).into_rhs_result()?;
         validate_rhs_shape(f0.len(), n)?;
         if config.mode == RuntimeMode::Hardened && !f0.iter().all(|value| value.is_finite()) {
             return Err(crate::IntegrateValidationError::NonFiniteF0);
@@ -852,7 +853,7 @@ impl<'a> BdfSolver<'a> {
                     nfev += 1;
                     fun(t, y)
                 };
-                select_initial_step(&mut counted, &request)?
+                select_initial_step_impl(&mut counted, &request)?
             }
         };
         let h = h_mag * direction;
@@ -997,6 +998,14 @@ impl<'a> BdfSolver<'a> {
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
+        self.step_with_impl(fun)
+    }
+
+    pub(crate) fn step_with_impl<F, R>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
+    where
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
+    {
         if self.state != OdeSolverState::Running {
             return Err(StepFailure::RuntimeError(
                 "Attempt to step on a finished or failed solver.",
@@ -1025,9 +1034,10 @@ impl<'a> BdfSolver<'a> {
     // Index-aligned array arithmetic over the difference array reads cleaner with
     // explicit `j`/`k` indices than with zipped iterators here.
     #[allow(clippy::needless_range_loop)]
-    fn bdf_step_impl<F>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
+    fn bdf_step_impl<F, R>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         // Faithful variable-order (1-5) BDF (scipy `_bdf.py::_step_impl`):
         // predictor from the backward-difference array D, modified-Newton corrector
@@ -1269,7 +1279,9 @@ impl<'a> BdfSolver<'a> {
                                     .map_err(StepFailure::InvalidJacobian)?,
                             )
                         } else {
-                            let f_pred = fun(t_new, &y_predict);
+                            let f_pred = fun(t_new, &y_predict)
+                                .into_rhs_result()
+                                .map_err(StepFailure::InvalidRhs)?;
                             crate::solver::validate_step_rhs(&f_pred, n)?;
                             if let Some(pattern) = self.jac_sparsity.as_ref() {
                                 BdfJacobian::Sparse(
@@ -1426,7 +1438,7 @@ impl<'a> BdfSolver<'a> {
     /// (scipy `solve_bdf_system`). Solves `(I − c·J) Δ = c·f − ψ − d`, accumulating
     /// the correction `d`. Returns `(n_iter, y, d)` on convergence.
     #[allow(clippy::too_many_arguments)]
-    fn newton_bdf<F>(
+    fn newton_bdf<F, R>(
         &mut self,
         fun: &mut F,
         t_new: f64,
@@ -1437,7 +1449,8 @@ impl<'a> BdfSolver<'a> {
         tol: f64,
     ) -> Result<(usize, Vec<f64>, Vec<f64>), StepFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         let mut d = vec![0.0; n];
@@ -1451,7 +1464,9 @@ impl<'a> BdfSolver<'a> {
         // `solve(b) == { let mut r = b.clone(); solve_mut(&mut r); r }`.
         let mut rhs = DVector::<f64>::zeros(n);
         for k in 0..NEWTON_MAXITER {
-            let f = fun(t_new, &y);
+            let f = fun(t_new, &y)
+                .into_rhs_result()
+                .map_err(StepFailure::InvalidRhs)?;
             self.nfev += 1;
             crate::solver::validate_step_rhs(&f, n)?;
             if !f.iter().all(|v| v.is_finite()) {

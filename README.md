@@ -1200,7 +1200,8 @@ unrepresentable loss specifications return `SignalError`.
 
 ```text
 IVP:  solve_ivp (Rk23, Rk45, Dop853, Bdf, Radau, Lsoda),
-      solve_ivp_with_audit, OdeSolution, EventSpec / EventFn,
+      solve_ivp_with_audit, try_solve_ivp, try_solve_ivp_with_audit,
+      OdeSolution, EventSpec / EventFn,
       odeint,
 
 BVP:  solve_bvp,
@@ -1219,6 +1220,15 @@ Romberg: romb, romb_func, romberg, trapezoid, trapezoid_uniform, trapezoid_irreg
 
 Stochastic: monte_carlo_integrate, qmc_quad,
 ```
+
+Use `try_solve_ivp` when a right-hand-side evaluation can fail, for example when
+it calls another scientific solver. Its callback returns
+`Result<Vec<f64>, IntegrateValidationError>`; `CallbackFailed { message }` carries
+a model-specific failure. All six methods return that error unchanged and stop
+evaluating the model, including during initial step selection, numerical
+Jacobians, implicit iterations and DOP853 dense interpolation. The audited
+variant records the same request fingerprint and failure reason as the regular
+solver. Event and analytic-Jacobian callbacks retain their existing contracts.
 
 ### Development Workflow
 

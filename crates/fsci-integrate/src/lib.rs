@@ -21,7 +21,8 @@ pub use api::{
     OdePortfolioResult, OdeSolution, OdeStiffnessProbe, SolveIvpOptions, SolveIvpResult,
     SolverKind, SparseJacobian, force_next_casp_first_attempt_failure, probe_ode_stiffness,
     solve_ivp, solve_ivp_many, solve_ivp_with_audit, solve_ivp_with_casp,
-    solve_ivp_with_casp_portfolio, solve_ivp_with_casp_portfolio_and_audit,
+    solve_ivp_with_casp_portfolio, solve_ivp_with_casp_portfolio_and_audit, try_solve_ivp,
+    try_solve_ivp_with_audit,
 };
 pub use bdf::{BdfSolver, BdfSolverConfig, SparseJacFn};
 pub use bvp::{BvpBcJac, BvpError, BvpFunJac, BvpOptions, BvpResult, solve_bvp, solve_bvp_many};
@@ -284,7 +285,9 @@ where
         || options.tcrit.first().is_some_and(|&ti| before(ti, t[0]))
     {
         return Err(IntegrateValidationError::IntegrationFailed {
-            message: "odeint tcrit must be finite, start at or beyond t[0], and follow integration order".into(),
+            message:
+                "odeint tcrit must be finite, start at or beyond t[0], and follow integration order"
+                    .into(),
         });
     }
 
@@ -527,7 +530,8 @@ mod tests {
             let exact = ti.cos() - (-1000.0 * ti).exp();
             assert!(
                 (row[0] - exact).abs() < 3e-7,
-                "t={ti}, got {}, expected {exact}", row[0]
+                "t={ti}, got {}, expected {exact}",
+                row[0]
             );
         }
     }
@@ -560,7 +564,8 @@ mod tests {
                         let exact = 1.0 / (1.0 - 0.25 * ti / unit);
                         assert!(
                             (row[0] - exact).abs() < 5e-7,
-                            "got {}, expected {exact}", row[0]
+                            "got {}, expected {exact}",
+                            row[0]
                         );
                     }
                     if !tcrit.is_empty() {
@@ -580,8 +585,10 @@ mod tests {
                 &wrong_direction,
             )
             .unwrap_err();
-            assert!(matches!(err, IntegrateValidationError::IntegrationFailed { message }
-                if message.contains("h0 points away")));
+            assert!(
+                matches!(err, IntegrateValidationError::IntegrationFailed { message }
+                if message.contains("h0 points away"))
+            );
         }
     }
 
@@ -595,8 +602,10 @@ mod tests {
         };
         let mut rhs = |_: &[f64], _: f64| vec![1.0];
         let err = odeint_with_options(&mut rhs, &[0.0], &[0.0, 1.0], &options).unwrap_err();
-        assert!(matches!(err, IntegrateValidationError::IntegrationFailed { message }
-            if message.contains("Excess work")));
+        assert!(
+            matches!(err, IntegrateValidationError::IntegrationFailed { message }
+            if message.contains("Excess work"))
+        );
         let rows = odeint_with_options(&mut rhs, &[0.0], &[0.0, 0.25, 0.5], &options).unwrap();
         assert!((rows[2][0] - 0.5).abs() < 2e-14);
     }
@@ -621,8 +630,10 @@ mod tests {
                 &options,
             )
             .unwrap_err();
-            assert!(matches!(err, IntegrateValidationError::IntegrationFailed { message }
-                if message.contains("tcrit")));
+            assert!(
+                matches!(err, IntegrateValidationError::IntegrationFailed { message }
+                if message.contains("tcrit"))
+            );
         }
     }
 

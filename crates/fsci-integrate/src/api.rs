@@ -13,7 +13,7 @@ use crate::IntegrateValidationError;
 use crate::bdf::{BdfSolver, BdfSolverConfig};
 use crate::lsoda::{Lsoda, LsodaMethod, LsodaSetup, Task};
 use crate::rk::{RK23_TABLEAU, RK45_TABLEAU, RkSolver, RkSolverConfig};
-use crate::solver::{OdeSolver, OdeSolverState, StepFailure, StepOutcome};
+use crate::solver::{IntoRhsResult, OdeSolver, OdeSolverState, StepFailure, StepOutcome};
 use crate::validation::{
     SyncSharedAuditLedger, ToleranceValue, fail_closed, fingerprint_optional_f64,
     fingerprint_tolerance, validate_first_step_scoped, validate_max_step_scoped,
@@ -856,12 +856,13 @@ trait IvpSolver<F> {
     }
 }
 
-impl<F> IvpSolver<F> for RkSolver
+impl<F, R> IvpSolver<F> for RkSolver
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
 {
     fn step_with(&mut self, fun: &mut F) -> Result<StepOutcome, crate::solver::StepFailure> {
-        self.step_with(fun)
+        self.step_with_impl(fun)
     }
     fn t(&self) -> f64 {
         self.t()
@@ -894,7 +895,7 @@ where
         self.state()
     }
     fn prepare_dense_output(&mut self, fun: &mut F) -> Result<(), crate::solver::StepFailure> {
-        self.prepare_dense_output(fun)
+        self.prepare_dense_output_impl(fun)
     }
     fn dense_output_at(&self, t: f64) -> Option<Vec<f64>> {
         self.dense_output_at(t)
@@ -916,12 +917,13 @@ where
     }
 }
 
-impl<F> IvpSolver<F> for BdfSolver<'_>
+impl<F, R> IvpSolver<F> for BdfSolver<'_>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
 {
     fn step_with(&mut self, fun: &mut F) -> Result<StepOutcome, crate::solver::StepFailure> {
-        self.step_with(fun)
+        self.step_with_impl(fun)
     }
     fn t(&self) -> f64 {
         self.t()
@@ -961,12 +963,13 @@ where
     }
 }
 
-impl<F> IvpSolver<F> for crate::radau::RadauSolver<'_>
+impl<F, R> IvpSolver<F> for crate::radau::RadauSolver<'_>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
 {
     fn step_with(&mut self, fun: &mut F) -> Result<StepOutcome, crate::solver::StepFailure> {
-        self.step_with(fun)
+        self.step_with_impl(fun)
     }
     fn t(&self) -> f64 {
         self.t()
@@ -1226,6 +1229,14 @@ impl LsodaSolver<'_> {
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
+        self.step_with_impl(fun)
+    }
+
+    fn step_with_impl<F, R>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
+    where
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
+    {
         if self.state != OdeSolverState::Running {
             return Err(StepFailure::RuntimeError(
                 "Attempt to step on a finished or failed solver.",
@@ -1380,12 +1391,13 @@ impl LsodaSolver<'_> {
     }
 }
 
-impl<F> IvpSolver<F> for LsodaSolver<'_>
+impl<F, R> IvpSolver<F> for LsodaSolver<'_>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
 {
     fn step_with(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure> {
-        self.step_with(fun)
+        self.step_with_impl(fun)
     }
     fn t(&self) -> f64 {
         self.t()
@@ -1433,7 +1445,7 @@ struct IvpRunDiagnostics {
     hw_aborted: bool,
 }
 
-fn solve_ivp_core_with_diag<F, S>(
+fn solve_ivp_core_with_diag<F, S, R>(
     fun: &mut F,
     mut solver: S,
     options: &SolveIvpOptions<'_>,
@@ -1441,7 +1453,8 @@ fn solve_ivp_core_with_diag<F, S>(
     audit: Option<&AuditScope<'_>>,
 ) -> Result<(SolveIvpResult, IvpRunDiagnostics), IntegrateValidationError>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
     S: IvpSolver<F>,
 {
     let (t0, tf) = options.t_span;
@@ -1563,10 +1576,17 @@ where
                         .t_eval
                         .and_then(|t_eval| t_eval.get(next_t_eval_index))
                         .is_some_and(|&te| eval_time_in_range(te, t_old, t, direction));
-                if (options.dense_output || any_event_active || t_eval_in_step)
-                    && solver.prepare_dense_output(fun).is_err()
-                {
-                    break;
+                if options.dense_output || any_event_active || t_eval_in_step {
+                    match solver.prepare_dense_output(fun) {
+                        Ok(()) => {}
+                        Err(
+                            StepFailure::InvalidJacobian(error) | StepFailure::InvalidRhs(error),
+                        ) => {
+                            fail_closed(audit, error.reason_code(), "rejected");
+                            return Err(error);
+                        }
+                        Err(_) => break,
+                    }
                 }
 
                 let dense_interpolant = if options.dense_output && t != t_old {
@@ -1778,6 +1798,66 @@ where
     F: FnMut(f64, &[f64]) -> Vec<f64>,
 {
     solve_ivp_impl(fun, options, None)
+}
+
+/// Integrate a model whose right-hand side can fail.
+///
+/// This has the same methods, options and numerical behavior as [`solve_ivp`].
+/// A callback error is returned unchanged, including errors during initial-step
+/// selection, numerical Jacobians, Newton iterations and DOP853 dense output.
+/// The solve stops at that evaluation: no callback retry, fallback solver, event
+/// refinement or subsequent RHS evaluation follows the error. Returning `Ok`
+/// retains the usual shape and finite-value checks of the selected method.
+///
+/// Use [`IntegrateValidationError::CallbackFailed`] to report a failure in an
+/// inner model or scientific solver. Input-validation failures remain distinct
+/// from callback failures and occur before the RHS is invoked.
+///
+/// ```
+/// use fsci_integrate::{IntegrateValidationError, SolveIvpOptions, try_solve_ivp};
+///
+/// let mut model = |_: f64, y: &[f64]| {
+///     if y[0] < 0.0 {
+///         return Err(IntegrateValidationError::CallbackFailed {
+///             message: "reaction model requires a nonnegative concentration".into(),
+///         });
+///     }
+///     Ok(vec![-y[0]])
+/// };
+/// let result = try_solve_ivp(&mut model, &SolveIvpOptions {
+///     t_span: (0.0, 1.0),
+///     y0: &[1.0],
+///     ..SolveIvpOptions::default()
+/// })?;
+/// assert!(result.success);
+/// # Ok::<(), IntegrateValidationError>(())
+/// ```
+pub fn try_solve_ivp<F>(
+    fun: &mut F,
+    options: &SolveIvpOptions<'_>,
+) -> Result<SolveIvpResult, IntegrateValidationError>
+where
+    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, IntegrateValidationError>,
+{
+    solve_ivp_impl(fun, options, None)
+}
+
+/// [`try_solve_ivp`] with the same request fingerprint and audit behavior as
+/// [`solve_ivp_with_audit`]. A model error records its reason code once.
+pub fn try_solve_ivp_with_audit<F>(
+    fun: &mut F,
+    options: &SolveIvpOptions<'_>,
+    audit_ledger: &SyncSharedAuditLedger,
+) -> Result<SolveIvpResult, IntegrateValidationError>
+where
+    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, IntegrateValidationError>,
+{
+    let fingerprint_of = || solve_ivp_fingerprint(options);
+    let audit = AuditScope::new(audit_ledger, &fingerprint_of);
+    audit.finish(
+        solve_ivp_impl(fun, options, Some(&audit)),
+        IntegrateValidationError::reason_code,
+    )
 }
 
 pub fn solve_ivp_with_audit<F>(
@@ -2658,25 +2738,27 @@ where
 
 /// `solve_ivp`; every audit event, including those of the validators it runs, is recorded
 /// under `audit`, whose fingerprint is [`solve_ivp_fingerprint`] of `options`.
-fn solve_ivp_impl<F>(
+fn solve_ivp_impl<F, R>(
     fun: &mut F,
     options: &SolveIvpOptions<'_>,
     audit: Option<&AuditScope<'_>>,
 ) -> Result<SolveIvpResult, IntegrateValidationError>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
 {
     solve_ivp_impl_with_diag(fun, options, audit, None).map(|(res, _)| res)
 }
 
-fn solve_ivp_impl_with_diag<F>(
+fn solve_ivp_impl_with_diag<F, R>(
     fun: &mut F,
     options: &SolveIvpOptions<'_>,
     audit: Option<&AuditScope<'_>>,
     hw_abort_streak: Option<usize>,
 ) -> Result<(SolveIvpResult, IvpRunDiagnostics), IntegrateValidationError>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64>,
+    F: FnMut(f64, &[f64]) -> R,
+    R: IntoRhsResult,
 {
     let (t0, tf) = options.t_span;
     let n = options.y0.len();
@@ -2772,7 +2854,7 @@ where
                 mode: resolved_options.mode,
                 tableau,
             };
-            let solver = RkSolver::new(fun, config)?;
+            let solver = RkSolver::new_impl(fun, config)?;
             solve_ivp_core_with_diag(fun, solver, &resolved_options, hw_abort_streak, audit)
         }
         SolverKind::Radau => {
@@ -2787,16 +2869,13 @@ where
                 first_step,
                 mode: resolved_options.mode,
             };
-            let solver = if let Some(jac) = resolved_options.jac_sparse.clone() {
-                crate::radau::RadauSolver::new_with_sparse_jacobian(fun, config, jac)?
-            } else {
-                crate::radau::RadauSolver::new_with_jacobian_sparsity(
-                    fun,
-                    config,
-                    resolved_options.jac.clone(),
-                    resolved_options.jac_sparsity,
-                )?
-            };
+            let solver = crate::radau::RadauSolver::new_with_jacobians(
+                fun,
+                config,
+                resolved_options.jac.clone(),
+                resolved_options.jac_sparse.clone(),
+                resolved_options.jac_sparsity,
+            )?;
             solve_ivp_core_with_diag(fun, solver, &resolved_options, None, audit)
         }
         SolverKind::Bdf => {
@@ -2811,16 +2890,13 @@ where
                 mode: resolved_options.mode,
                 max_order: 5,
             };
-            let solver = if let Some(jac) = resolved_options.jac_sparse.clone() {
-                BdfSolver::new_with_sparse_jacobian(fun, config, jac)?
-            } else {
-                BdfSolver::new_with_jacobian_sparsity(
-                    fun,
-                    config,
-                    resolved_options.jac.clone(),
-                    resolved_options.jac_sparsity,
-                )?
-            };
+            let solver = BdfSolver::new_with_jacobians(
+                fun,
+                config,
+                resolved_options.jac.clone(),
+                resolved_options.jac_sparse.clone(),
+                resolved_options.jac_sparsity,
+            )?;
             solve_ivp_core_with_diag(fun, solver, &resolved_options, None, audit)
         }
         SolverKind::Lsoda => {
@@ -2835,6 +2911,281 @@ mod tests {
     use super::*;
     use crate::JacFn;
     use fsci_runtime::AuditAction;
+
+    #[test]
+    fn try_solve_ivp_preserves_results_and_stops_at_every_callback_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pattern = crate::JacobianSparsity::from_rows(&[vec![0], vec![1]]).unwrap();
+        for method in [
+            SolverKind::Rk23,
+            SolverKind::Rk45,
+            SolverKind::Dop853,
+            SolverKind::Radau,
+            SolverKind::Bdf,
+            SolverKind::Lsoda,
+        ] {
+            for first_step in [None, Some(0.125)] {
+                // Dense and grouped Jacobians exercise different RHS call paths.
+                let patterns: &[Option<&crate::JacobianSparsity>] =
+                    if matches!(method, SolverKind::Bdf | SolverKind::Radau) {
+                        &[None, Some(&pattern)]
+                    } else {
+                        &[None]
+                    };
+                for &jac_sparsity in patterns {
+                    let event_calls = Arc::new(AtomicUsize::new(0));
+                    let event_counter = Arc::clone(&event_calls);
+                    let options = SolveIvpOptions {
+                        t_span: (0.0, 0.25),
+                        y0: &[1.0, 2.0],
+                        method,
+                        first_step,
+                        jac_sparsity,
+                        t_eval: Some(&[0.0, 0.1, 0.2, 0.25]),
+                        dense_output: true,
+                        events: Some(vec![EventSpec::new(move |t, _| {
+                            event_counter.fetch_add(1, Ordering::Relaxed);
+                            t - 0.15
+                        })]),
+                        ..SolveIvpOptions::default()
+                    };
+                    let mut ordinary_trace = Vec::new();
+                    let ordinary = solve_ivp(
+                        &mut |t, y| {
+                            ordinary_trace.push((t.to_bits(), y[0].to_bits(), y[1].to_bits()));
+                            vec![-y[0], -2.0 * y[1]]
+                        },
+                        &options,
+                    )
+                    .unwrap();
+                    assert!(ordinary.success, "{method:?}: {}", ordinary.message);
+                    let mut fallible_trace = Vec::new();
+                    let fallible = try_solve_ivp(
+                        &mut |t, y| {
+                            fallible_trace.push((t.to_bits(), y[0].to_bits(), y[1].to_bits()));
+                            Ok(vec![-y[0], -2.0 * y[1]])
+                        },
+                        &options,
+                    )
+                    .unwrap();
+                    assert_eq!(fallible, ordinary, "successful {method:?} result changed");
+                    assert_eq!(
+                        fallible_trace, ordinary_trace,
+                        "{method:?} call path changed"
+                    );
+                    assert!(
+                        ordinary_trace.len() < 256,
+                        "small fixture exceeded its work budget"
+                    );
+
+                    // Fail each actual evaluation in turn. This includes uncounted
+                    // Jacobian calls, initial-step probes, rejected trial steps,
+                    // and DOP853's three additional interpolation evaluations.
+                    for fail_at in 1..=ordinary_trace.len() {
+                        let expected = IntegrateValidationError::CallbackFailed {
+                            message: format!("inner model failed at evaluation {fail_at}"),
+                        };
+                        let mut calls = 0;
+                        let mut events_at_failure = None;
+                        let actual = try_solve_ivp(
+                            &mut |_, y| {
+                                calls += 1;
+                                assert!(calls <= fail_at, "{method:?} retried a failed callback");
+                                if calls == fail_at {
+                                    events_at_failure = Some(event_calls.load(Ordering::Relaxed));
+                                    Err(expected.clone())
+                                } else {
+                                    Ok(vec![-y[0], -2.0 * y[1]])
+                                }
+                            },
+                            &options,
+                        );
+                        assert_eq!(actual, Err(expected), "{method:?} callback {fail_at}");
+                        assert_eq!(calls, fail_at);
+                        assert_eq!(
+                            events_at_failure,
+                            Some(event_calls.load(Ordering::Relaxed)),
+                            "{method:?} evaluated an event after the RHS failed",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn try_solve_ivp_lsoda_stiff_jacobians_stop_at_callback_errors() {
+        for bandwidth in [None, Some(0)] {
+            let options = SolveIvpOptions {
+                t_span: (0.0, 0.2),
+                y0: &[1.0, 1.0],
+                method: SolverKind::Lsoda,
+                lband: bandwidth,
+                uband: bandwidth,
+                ..SolveIvpOptions::default()
+            };
+            let mut baseline_calls = 0;
+            let baseline = try_solve_ivp(
+                &mut |_, y| {
+                    baseline_calls += 1;
+                    Ok(vec![-1000.0 * y[0], -y[1]])
+                },
+                &options,
+            )
+            .unwrap();
+            assert!(baseline.success, "{}", baseline.message);
+            assert!(baseline.njev > 0, "fixture must enter LSODA's stiff method");
+            assert!(
+                baseline_calls < 256,
+                "small fixture exceeded its work budget"
+            );
+            for fail_at in 1..=baseline_calls {
+                let expected = IntegrateValidationError::CallbackFailed {
+                    message: format!("stiff model failed at evaluation {fail_at}"),
+                };
+                let mut calls = 0;
+                let result = try_solve_ivp(
+                    &mut |_, y| {
+                        calls += 1;
+                        assert!(calls <= fail_at, "LSODA retried a failed callback");
+                        if calls == fail_at {
+                            Err(expected.clone())
+                        } else {
+                            Ok(vec![-1000.0 * y[0], -y[1]])
+                        }
+                    },
+                    &options,
+                );
+                assert_eq!(
+                    result,
+                    Err(expected),
+                    "bandwidth {bandwidth:?}, call {fail_at}"
+                );
+                assert_eq!(calls, fail_at);
+            }
+        }
+    }
+
+    #[test]
+    fn try_solve_ivp_validation_and_audit_preserve_error_identity() {
+        for method in [
+            SolverKind::Rk23,
+            SolverKind::Rk45,
+            SolverKind::Dop853,
+            SolverKind::Radau,
+            SolverKind::Bdf,
+            SolverKind::Lsoda,
+        ] {
+            let options = SolveIvpOptions {
+                t_span: (0.0, 0.25),
+                y0: &[1.0],
+                method,
+                first_step: Some(0.125),
+                ..SolveIvpOptions::default()
+            };
+            let rejected = SolveIvpOptions {
+                first_step: Some(0.0),
+                ..options.clone()
+            };
+            assert_eq!(
+                try_solve_ivp(
+                    &mut |_, _| panic!("invalid inputs must precede the RHS"),
+                    &rejected
+                ),
+                Err(IntegrateValidationError::FirstStepMustBePositive),
+            );
+
+            // Existing errors survive both initialization and subsequent calls.
+            for fail_at in [1, 2] {
+                let expected = IntegrateValidationError::ResourceExhausted {
+                    message: "inner solver exhausted its finite work budget".into(),
+                };
+                let audit = crate::sync_audit_ledger();
+                let mut calls = 0;
+                let actual = try_solve_ivp_with_audit(
+                    &mut |_, y| {
+                        calls += 1;
+                        if calls == fail_at {
+                            Err(expected.clone())
+                        } else {
+                            Ok(vec![-y[0]])
+                        }
+                    },
+                    &options,
+                    &audit,
+                );
+                assert_eq!(actual, Err(expected));
+                assert_eq!(calls, fail_at);
+                let ledger = audit.lock().unwrap();
+                assert_eq!(ledger.len(), 1, "{method:?} duplicated the failure audit");
+                assert_eq!(
+                    ledger.entries()[0].input_fingerprint,
+                    solve_ivp_fingerprint(&options)
+                );
+                assert!(matches!(
+                    &ledger.entries()[0].action,
+                    AuditAction::FailClosed { reason } if reason == "resource_exhausted"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn try_solve_ivp_dop853_dense_output_returns_callback_errors() {
+        let options = SolveIvpOptions {
+            t_span: (0.0, 0.25),
+            y0: &[1.0],
+            method: SolverKind::Dop853,
+            first_step: Some(0.25),
+            dense_output: true,
+            ..SolveIvpOptions::default()
+        };
+        let expected = IntegrateValidationError::CallbackFailed {
+            message: "dense interpolation model failed".into(),
+        };
+        let mut calls = 0;
+        let audit = crate::sync_audit_ledger();
+        let result = try_solve_ivp_with_audit(
+            &mut |_, _| {
+                calls += 1;
+                if calls == 14 {
+                    Err(expected.clone())
+                } else {
+                    Ok(vec![1.0])
+                }
+            },
+            &options,
+            &audit,
+        );
+        assert_eq!(calls, 14, "expected the first dense-output stage");
+        assert_eq!(result, Err(expected));
+        let ledger = audit.lock().unwrap();
+        assert_eq!(ledger.len(), 1);
+        assert!(matches!(
+            &ledger.entries()[0].action,
+            AuditAction::FailClosed { reason } if reason == "rhs_callback_failed"
+        ));
+
+        // The same path used to swallow malformed infallible callback outputs,
+        // returning a generic failed solve instead of its actionable shape error.
+        let mut calls = 0;
+        let result = solve_ivp(
+            &mut |_, _| {
+                calls += 1;
+                if calls == 14 { Vec::new() } else { vec![1.0] }
+            },
+            &options,
+        );
+        assert_eq!(calls, 14);
+        assert_eq!(
+            result,
+            Err(IntegrateValidationError::RhsWrongShape {
+                expected: 1,
+                actual: 0
+            }),
+        );
+    }
 
     #[test]
     fn captured_jacobian_identity_and_lifetime() {

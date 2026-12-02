@@ -22,9 +22,9 @@
 //! and the `RADAU_HELD_STEP_HITS` / `RADAU_POST_STEP_JAC_REFRESH_HITS` counters for them.
 
 use crate::bdf::{check_sparse_jacobian_cap, evaluate_sparse_jacobian};
-use crate::solver::{OdeSolverState, StepFailure, StepOutcome};
+use crate::solver::{IntoRhsResult, OdeSolverState, StepFailure, StepOutcome};
 use crate::step_size::{
-    InitialStepRequest, JacobianSparsity, num_jac, num_jac_sparse, select_initial_step,
+    InitialStepRequest, JacobianSparsity, num_jac, num_jac_sparse, select_initial_step_impl,
 };
 use crate::validation::{
     ToleranceValue, evaluate_jacobian, validate_first_step, validate_max_step, validate_rhs_shape,
@@ -743,7 +743,7 @@ impl<'a> RadauSolver<'a> {
         Self::new_with_jacobians(fun, config, None, Some(jac_callback), None)
     }
 
-    fn new_with_jacobians<F>(
+    pub(crate) fn new_with_jacobians<F, R>(
         fun: &mut F,
         config: RadauSolverConfig<'_>,
         jac_callback: Option<crate::DenseJacobian<'a>>,
@@ -751,7 +751,8 @@ impl<'a> RadauSolver<'a> {
         jac_sparsity: Option<&JacobianSparsity>,
     ) -> Result<Self, crate::IntegrateValidationError>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = config.y0.len();
         crate::validation::check_hardened_integrate_cap(n, config.max_step, config.mode, None)?;
@@ -791,7 +792,7 @@ impl<'a> RadauSolver<'a> {
         // SciPy's order: f0 = fun(t0, y0), then select_initial_step(..., order = 3), whose
         // probe evaluation counts toward nfev.
         let y0 = config.y0.to_vec();
-        let f0 = fun(config.t0, &y0);
+        let f0 = fun(config.t0, &y0).into_rhs_result()?;
         validate_rhs_shape(f0.len(), n)?;
         if config.mode == RuntimeMode::Hardened && !f0.iter().all(|value| value.is_finite()) {
             return Err(crate::IntegrateValidationError::NonFiniteF0);
@@ -817,7 +818,7 @@ impl<'a> RadauSolver<'a> {
                     nfev += 1;
                     fun(t, y)
                 };
-                select_initial_step(&mut counted, &request)?
+                select_initial_step_impl(&mut counted, &request)?
             }
         };
 
@@ -940,6 +941,14 @@ impl<'a> RadauSolver<'a> {
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
+        self.step_with_impl(fun)
+    }
+
+    pub(crate) fn step_with_impl<F, R>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
+    where
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
+    {
         if self.state != OdeSolverState::Running {
             return Err(StepFailure::RuntimeError(
                 "Attempt to step on a finished or failed solver.",
@@ -964,7 +973,7 @@ impl<'a> RadauSolver<'a> {
     }
 
     /// A fresh Jacobian at `(t, y)` with `f = fun(t, y)` (SciPy's `jac_wrapped`).
-    fn refresh_jacobian<F>(
+    fn refresh_jacobian<F, R>(
         &mut self,
         fun: &mut F,
         t: f64,
@@ -972,7 +981,8 @@ impl<'a> RadauSolver<'a> {
         f: &[f64],
     ) -> Result<(), StepFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         self.njev += 1;
         self.jac = if let Some(callback) = self.jac_sparse_callback.as_ref() {
@@ -1002,9 +1012,10 @@ impl<'a> RadauSolver<'a> {
 
     /// SciPy's `Radau._step_impl`.
     #[allow(clippy::needless_range_loop)]
-    fn radau_step<F>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
+    fn radau_step<F, R>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         let t = self.t;
@@ -1119,7 +1130,9 @@ impl<'a> RadauSolver<'a> {
             let safety = newton_safety(n_iter);
             if rejected && error_norm > 1.0 && error_ok {
                 let y_err: Vec<f64> = (0..n).map(|j| y[j] + error[j]).collect();
-                let f_err = fun(t, &y_err);
+                let f_err = fun(t, &y_err)
+                    .into_rhs_result()
+                    .map_err(StepFailure::InvalidRhs)?;
                 self.nfev += 1;
                 crate::solver::validate_step_rhs(&f_err, n)?;
                 let factors = self.factors.as_ref().expect("factors built above");
@@ -1155,7 +1168,9 @@ impl<'a> RadauSolver<'a> {
             self.factors = None;
         }
 
-        let f_new = fun(t_new, &y_new);
+        let f_new = fun(t_new, &y_new)
+            .into_rhs_result()
+            .map_err(StepFailure::InvalidRhs)?;
         self.nfev += 1;
         crate::solver::validate_step_rhs(&f_new, n)?;
         if recompute_jac {
@@ -1201,7 +1216,7 @@ impl<'a> RadauSolver<'a> {
     /// SciPy's `solve_collocation_system`: simplified Newton in `W = T⁻¹Z` from the start
     /// `z0`. Returns `(converged, iterations, Z, last contraction rate)`.
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-    fn solve_collocation<F>(
+    fn solve_collocation<F, R>(
         &mut self,
         fun: &mut F,
         t: f64,
@@ -1212,7 +1227,8 @@ impl<'a> RadauSolver<'a> {
         tol: f64,
     ) -> Result<(bool, usize, [Vec<f64>; 3], Option<f64>), StepFailure>
     where
-        F: FnMut(f64, &[f64]) -> Vec<f64>,
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         let n = self.n;
         let factors = self.factors.as_ref().expect("factors built before Newton");
@@ -1269,7 +1285,9 @@ impl<'a> RadauSolver<'a> {
                 for j in 0..n {
                     yi[j] = y[j] + z[i][j];
                 }
-                let fi = fun(t + ch[i], &yi);
+                let fi = fun(t + ch[i], &yi)
+                    .into_rhs_result()
+                    .map_err(StepFailure::InvalidRhs)?;
                 self.nfev += 1;
                 crate::solver::validate_step_rhs(&fi, n)?;
                 finite &= fi.iter().all(|v| v.is_finite());

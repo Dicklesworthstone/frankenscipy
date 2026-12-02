@@ -3,6 +3,7 @@
 use fsci_runtime::RuntimeMode;
 use fsci_sparse::{CscMatrix, Shape2D};
 
+use crate::solver::IntoRhsResult;
 use crate::validation::validate_rhs_shape;
 use crate::{IntegrateValidationError, ToleranceValue};
 
@@ -261,6 +262,17 @@ pub fn select_initial_step<F>(
 where
     F: FnMut(f64, &[f64]) -> Vec<f64> + ?Sized,
 {
+    select_initial_step_impl(fun, request)
+}
+
+pub(crate) fn select_initial_step_impl<F, R>(
+    fun: &mut F,
+    request: &InitialStepRequest<'_>,
+) -> Result<f64, IntegrateValidationError>
+where
+    F: FnMut(f64, &[f64]) -> R + ?Sized,
+    R: IntoRhsResult,
+{
     let n = request.y0.len();
     validate_rhs_shape(request.f0.len(), n)?;
 
@@ -320,7 +332,7 @@ where
         .collect();
 
     // Evaluate f1 = fun(t0 + h0 * direction, y1)
-    let f1 = fun(request.t0 + h0 * request.direction, &y1);
+    let f1 = fun(request.t0 + h0 * request.direction, &y1).into_rhs_result()?;
     validate_rhs_shape(f1.len(), n)?;
     if request.mode == RuntimeMode::Hardened && !f1.iter().all(|v| v.is_finite()) {
         return Err(IntegrateValidationError::NonFiniteF0);
@@ -420,7 +432,7 @@ fn eps_powers() -> (f64, f64, f64, f64) {
 /// `nfev` (SciPy's `fun_vectorized` bypasses its counter).
 // Column-indexed arithmetic over several parallel per-column arrays, as in SciPy.
 #[allow(clippy::needless_range_loop)]
-pub(crate) fn num_jac<F>(
+pub(crate) fn num_jac<F, R>(
     fun: &mut F,
     t: f64,
     y: &[f64],
@@ -430,7 +442,8 @@ pub(crate) fn num_jac<F>(
     sparsity: Option<&JacobianSparsity>,
 ) -> Result<nalgebra::DMatrix<f64>, IntegrateValidationError>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64> + ?Sized,
+    F: FnMut(f64, &[f64]) -> R + ?Sized,
+    R: IntoRhsResult,
 {
     let n = y.len();
     let (mut fac, y_scale, mut h) = num_jac_steps(y, f, threshold, factor, sparsity)?;
@@ -462,7 +475,7 @@ where
         if !hj.is_finite() || !yj.iter().all(|value| value.is_finite()) {
             return Err(IntegrateValidationError::NonFiniteJacobian);
         }
-        let f_new = fun(t, &yj);
+        let f_new = fun(t, &yj).into_rhs_result()?;
         validate_rhs_shape(f_new.len(), n)?;
         if !f_new.iter().all(|value| value.is_finite()) {
             return Err(IntegrateValidationError::NonFiniteJacobian);
@@ -522,7 +535,7 @@ where
 /// The sparse counterpart of `num_jac`: never materializes an n-by-n buffer.
 /// It shares perturbation sizing, coloring and cancellation retries with Radau's
 /// numerical Jacobian path, but retains only the declared structural entries.
-pub(crate) fn num_jac_sparse<F>(
+pub(crate) fn num_jac_sparse<F, R>(
     fun: &mut F,
     t: f64,
     y: &[f64],
@@ -532,7 +545,8 @@ pub(crate) fn num_jac_sparse<F>(
     sparsity: &JacobianSparsity,
 ) -> Result<CscMatrix, IntegrateValidationError>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64> + ?Sized,
+    F: FnMut(f64, &[f64]) -> R + ?Sized,
+    R: IntoRhsResult,
 {
     let (mut fac, y_scale, mut h) = num_jac_steps(y, f, threshold, factor, Some(sparsity))?;
     let jac = grouped_num_jac(fun, t, y, f, &mut h, &mut fac, &y_scale, sparsity)?;
@@ -588,7 +602,7 @@ fn num_jac_steps(
 
 /// Sparse finite differences with SciPy's adaptive per-column perturbations. Columns
 /// in one color never affect the same output row, including during retry evaluation.
-fn grouped_num_jac<F>(
+fn grouped_num_jac<F, R>(
     fun: &mut F,
     t: f64,
     y: &[f64],
@@ -599,7 +613,8 @@ fn grouped_num_jac<F>(
     pattern: &JacobianSparsity,
 ) -> Result<CscMatrix, IntegrateValidationError>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64> + ?Sized,
+    F: FnMut(f64, &[f64]) -> R + ?Sized,
+    R: IntoRhsResult,
 {
     let n = y.len();
     let (diff_reject, diff_small, diff_big, _) = eps_powers();
@@ -621,7 +636,7 @@ where
         if !perturbed.iter().all(|value| value.is_finite()) {
             return Err(IntegrateValidationError::NonFiniteJacobian);
         }
-        let f_new = fun(t, &perturbed);
+        let f_new = fun(t, &perturbed).into_rhs_result()?;
         validate_rhs_shape(f_new.len(), n)?;
         if !f_new.iter().all(|value| value.is_finite()) {
             return Err(IntegrateValidationError::NonFiniteJacobian);
@@ -658,7 +673,7 @@ where
             if !perturbed.iter().all(|value| value.is_finite()) {
                 return Err(IntegrateValidationError::NonFiniteJacobian);
             }
-            let f_retry = fun(t, &perturbed);
+            let f_retry = fun(t, &perturbed).into_rhs_result()?;
             validate_rhs_shape(f_retry.len(), n)?;
             if !f_retry.iter().all(|value| value.is_finite()) {
                 return Err(IntegrateValidationError::NonFiniteJacobian);

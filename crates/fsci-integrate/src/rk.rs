@@ -12,6 +12,7 @@
 
 use fsci_runtime::RuntimeMode;
 
+use crate::solver::IntoRhsResult;
 use crate::solver::{OdeSolver, OdeSolverState, StepFailure, StepOutcome};
 use crate::step_size::{InitialStepRequest, kth_root};
 use crate::validation::{ToleranceValue, validate_rhs_shape, validate_tol};
@@ -584,7 +585,7 @@ static DOP853_D: [[f64; 16]; 4] = [
 // undertaken for a lint, and would need its own A/B to land. Silenced here, in
 // place, scoped to this function.
 #[allow(clippy::too_many_arguments)]
-fn rk_step<F>(
+fn rk_step<F, R>(
     fun: &mut F,
     t: f64,
     y: &[f64],
@@ -598,7 +599,8 @@ fn rk_step<F>(
     y_stage: &mut [f64],
 ) -> Result<(), StepFailure>
 where
-    F: FnMut(f64, &[f64]) -> Vec<f64> + ?Sized,
+    F: FnMut(f64, &[f64]) -> R + ?Sized,
+    R: IntoRhsResult,
 {
     let n = y.len();
     validate_stage_rhs_shape(f.len(), n)?;
@@ -623,7 +625,9 @@ where
         for i in 0..n {
             y_stage[i] = y[i] + h * dy[i];
         }
-        let stage = fun(t + c_s * h, y_stage);
+        let stage = fun(t + c_s * h, y_stage)
+            .into_rhs_result()
+            .map_err(StepFailure::InvalidRhs)?;
         validate_stage_rhs_shape(stage.len(), n)?;
         k[s].copy_from_slice(&stage);
     }
@@ -645,7 +649,9 @@ where
     } else {
         // br-szq1n.1: not FSAL (DOP853) -- evaluate the derivative at the new
         // point, exactly as SciPy's rk_step does (`K[-1] = fun(t + h, y_new)`).
-        let derivative = fun(t + h, y_new);
+        let derivative = fun(t + h, y_new)
+            .into_rhs_result()
+            .map_err(StepFailure::InvalidRhs)?;
         validate_stage_rhs_shape(derivative.len(), n)?;
         f_new.copy_from_slice(&derivative);
     }
@@ -835,6 +841,17 @@ impl RkSolver {
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
     {
+        Self::new_impl(fun, config)
+    }
+
+    pub(crate) fn new_impl<F, R>(
+        fun: &mut F,
+        config: RkSolverConfig<'_>,
+    ) -> Result<Self, IntegrateValidationError>
+    where
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
+    {
         let n = config.y0.len();
         crate::validation::check_hardened_integrate_cap(n, config.max_step, config.mode, None)?;
 
@@ -865,7 +882,7 @@ impl RkSolver {
         };
 
         // Evaluate f0
-        let f0 = fun(config.t0, config.y0);
+        let f0 = fun(config.t0, config.y0).into_rhs_result()?;
         validate_rhs_shape(f0.len(), n)?;
         validate_hardened_initial_rhs(config.mode, &f0)?;
         let mut nfev = 1;
@@ -891,7 +908,7 @@ impl RkSolver {
                 nfev += 1;
                 fun(t, y)
             };
-            select_initial_step(&mut counted, &step_request)?
+            crate::step_size::select_initial_step_impl(&mut counted, &step_request)?
         };
 
         let error_root = (config.tableau.error_estimator_order + 1).min(64) as u32;
@@ -1271,6 +1288,14 @@ impl RkSolver {
     where
         F: FnMut(f64, &[f64]) -> Vec<f64> + ?Sized,
     {
+        self.prepare_dense_output_impl(fun)
+    }
+
+    pub(crate) fn prepare_dense_output_impl<F, R>(&mut self, fun: &mut F) -> Result<(), StepFailure>
+    where
+        F: FnMut(f64, &[f64]) -> R + ?Sized,
+        R: IntoRhsResult,
+    {
         if !std::ptr::eq(self.tableau, &DOP853_TABLEAU) || self.dop853_dense.is_some() {
             return Ok(());
         }
@@ -1292,7 +1317,9 @@ impl RkSolver {
                     y_old[i] + dot * h
                 })
                 .collect();
-            let stage = fun(t_old + c * h, &y_stage);
+            let stage = fun(t_old + c * h, &y_stage)
+                .into_rhs_result()
+                .map_err(StepFailure::InvalidRhs)?;
             self.nfev += 1;
             validate_stage_rhs_shape(stage.len(), n)?;
             k_ext.push(stage);
@@ -1342,6 +1369,14 @@ impl RkSolver {
     pub fn step_with<F>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
     where
         F: FnMut(f64, &[f64]) -> Vec<f64>,
+    {
+        self.step_with_impl(fun)
+    }
+
+    pub(crate) fn step_with_impl<F, R>(&mut self, fun: &mut F) -> Result<StepOutcome, StepFailure>
+    where
+        F: FnMut(f64, &[f64]) -> R,
+        R: IntoRhsResult,
     {
         if self.state != OdeSolverState::Running {
             return Err(StepFailure::RuntimeError(
