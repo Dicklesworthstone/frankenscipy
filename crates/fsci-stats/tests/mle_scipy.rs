@@ -276,20 +276,23 @@ if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
     assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
 
 def accurate_fit(fun, start, args=(), disp=0):
-    parameters, objective, iterations, calls, warning = optimize.fmin(
-        fun, start, args=args, disp=disp, xtol=1e-12, ftol=1e-10,
-        maxiter=2000, maxfun=8000, full_output=True)
-    assert warning == 0 and np.isfinite(objective), 'oracle optimizer failed'
-    return parameters
+    assert len(start) == 1, 'only concentration is free'
+    # The likelihood is unimodal, so bracket its entire legal shape interval.
+    # Interval convergence remains reliable when cancellation in SciPy's PDF
+    # makes a tight absolute simplex function tolerance unattainable near c=1.
+    fitted = optimize.minimize_scalar(
+        lambda c: fun([c], *args), method='bounded',
+        bounds=(np.nextafter(0.0, 1.0), np.nextafter(1.0, 0.0)),
+        options={'xatol': 1e-12, 'maxiter': 2000})
+    assert fitted.success and np.isfinite(fitted.fun), fitted.message
+    return np.array([fitted.x])
 
 for index, c in enumerate([0.2, 0.5, 0.9, 0.99]):
     for seed in range(3):
         data = stats.wrapcauchy.rvs(
             c, size=2000, random_state=np.random.default_rng(20261201 + 3*index + seed))
-        fits = [stats.wrapcauchy.fit(
-            data, start, floc=0.0, fscale=1.0, optimizer=accurate_fit)
-            for start in [0.1, 0.5, 0.9]]
-        fitted = min(fits, key=lambda p: -stats.wrapcauchy.logpdf(data, *p).sum())
+        fitted = stats.wrapcauchy.fit(
+            data, 0.5, floc=0.0, fscale=1.0, optimizer=accurate_fit)
         assert fitted[1:] == (0.0, 1.0)
         nll = -stats.wrapcauchy.logpdf(data, *fitted).sum()
         assert np.isfinite(nll)
