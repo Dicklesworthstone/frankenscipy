@@ -183,7 +183,9 @@ pub struct MmMatrix {
 /// their stored triangle expanded to both off-diagonal positions, so scattering
 /// `(row_indices, col_indices, values)` with `+=` reproduces [`mmread`]'s dense
 /// `data` exactly. Duplicate coordinates are preserved (COO semantics; they sum
-/// on the dense scatter, matching `mmread`).
+/// on the dense scatter, matching `mmread`). Complex inputs additionally retain
+/// both components in `complex_values`; `values` contains their real parts,
+/// following the same convention as [`MmMatrix`].
 #[derive(Debug, Clone)]
 pub struct MmSparse {
     pub rows: usize,
@@ -191,6 +193,9 @@ pub struct MmSparse {
     pub row_indices: Vec<usize>,
     pub col_indices: Vec<usize>,
     pub values: Vec<f64>,
+    /// Complex COO values in the same order as the coordinate vectors.
+    /// Present for complex input even when every imaginary component is zero.
+    pub complex_values: Option<Vec<(f64, f64)>>,
     pub info: MmInfo,
 }
 
@@ -595,12 +600,42 @@ fn mmread_audited(
                             "array format has more than the declared {dense_len} values"
                         )));
                     }
-                    let value = trimmed
-                        .parse()
-                        .map_err(|e| IoError::InvalidFormat(format!("bad value: {e}")))?;
+                    let (value, imaginary) = if info.field == MmField::Complex {
+                        let mut fields = trimmed.split_whitespace();
+                        let real = fields
+                            .next()
+                            .ok_or_else(|| {
+                                IoError::InvalidFormat("array entry missing value".to_string())
+                            })?
+                            .parse()
+                            .map_err(|e| IoError::InvalidFormat(format!("bad value: {e}")))?;
+                        let imaginary = fields
+                            .next()
+                            .ok_or_else(|| {
+                                IoError::InvalidFormat(
+                                    "complex array entry missing imaginary value".to_string(),
+                                )
+                            })?
+                            .parse()
+                            .map_err(|e| {
+                                IoError::InvalidFormat(format!("bad imaginary value: {e}"))
+                            })?;
+                        (real, imaginary)
+                    } else {
+                        (
+                            trimmed
+                                .parse()
+                                .map_err(|e| IoError::InvalidFormat(format!("bad value: {e}")))?,
+                            0.0,
+                        )
+                    };
                     let row = values_seen % rows;
                     let col = values_seen / rows;
-                    data[row * cols + col] = value;
+                    let index = row * cols + col;
+                    data[index] = value;
+                    if let Some(values) = &mut complex_data {
+                        values[index] = (value, imaginary);
+                    }
                     values_seen += 1;
                 }
                 if values_seen != dense_len {
@@ -613,7 +648,7 @@ fn mmread_audited(
                     rows,
                     cols,
                     data,
-                    complex_data: None,
+                    complex_data,
                     info,
                 });
             }
@@ -728,11 +763,6 @@ pub fn mmread_sparse(content: &str) -> Result<MmSparse, IoError> {
     let mut lines = content.lines();
     let info = parse_mm_info(&mut lines)?;
 
-    if info.field == MmField::Complex {
-        return Err(IoError::UnsupportedFeature(
-            "Matrix Market complex field is not supported".to_string(),
-        ));
-    }
     if info.format != MmFormat::Coordinate {
         return Err(IoError::UnsupportedFeature(
             "mmread_sparse requires coordinate (sparse) format; use mmread for array format"
@@ -755,8 +785,12 @@ pub fn mmread_sparse(content: &str) -> Result<MmSparse, IoError> {
     let rows = info.rows;
     let cols = info.cols;
     // Off-diagonal entries of the symmetric families expand to two triplets.
+    // Bound the allocation hint by the supplied text, so a truncated file with
+    // an enormous declared nnz cannot allocate before the count check rejects it.
+    // Valid coordinate records require more than two bytes each.
     let cap = info
         .nnz
+        .min(content.len() / 2)
         .saturating_mul(if info.symmetry == MmSymmetry::General {
             1
         } else {
@@ -765,12 +799,20 @@ pub fn mmread_sparse(content: &str) -> Result<MmSparse, IoError> {
     let mut row_indices: Vec<usize> = Vec::with_capacity(cap);
     let mut col_indices: Vec<usize> = Vec::with_capacity(cap);
     let mut values: Vec<f64> = Vec::with_capacity(cap);
+    let mut complex_values =
+        (info.field == MmField::Complex).then(|| Vec::with_capacity(cap));
     let mut seen_nnz = 0usize;
 
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('%') {
             continue;
+        }
+        if seen_nnz >= info.nnz {
+            return Err(IoError::InvalidFormat(format!(
+                "coordinate format has more than the declared {} entries",
+                info.nnz
+            )));
         }
         let mut fields = trimmed.split_whitespace();
         let (Some(f_row), Some(f_col)) = (fields.next(), fields.next()) else {
@@ -805,6 +847,19 @@ pub fn mmread_sparse(content: &str) -> Result<MmSparse, IoError> {
                 "coordinate entry missing value for non-pattern field".to_string(),
             ));
         };
+        let imaginary: f64 = if info.field == MmField::Complex {
+            fields
+                .next()
+                .ok_or_else(|| {
+                    IoError::InvalidFormat(
+                        "complex coordinate entry missing imaginary value".to_string(),
+                    )
+                })?
+                .parse()
+                .map_err(|e| IoError::InvalidFormat(format!("bad imaginary value: {e}")))?
+        } else {
+            0.0
+        };
 
         if r >= rows || c >= cols {
             return Err(IoError::InvalidFormat(format!(
@@ -812,36 +867,39 @@ pub fn mmread_sparse(content: &str) -> Result<MmSparse, IoError> {
             )));
         }
 
+        let mut push_entry = |row, col, real, imag| {
+            row_indices.push(row);
+            col_indices.push(col);
+            values.push(real);
+            if let Some(values) = &mut complex_values {
+                values.push((real, imag));
+            }
+        };
         match info.symmetry {
             MmSymmetry::General => {
-                row_indices.push(r);
-                col_indices.push(c);
-                values.push(v);
+                push_entry(r, c, v, imaginary);
             }
             MmSymmetry::Symmetric | MmSymmetry::Hermitian => {
-                row_indices.push(r);
-                col_indices.push(c);
-                values.push(v);
+                push_entry(r, c, v, imaginary);
                 if r != c {
-                    row_indices.push(c);
-                    col_indices.push(r);
-                    values.push(v);
+                    let mirrored_imaginary = if info.symmetry == MmSymmetry::Hermitian {
+                        -imaginary
+                    } else {
+                        imaginary
+                    };
+                    push_entry(c, r, v, mirrored_imaginary);
                 }
             }
             MmSymmetry::SkewSymmetric => {
                 if r == c {
-                    if v != 0.0 {
+                    if v != 0.0 || imaginary != 0.0 {
                         return Err(IoError::InvalidFormat(
                             "skew-symmetric diagonal entries must be zero".to_string(),
                         ));
                     }
                 } else {
-                    row_indices.push(r);
-                    col_indices.push(c);
-                    values.push(v);
-                    row_indices.push(c);
-                    col_indices.push(r);
-                    values.push(-v);
+                    push_entry(r, c, v, imaginary);
+                    push_entry(c, r, -v, -imaginary);
                 }
             }
         }
@@ -861,6 +919,7 @@ pub fn mmread_sparse(content: &str) -> Result<MmSparse, IoError> {
         row_indices,
         col_indices,
         values,
+        complex_values,
         info,
     })
 }
@@ -9164,6 +9223,300 @@ mod tests {
         )
         .expect("63-character field names");
         assert_eq!(load_default(&long_ok).get("s"), Some(&long[0].1));
+    }
+
+    #[test]
+    fn mmread_complex_general_array_roundtrips_all_components() {
+        let cases: [(usize, usize, Vec<(f64, f64)>); 3] = [
+            (
+                2,
+                3,
+                vec![
+                    (-0.0, -0.0),
+                    (1.25, -2.5),
+                    (f64::from_bits(1), -f64::MIN_POSITIVE),
+                    (-3.0, 4.0),
+                    (1.0e300, -1.0e-300),
+                    (0.0, 7.0),
+                ],
+            ),
+            (0, 3, Vec::new()),
+            (3, 0, Vec::new()),
+        ];
+        for (rows, cols, expected) in cases {
+            let text = mmwrite_complex(rows, cols, &expected).expect("complex array writer");
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                let matrix = mmread_with_mode(&text, mode, None).expect("complex array reader");
+                assert_eq!((matrix.rows, matrix.cols), (rows, cols));
+                assert_eq!(matrix.info.field, MmField::Complex);
+                let complex = matrix.complex_data.expect("retain the complex field");
+                assert_eq!(complex.len(), expected.len());
+                for ((&(real, imag), &(want_real, want_imag)), &plain) in
+                    complex.iter().zip(&expected).zip(&matrix.data)
+                {
+                    assert_eq!(real.to_bits(), want_real.to_bits());
+                    assert_eq!(imag.to_bits(), want_imag.to_bits());
+                    assert_eq!(plain.to_bits(), want_real.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mmread_sparse_complex_reconstructs_symmetry_and_duplicates() {
+        let cases = [
+            (
+                "%%MatrixMarket matrix coordinate complex general\n\
+                 2 3 3\n1 3 1 2\n1 3 -0.5 0.25\n2 1 -3 -4\n",
+                3,
+                vec![
+                    (0.0, 0.0), (0.0, 0.0), (0.5, 2.25),
+                    (-3.0, -4.0), (0.0, 0.0), (0.0, 0.0),
+                ],
+            ),
+            (
+                "%%MatrixMarket matrix coordinate complex hermitian\n\
+                 3 3 3\n1 1 3 0\n2 1 1 -2\n3 2 0 5\n",
+                5,
+                vec![
+                    (3.0, 0.0), (1.0, 2.0), (0.0, 0.0),
+                    (1.0, -2.0), (0.0, 0.0), (0.0, -5.0),
+                    (0.0, 0.0), (0.0, 5.0), (0.0, 0.0),
+                ],
+            ),
+            (
+                "%%MatrixMarket matrix coordinate complex symmetric\n\
+                 2 2 2\n1 1 1 2\n2 1 -3 4\n",
+                3,
+                vec![(1.0, 2.0), (-3.0, 4.0), (-3.0, 4.0), (0.0, 0.0)],
+            ),
+            (
+                "%%MatrixMarket matrix coordinate complex skew-symmetric\n\
+                 2 2 1\n2 1 1 2\n",
+                2,
+                vec![(0.0, 0.0), (-1.0, -2.0), (1.0, 2.0), (0.0, 0.0)],
+            ),
+            (
+                "%%MatrixMarket matrix coordinate complex general\n2 2 0\n",
+                0,
+                vec![(0.0, 0.0); 4],
+            ),
+        ];
+        for (text, expected_nnz, expected) in cases {
+            let sparse = mmread_sparse(text).expect("complex COO reader");
+            let complex = sparse.complex_values.as_ref().expect("complex COO values");
+            assert_eq!(complex.len(), expected_nnz);
+            assert_eq!(sparse.values.len(), complex.len());
+            assert_eq!(sparse.row_indices.len(), complex.len());
+            assert_eq!(sparse.col_indices.len(), complex.len());
+            let mut scattered = vec![(0.0, 0.0); sparse.rows * sparse.cols];
+            for (i, &(real, imag)) in complex.iter().enumerate() {
+                assert_eq!(sparse.values[i], real);
+                let position = sparse.row_indices[i] * sparse.cols + sparse.col_indices[i];
+                scattered[position].0 += real;
+                scattered[position].1 += imag;
+            }
+            assert_eq!(scattered, expected);
+            assert_eq!(mmread(text).unwrap().complex_data, Some(expected));
+        }
+        let real = mmread_sparse(
+            "%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 2\n",
+        )
+        .unwrap();
+        assert_eq!(real.values, vec![2.0]);
+        assert!(real.complex_values.is_none());
+    }
+
+    #[test]
+    fn mmread_sparse_complex_keeps_large_shapes_sparse_and_checks_records() {
+        let text = "%%MatrixMarket matrix coordinate complex general\n\
+                    1000000000 1000000000 1\n1000000000 1 -3 4\n";
+        let sparse = mmread_sparse(text).expect("one nonzero needs no dense allocation");
+        assert_eq!((sparse.rows, sparse.cols), (1_000_000_000, 1_000_000_000));
+        assert_eq!(sparse.row_indices, vec![999_999_999]);
+        assert_eq!(sparse.col_indices, vec![0]);
+        assert_eq!(sparse.complex_values, Some(vec![(-3.0, 4.0)]));
+        assert!(mmread(text).is_err());
+
+        let enormous_count = format!(
+            "%%MatrixMarket matrix coordinate complex general\n1 1 {}\n1 1 2 3\n",
+            usize::MAX
+        );
+        assert!(mmread_sparse(&enormous_count).is_err());
+        for invalid in [
+            "%%MatrixMarket matrix coordinate complex general\n1 1 1\n1 1 2\n",
+            "%%MatrixMarket matrix coordinate complex general\n1 1 1\n1 1 2 nope\n",
+            "%%MatrixMarket matrix coordinate complex general\n1 1 2\n1 1 2 3\n",
+            "%%MatrixMarket matrix coordinate complex general\n1 1 0\n1 1 2 3\n",
+            "%%MatrixMarket matrix coordinate complex general\n1 1 1\n0 1 2 3\n",
+            "%%MatrixMarket matrix coordinate complex general\n1 1 1\n1 2 2 3\n",
+            "%%MatrixMarket matrix coordinate complex skew-symmetric\n1 1 1\n1 1 0 3\n",
+            "%%MatrixMarket matrix array complex general\n1 1\n2 3\n",
+        ] {
+            assert!(mmread_sparse(invalid).is_err(), "{invalid}");
+        }
+        for invalid in [
+            "%%MatrixMarket matrix array complex general\n1 1\n2\n",
+            "%%MatrixMarket matrix array complex general\n1 1\n2 nope\n",
+            "%%MatrixMarket matrix array complex general\n1 2\n2 3\n",
+            "%%MatrixMarket matrix array complex general\n1 1\n2 3\n4 5\n",
+        ] {
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                assert!(mmread_with_mode(invalid, mode, None).is_err(), "{invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn mmread_complex_matches_pinned_scipy_roundtrips() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let python = std::env::var("FSCI_PYTHON")
+            .or_else(|_| std::env::var("SCIPY_PYTHON"))
+            .unwrap_or_else(|_| "python3".into());
+        let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+        let available = Command::new(&python)
+            .args(["-c", "import scipy, numpy"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !available {
+            assert!(!required, "required Matrix Market oracle unavailable: {python}");
+            eprintln!("SKIP complex Matrix Market oracle: SciPy unavailable");
+            return;
+        }
+        let dense = [(1.0, 2.0), (0.0, 0.0), (3.0, -4.0),
+                     (-2.0, 5.0), (6.0, 0.0), (0.0, 0.0)];
+        let entries = [
+            (0, 0, (0.5, 1.0)),
+            (0, 0, (0.5, 1.0)),
+            (0, 2, (3.0, -4.0)),
+            (1, 0, (-2.0, 5.0)),
+            (1, 1, (6.0, 0.0)),
+        ];
+        let request = serde_json::json!({
+            "dense": mmwrite_complex(2, 3, &dense).unwrap(),
+            "sparse": mmwrite_sparse_complex(2, 3, &entries).unwrap(),
+        });
+        let script = r#"
+import io, json, os, sys
+import numpy as np
+import scipy
+from scipy.io import mmread, mmwrite
+from scipy.sparse import coo_array, issparse
+
+if os.environ.get("FSCI_REQUIRE_SCIPY_ORACLE") == "1":
+    assert scipy.__version__ == "1.17.1", scipy.__version__
+    assert np.__version__ == "2.4.3", np.__version__
+expected = np.array([[1+2j, 0, 3-4j], [-2+5j, 6, 0]], dtype=complex)
+writer_checks = 0
+for text in json.load(sys.stdin).values():
+    value = mmread(io.StringIO(text), spmatrix=False)
+    dense = value.toarray() if issparse(value) else value
+    assert np.array_equal(dense, expected)
+    writer_checks += 1
+
+records = []
+def capture(value, symmetry):
+    target = io.BytesIO()
+    mmwrite(target, value, field="complex", symmetry=symmetry, precision=17)
+    text = target.getvalue().decode("ascii")
+    loaded = mmread(io.StringIO(text), spmatrix=False)
+    dense = loaded.toarray() if issparse(loaded) else loaded
+    reference = value.toarray() if issparse(value) else value
+    assert np.array_equal(dense, reference)
+    records.append(dict(text=text, rows=dense.shape[0], cols=dense.shape[1],
+                        real=dense.real.ravel().tolist(), imag=dense.imag.ravel().tolist(),
+                        sparse=bool(issparse(loaded)),
+                        nnz=int(loaded.nnz) if issparse(loaded) else int(dense.size)))
+
+matrices = [
+    ("general", expected),
+    ("symmetric", np.array([[1+2j, -3+4j], [-3+4j, 7-3j]])),
+    ("hermitian", np.array([[3, 1+2j, 4-3j], [1-2j, 1, -5j], [4+3j, 5j, 2.5]])),
+    ("skew-symmetric", np.array([[0, -1-2j, -3+4j], [1+2j, 0, -5-6j], [3-4j, 5+6j, 0]])),
+]
+for symmetry, matrix in matrices:
+    capture(matrix, symmetry)
+    capture(coo_array(matrix), symmetry)
+duplicates = coo_array((np.array([1+2j, -0.5+0.25j, -3-4j]),
+                        ([0, 0, 1], [2, 2, 0])), shape=(2, 3))
+capture(duplicates, "general")
+print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__,
+                     writer_checks=writer_checks, records=records), allow_nan=False))
+"#;
+        let mut child = Command::new(&python)
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch Matrix Market oracle");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&request).unwrap())
+            .expect("send writer output to oracle");
+        let output = child.wait_with_output().expect("collect Matrix Market oracle");
+        assert!(
+            output.status.success(),
+            "Matrix Market oracle failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("oracle JSON");
+        if required {
+            assert_eq!(response["scipy"], "1.17.1");
+            assert_eq!(response["numpy"], "2.4.3");
+        }
+        assert_eq!(response["writer_checks"], 2);
+        let records = response["records"].as_array().unwrap();
+        assert_eq!(records.len(), 9);
+        let mut dense_compared = 0;
+        let mut sparse_compared = 0;
+        for record in records {
+            let text = record["text"].as_str().unwrap();
+            let rows = usize::try_from(record["rows"].as_u64().unwrap()).unwrap();
+            let cols = usize::try_from(record["cols"].as_u64().unwrap()).unwrap();
+            let real = record["real"].as_array().unwrap();
+            let imag = record["imag"].as_array().unwrap();
+            let expected: Vec<_> = real
+                .iter()
+                .zip(imag)
+                .map(|(r, i)| (r.as_f64().unwrap(), i.as_f64().unwrap()))
+                .collect();
+            assert_eq!(expected.len(), rows * cols);
+            for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                let actual = mmread_with_mode(text, mode, None).expect("read SciPy complex file");
+                assert_eq!((actual.rows, actual.cols), (rows, cols));
+                assert_eq!(actual.complex_data.as_ref(), Some(&expected));
+                for (actual, &(expected, _)) in actual.data.iter().zip(&expected) {
+                    assert_eq!(*actual, expected);
+                }
+                dense_compared += 1;
+            }
+            if record["sparse"].as_bool().unwrap() {
+                let actual = mmread_sparse(text).expect("read SciPy complex COO file");
+                assert_eq!((actual.rows, actual.cols), (rows, cols));
+                let values = actual.complex_values.as_ref().unwrap();
+                assert_eq!(
+                    values.len(),
+                    usize::try_from(record["nnz"].as_u64().unwrap()).unwrap()
+                );
+                let mut scattered = vec![(0.0, 0.0); rows * cols];
+                for (index, &(r, i)) in values.iter().enumerate() {
+                    let position = actual.row_indices[index] * cols + actual.col_indices[index];
+                    scattered[position].0 += r;
+                    scattered[position].1 += i;
+                    assert_eq!(actual.values[index], r);
+                }
+                assert_eq!(scattered, expected);
+                sparse_compared += 1;
+            }
+        }
+        assert_eq!((dense_compared, sparse_compared), (18, 5));
+        eprintln!("complex Matrix Market: 2 writer checks, 18 dense reads, 5 sparse reads");
     }
 
     #[test]

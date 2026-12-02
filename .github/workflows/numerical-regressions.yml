@@ -7,6 +7,7 @@ on:
       - "crates/fsci-opt/**"
       - "crates/fsci-integrate/**"
       - "crates/fsci-interpolate/**"
+      - "crates/fsci-io/**"
       - "crates/fsci-spatial/**"
       - "crates/fsci-linalg/**"
       - "crates/fsci-sparse/**"
@@ -54,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [least-squares, global-optimization, sparse-lsmr, distribution-fit, matrix-functions, image-rotation, resampling, fft-capture, casp, quadrature, boundary-value, interpolation, signal-state]
+        lane: [least-squares, global-optimization, sparse-lsmr, distribution-fit, matrix-functions, image-rotation, resampling, fft-capture, casp, quadrature, boundary-value, interpolation, signal-state, matrix-market]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -210,6 +211,9 @@ jobs:
               cargo test --locked -p fsci-signal --lib sosfilt_ -- --nocapture
               cargo test --locked -p fsci-signal --doc SosFilter -- --nocapture
               cargo test --locked -p fsci-conformance --no-default-features --test diff_signal_sosfilt -- --nocapture
+              ;;
+            matrix-market)
+              cargo test --locked -p fsci-io --lib mm -- --nocapture
               ;;
             fft-capture)
               cargo test --locked -p fsci-conformance --no-default-features --lib fft -- --nocapture
