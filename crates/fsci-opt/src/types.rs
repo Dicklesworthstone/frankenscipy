@@ -165,6 +165,83 @@ pub type HesspFunc = fn(&[f64], &[f64]) -> Vec<f64>;
 /// SciPy `hess=`: the dense Hessian at `x`, as `n` rows of length `n`.
 pub type HessFunc = fn(&[f64]) -> Vec<Vec<f64>>;
 
+/// A borrowed gradient that can capture model data.
+pub type MinimizeGradient<'a> = &'a (dyn Fn(&[f64]) -> Vec<f64> + Sync);
+/// A borrowed dense Hessian that can capture model data.
+pub type MinimizeHessian<'a> = &'a (dyn Fn(&[f64]) -> Vec<Vec<f64>> + Sync);
+/// A borrowed Hessian-vector product that can capture model data.
+pub type MinimizeHessianProduct<'a> = &'a (dyn Fn(&[f64], &[f64]) -> Vec<f64> + Sync);
+/// A borrowed iteration callback: Continue keeps iterating, Break requests a stop.
+pub type MinimizeIterationCallback<'a> = &'a (dyn Fn(&[f64]) -> std::ops::ControlFlow<()> + Sync);
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResolvedMinimizeCallback<'a> {
+    Legacy(MinimizeCallback),
+    Captured(MinimizeIterationCallback<'a>),
+}
+
+impl ResolvedMinimizeCallback<'_> {
+    pub(crate) fn should_stop(self, x: &[f64], legacy_stop_value: bool) -> bool {
+        match self {
+            Self::Legacy(function) => function(x) == legacy_stop_value,
+            Self::Captured(function) => function(x).is_break(),
+        }
+    }
+}
+
+/// Analytic derivatives and iteration monitoring for models with captured data.
+///
+/// Set [`MinimizeOptions::callbacks`] to borrow closures for the duration of a
+/// solve. The objective and its derivatives can share measurements, weights or
+/// a discretized model without global state or a `'static` allocation. Each
+/// supplied closure takes precedence over the corresponding legacy function
+/// pointer in [`MinimizeOptions`]; an absent closure keeps that pointer's behavior.
+/// Derivative shapes, evaluation counts and termination semantics are unchanged.
+///
+/// Iteration callbacks return [`std::ops::ControlFlow::Continue`] to continue
+/// or [`std::ops::ControlFlow::Break`] to stop with
+/// [`ConvergenceStatus::CallbackStop`], consistently across all methods. The
+/// existing function-pointer callbacks retain their method-specific boolean
+/// conventions. Both forms run at the same iteration points. Batched minimization
+/// shares these borrows across workers, so callbacks must be `Sync`; use a
+/// mutex or atomics when collecting observations or requesting cancellation.
+///
+/// ```
+/// use fsci_opt::{MinimizeCallbacks, MinimizeOptions, OptimizeMethod, minimize};
+/// let target = [2.0, -3.0];
+/// let weights = [1.0, 4.0];
+/// let objective = |x: &[f64]| x.iter().zip(target).zip(weights)
+///     .map(|((&x, target), weight)| weight * (x - target).powi(2)).sum();
+/// let gradient = |x: &[f64]| x.iter().zip(target).zip(weights)
+///     .map(|((&x, target), weight)| 2.0 * weight * (x - target)).collect();
+/// let result = minimize(objective, &[0.0, 0.0], MinimizeOptions {
+///     method: Some(OptimizeMethod::Bfgs),
+///     callbacks: MinimizeCallbacks { gradient: Some(&gradient), ..Default::default() },
+///     ..Default::default()
+/// }).unwrap();
+/// assert!(result.success);
+/// assert!((result.x[0] - target[0]).abs() < 1e-5);
+/// ```
+#[derive(Clone, Copy, Default)]
+pub struct MinimizeCallbacks<'a> {
+    pub gradient: Option<MinimizeGradient<'a>>,
+    pub hess: Option<MinimizeHessian<'a>>,
+    pub hessp: Option<MinimizeHessianProduct<'a>>,
+    pub callback: Option<MinimizeIterationCallback<'a>>,
+}
+
+impl std::fmt::Debug for MinimizeCallbacks<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MinimizeCallbacks")
+            .field("gradient", &self.gradient.is_some())
+            .field("hess", &self.hess.is_some())
+            .field("hessp", &self.hessp.is_some())
+            .field("callback", &self.callback.is_some())
+            .finish()
+    }
+}
+
 /// Bound constraint: (lower, upper) for one optimization variable.
 ///
 /// `None` means unbounded in that direction.
@@ -281,6 +358,9 @@ pub struct MinimizeOptions<'a> {
     pub hess: Option<HessFunc>,
     /// SciPy `hessp=`: used by trust-ncg, Newton-CG and trust-constr.
     pub hessp: Option<HesspFunc>,
+    /// Borrow capturing derivatives or an iteration callback. A supplied closure
+    /// takes precedence over the corresponding function-pointer field above.
+    pub callbacks: MinimizeCallbacks<'a>,
     pub bounds: Option<&'a [Bound]>,
     /// SciPy `constraints=`: equality and inequality constraints. With `method: None` their
     /// presence routes to SLSQP, as `scipy.optimize.minimize` does; a method that cannot
@@ -292,6 +372,39 @@ pub struct MinimizeOptions<'a> {
     pub mode: RuntimeMode,
     /// SciPy `options={...}`, the per-method solver options.
     pub method_options: MinimizeMethodOptions<'a>,
+}
+
+impl MinimizeOptions<'_> {
+    pub(crate) fn gradient_fn(&self) -> Option<MinimizeGradient<'_>> {
+        self.callbacks.gradient.or_else(|| {
+            self.gradient
+                .as_ref()
+                .map(|function| function as MinimizeGradient<'_>)
+        })
+    }
+
+    pub(crate) fn hessian_fn(&self) -> Option<MinimizeHessian<'_>> {
+        self.callbacks.hess.or_else(|| {
+            self.hess
+                .as_ref()
+                .map(|function| function as MinimizeHessian<'_>)
+        })
+    }
+
+    pub(crate) fn hessian_product_fn(&self) -> Option<MinimizeHessianProduct<'_>> {
+        self.callbacks.hessp.or_else(|| {
+            self.hessp
+                .as_ref()
+                .map(|function| function as MinimizeHessianProduct<'_>)
+        })
+    }
+
+    pub(crate) fn iteration_callback(&self) -> Option<ResolvedMinimizeCallback<'_>> {
+        self.callbacks
+            .callback
+            .map(ResolvedMinimizeCallback::Captured)
+            .or_else(|| self.callback.map(ResolvedMinimizeCallback::Legacy))
+    }
 }
 
 impl Default for MinimizeOptions<'_> {
@@ -306,6 +419,7 @@ impl Default for MinimizeOptions<'_> {
             gradient: None,
             hess: None,
             hessp: None,
+            callbacks: MinimizeCallbacks::default(),
             bounds: None,
             constraints: &[],
             gradient_available: true,

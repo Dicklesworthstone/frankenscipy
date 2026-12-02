@@ -83,6 +83,7 @@ jobs:
         run: |
           case "$LANE" in
             least-squares)
+              cargo test --locked -p fsci-opt --test minimize_captured_callbacks -- --nocapture
               cargo test --locked -p fsci-opt --lib approx_ -- --nocapture
               cargo test --locked -p fsci-conformance --no-default-features --test diff_opt_approx_fprime_check_grad -- --nocapture
               cargo test --locked -p fsci-opt --lib isotonic_regression -- --nocapture

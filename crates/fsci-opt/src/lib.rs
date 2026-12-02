@@ -109,8 +109,9 @@ pub use root::{
 pub use types::{
     Bound, Bounds, Constraint, ConstraintFn, ConstraintJacFn, ConstraintOrigin, ConstraintType,
     ConvergenceStatus, GradientFunc, HessFunc, HessInv, HesspFunc, LinearConstraint,
-    MinimizeMethodOptions, MinimizeOptions, NewConstraint, NonlinearConstraint, OptError,
-    OptimizeMethod, OptimizeResult, RootMethod, RootOptions,
+    MinimizeCallbacks, MinimizeGradient, MinimizeHessian, MinimizeHessianProduct,
+    MinimizeIterationCallback, MinimizeMethodOptions, MinimizeOptions, NewConstraint,
+    NonlinearConstraint, OptError, OptimizeMethod, OptimizeResult, RootMethod, RootOptions,
 };
 
 // SciPy's `OptimizeWarning` is `WarningCategory::OptimizeWarning` (raised by `curve_fit` when

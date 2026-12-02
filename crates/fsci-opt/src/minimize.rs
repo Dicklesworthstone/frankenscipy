@@ -11,9 +11,9 @@ use crate::lbfgs_inv_hess::LbfgsInvHessProduct;
 use crate::lbfgsb::{self, LbfgsbObjective, LbfgsbStop};
 use crate::trust_region::{self, Subproblem, TrustObjective, TrustParams};
 use crate::types::{
-    Bound, Bounds, Constraint, ConstraintType, ConvergenceStatus, GradientFunc, HessFunc, HessInv,
-    HesspFunc, MinimizeCallback, MinimizeMethodOptions, MinimizeOptions, OptError, OptimizeMethod,
-    OptimizeResult, OptimizeTraceEntry,
+    Bound, Bounds, Constraint, ConstraintType, ConvergenceStatus, HessInv, MinimizeGradient,
+    MinimizeHessian, MinimizeHessianProduct, MinimizeMethodOptions, MinimizeOptions, OptError,
+    OptimizeMethod, OptimizeResult, OptimizeTraceEntry, ResolvedMinimizeCallback,
 };
 use fsci_runtime::{
     Fingerprinter, OptSolverAction, OptSolverEvidenceEntry, OptSolverPortfolio, RuntimeMode,
@@ -52,7 +52,8 @@ impl OptCaspProblem {
             has_box_bounds: false,
             has_general_constraints: false,
             gradient_available: options.gradient_available,
-            hessian_product_available: options.hessp.is_some() || options.hess.is_some(),
+            hessian_product_available: options.hessian_product_fn().is_some()
+                || options.hessian_fn().is_some(),
         }
     }
 
@@ -64,7 +65,8 @@ impl OptCaspProblem {
             has_box_bounds: options.bounds.is_some_and(bounds_have_finite_limit),
             has_general_constraints: !options.constraints.is_empty(),
             gradient_available: options.gradient_available,
-            hessian_product_available: options.hessp.is_some() || options.hess.is_some(),
+            hessian_product_available: options.hessian_product_fn().is_some()
+                || options.hessian_fn().is_some(),
         }
     }
 }
@@ -795,9 +797,9 @@ where
                 // magnitude), where a single warm-started Newton-CG pass resolves the soft
                 // coordinates without f(x0) cancellation roundoff. When `gradient`/`hess`/`hessp`
                 // is supplied, preserve the single SciPy Newton-CG run verbatim.
-                if solver_options.gradient.is_none()
-                    && solver_options.hess.is_none()
-                    && solver_options.hessp.is_none()
+                if solver_options.gradient_fn().is_none()
+                    && solver_options.hessian_fn().is_none()
+                    && solver_options.hessian_product_fn().is_none()
                     && res.nit > 0
                     && res.x.as_slice() != x0
                     && !casp_requested_stop(res.status)
@@ -1170,10 +1172,10 @@ fn feed_minimize_options(
     optional_u64(fingerprinter, options.maxfev.map(|v| v as u64));
     optional_f64(fingerprinter, options.gradient_eps);
     fingerprinter
-        .bool(options.callback.is_some())
-        .bool(options.gradient.is_some())
-        .bool(options.hess.is_some())
-        .bool(options.hessp.is_some())
+        .bool(options.iteration_callback().is_some())
+        .bool(options.gradient_fn().is_some())
+        .bool(options.hessian_fn().is_some())
+        .bool(options.hessian_product_fn().is_some())
         .bool(options.bounds.is_some());
     if let Some(bounds) = options.bounds {
         fingerprinter.usize(bounds.len());
@@ -1491,7 +1493,7 @@ where
         }
         self.njev += 1;
         let n = x.len();
-        let g = if let Some(gradient) = self.options.gradient {
+        let g = if let Some(gradient) = self.options.gradient_fn() {
             let g = gradient(x);
             if self.options.mode == RuntimeMode::Hardened {
                 validate_gradient_output(g, n)?
@@ -1552,7 +1554,9 @@ where
             step,
             self.nfev,
         );
-        self.options.callback.is_some_and(|callback| !callback(x))
+        self.options
+            .iteration_callback()
+            .is_some_and(|callback| callback.should_stop(x, false))
     }
 }
 
@@ -1561,11 +1565,11 @@ where
     F: Fn(&[f64]) -> f64,
 {
     fn has_hess(&self) -> bool {
-        self.options.hess.is_some()
+        self.options.hessian_fn().is_some()
     }
 
     fn hess(&mut self, x: &[f64]) -> Result<Vec<f64>, OptError> {
-        let Some(hess) = self.options.hess else {
+        let Some(hess) = self.options.hessian_fn() else {
             return Err(OptError::InvalidArgument {
                 detail: String::from("Newton-CG's dense curvature needs options.hess"),
             });
@@ -1574,11 +1578,11 @@ where
     }
 
     fn has_hessp(&self) -> bool {
-        self.options.hessp.is_some()
+        self.options.hessian_product_fn().is_some()
     }
 
     fn hessp(&mut self, x: &[f64], p: &[f64]) -> Result<Vec<f64>, OptError> {
-        let Some(hessp) = self.options.hessp else {
+        let Some(hessp) = self.options.hessian_product_fn() else {
             return Err(OptError::InvalidArgument {
                 detail: String::from("Newton-CG's Hessian products need options.hessp"),
             });
@@ -1756,8 +1760,8 @@ where
     let mut x1 = x.clone();
 
     for iteration in 0..maxiter {
-        if let Some(callback) = options.callback
-            && !callback(&x)
+        if let Some(callback) = options.iteration_callback()
+            && callback.should_stop(&x, false)
         {
             let result = OptimizeResult {
                 x: x.clone(),
@@ -2164,8 +2168,8 @@ where
             0.0,
             nfev,
         );
-        if let Some(callback) = options.callback
-            && !callback(&sim[0])
+        if let Some(callback) = options.iteration_callback()
+            && callback.should_stop(&sim[0], false)
         {
             stopped_by_callback = true;
             break;
@@ -2505,7 +2509,7 @@ where
     F: Fn(&[f64]) -> f64,
 {
     check_method_options(OptimizeMethod::TrustExact, options)?;
-    if options.hess.is_some() {
+    if options.hessian_fn().is_some() {
         return trust_region_minimize(
             fun,
             x0,
@@ -2530,7 +2534,8 @@ where
     };
     let mut njev = 0usize;
     let mut nhev = 0usize;
-    let mut grad = match evaluate_minimize_gradient(&mut objective, options.gradient, &x, eps) {
+    let mut grad = match evaluate_minimize_gradient(&mut objective, options.gradient_fn(), &x, eps)
+    {
         Ok(v) => {
             njev += 1;
             v
@@ -2605,8 +2610,8 @@ where
             return Ok(result);
         }
 
-        if let Some(callback) = options.callback
-            && !callback(&x)
+        if let Some(callback) = options.iteration_callback()
+            && callback.should_stop(&x, false)
         {
             let result = OptimizeResult {
                 x: x.clone(),
@@ -2674,7 +2679,8 @@ where
             let grad_old = grad.clone();
             x = candidate;
             f = candidate_f;
-            grad = match evaluate_minimize_gradient(&mut objective, options.gradient, &x, eps) {
+            grad = match evaluate_minimize_gradient(&mut objective, options.gradient_fn(), &x, eps)
+            {
                 Ok(v) => {
                     njev += 1;
                     v
@@ -2754,7 +2760,7 @@ where
     F: Fn(&[f64]) -> f64,
 {
     check_method_options(OptimizeMethod::TrustNcg, options)?;
-    if options.hess.is_none() && options.hessp.is_none() {
+    if options.hessian_fn().is_none() && options.hessian_product_fn().is_none() {
         return Err(OptError::InvalidArgument {
             detail: String::from(
                 "Either the Hessian or the Hessian-vector product is currently required for \
@@ -2785,7 +2791,7 @@ where
     F: Fn(&[f64]) -> f64,
 {
     check_method_options(OptimizeMethod::TrustKrylov, options)?;
-    if options.hess.is_none() && options.hessp.is_none() {
+    if options.hessian_fn().is_none() && options.hessian_product_fn().is_none() {
         return Err(OptError::InvalidArgument {
             detail: String::from(
                 "Either the Hessian or the Hessian-vector product is currently required for \
@@ -2813,7 +2819,7 @@ where
     F: Fn(&[f64]) -> f64,
 {
     check_method_options(OptimizeMethod::Dogleg, options)?;
-    if options.hess.is_none() {
+    if options.hessian_fn().is_none() {
         return Err(OptError::InvalidArgument {
             detail: String::from("Hessian is required for dogleg minimization"),
         });
@@ -2829,11 +2835,11 @@ where
     F: Fn(&[f64]) -> f64,
 {
     objective: &'o mut Objective<'f, F>,
-    gradient: Option<GradientFunc>,
-    hess: Option<HessFunc>,
-    hessp: Option<HesspFunc>,
+    gradient: Option<MinimizeGradient<'o>>,
+    hess: Option<MinimizeHessian<'o>>,
+    hessp: Option<MinimizeHessianProduct<'o>>,
     gradient_eps: f64,
-    callback: Option<MinimizeCallback>,
+    callback: Option<ResolvedMinimizeCallback<'o>>,
     njev: usize,
     nhev: usize,
     /// The last point `f` was evaluated at, reported if an evaluation fails.
@@ -2886,7 +2892,8 @@ where
     }
 
     fn callback(&mut self, x: &[f64], _fun: f64) -> bool {
-        self.callback.is_some_and(|callback| !callback(x))
+        self.callback
+            .is_some_and(|callback| callback.should_stop(x, false))
     }
 }
 
@@ -2914,19 +2921,19 @@ where
     let mut objective = Objective::new(fun, options.mode, options.maxfev.unwrap_or(usize::MAX));
     let mut adapter = TrustRegionAdapter {
         objective: &mut objective,
-        gradient: options.gradient,
-        hess: options.hess,
+        gradient: options.gradient_fn(),
+        hess: options.hessian_fn(),
         // SciPy hands `hessp` to trust-ncg and trust-krylov; dogleg and trust-exact use the Hessian.
         hessp: if matches!(
             subproblem,
             Subproblem::CgSteihaug | Subproblem::Krylov { .. }
         ) {
-            options.hessp
+            options.hessian_product_fn()
         } else {
             None
         },
         gradient_eps: options.gradient_eps.unwrap_or(CENTRAL_DIFF_EPS),
-        callback: options.callback,
+        callback: options.iteration_callback(),
         njev: 0,
         nhev: 0,
         last_x: x0.to_vec(),
@@ -3561,7 +3568,7 @@ where
 
 fn evaluate_minimize_gradient<F>(
     objective: &mut Objective<'_, F>,
-    gradient: Option<GradientFunc>,
+    gradient: Option<MinimizeGradient<'_>>,
     x: &[f64],
     gradient_eps: f64,
 ) -> Result<Vec<f64>, OptError>
@@ -4701,7 +4708,7 @@ where
     let mut grad = {
         let value = evaluate_tnc_gradient(
             &mut objective,
-            options.gradient,
+            options.gradient_fn(),
             &x,
             options.gradient_eps.unwrap_or(CENTRAL_DIFF_EPS),
             bounds,
@@ -4862,7 +4869,7 @@ where
 
         let grad_new = match evaluate_tnc_gradient(
             &mut objective,
-            options.gradient,
+            options.gradient_fn(),
             &x_new,
             options.gradient_eps.unwrap_or(CENTRAL_DIFF_EPS),
             bounds,
@@ -4914,8 +4921,8 @@ where
         f = f_new;
         grad = grad_new;
 
-        if let Some(callback) = options.callback
-            && !callback(&x)
+        if let Some(callback) = options.iteration_callback()
+            && callback.should_stop(&x, false)
         {
             return Ok(OptimizeResult {
                 x,
@@ -4956,7 +4963,7 @@ where
 /// Fixed coordinates need no probe, and the current objective value is cached.
 fn evaluate_tnc_gradient<F>(
     objective: &mut Objective<'_, F>,
-    gradient: Option<GradientFunc>,
+    gradient: Option<MinimizeGradient<'_>>,
     x: &[f64],
     gradient_eps: f64,
     bounds: Option<&[Bound]>,
@@ -5148,8 +5155,8 @@ where
         constraints: ordered,
         sizes,
         m,
-        gradient: options.gradient,
-        callback: options.callback,
+        gradient: options.gradient_fn(),
+        callback: options.iteration_callback(),
         eps: options.gradient_eps.unwrap_or(SCIPY_SQRT_EPS),
         lb,
         ub,
@@ -5236,8 +5243,8 @@ struct SlsqpDriver<'a, F> {
     constraints: Vec<&'a Constraint<'a>>,
     sizes: Vec<usize>,
     m: usize,
-    gradient: Option<GradientFunc>,
-    callback: Option<crate::types::MinimizeCallback>,
+    gradient: Option<MinimizeGradient<'a>>,
+    callback: Option<ResolvedMinimizeCallback<'a>>,
     eps: f64,
     lb: Vec<f64>,
     ub: Vec<f64>,
@@ -5421,7 +5428,7 @@ where
     }
 
     fn callback(&mut self, x: &[f64], _fx: f64) -> bool {
-        self.callback.is_some_and(|cb| cb(x))
+        self.callback.is_some_and(|cb| cb.should_stop(x, true))
     }
 }
 

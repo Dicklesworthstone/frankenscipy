@@ -28,8 +28,8 @@
 use crate::npx::{self, Mat};
 use crate::types::{
     Bound, Constraint, ConstraintOrigin, ConstraintType, ConvergenceStatus, LinearConstraint,
-    MinimizeCallback, MinimizeOptions, NewConstraint, NonlinearConstraint, OptError,
-    OptimizeMethod, OptimizeResult, OptimizeTraceEntry,
+    MinimizeOptions, NewConstraint, NonlinearConstraint, OptError, OptimizeMethod, OptimizeResult,
+    OptimizeTraceEntry, ResolvedMinimizeCallback,
 };
 use fsci_runtime::RuntimeMode;
 
@@ -1636,7 +1636,7 @@ fn cobylb(
     constr0: &[f64],
     f0: f64,
     x0: &[f64],
-    callback: Option<MinimizeCallback>,
+    callback: Option<ResolvedMinimizeCallback<'_>>,
 ) -> Result<CoreOutput, OptError> {
     let m_lcon = bvec.len();
     let m_nlcon = constr0.len() - m_lcon;
@@ -1769,7 +1769,7 @@ fn cobylb(
         }
 
         if let Some(cb) = callback
-            && cb(&sp.sim.col(n))
+            && cb.should_stop(&sp.sim.col(n), true)
         {
             info = CobylaInfo::CallbackTerminate;
             break;
@@ -1818,13 +1818,13 @@ struct CoreProblem {
 }
 
 /// The user-facing settings, before `preproc`.
-struct CoreSettings {
+struct CoreSettings<'a> {
     rhobeg: f64,
     rhoend: f64,
     maxfun: usize,
     ctol: f64,
     ftarget: f64,
-    callback: Option<MinimizeCallback>,
+    callback: Option<ResolvedMinimizeCallback<'a>>,
 }
 
 /// `get_lincon`: bounds and linear constraints as `amat @ x <= bvec`:
@@ -1901,7 +1901,7 @@ fn revise(mode: RuntimeMode, detail: String) -> Result<(), OptError> {
 fn cobyla_core(
     calcfc: &mut Calcfc<'_>,
     mut prob: CoreProblem,
-    s: &CoreSettings,
+    s: &CoreSettings<'_>,
     mode: RuntimeMode,
 ) -> Result<CoreOutput, OptError> {
     let n = prob.x0.len();
@@ -2407,7 +2407,7 @@ struct FrontEnd<'a> {
     ub: Vec<f64>,
     linear: Vec<&'a LinearConstraint>,
     nonlinear: Vec<NlPiece<'a>>,
-    settings: CoreSettings,
+    settings: CoreSettings<'a>,
     mode: RuntimeMode,
 }
 
@@ -2609,7 +2609,7 @@ where
             maxfun,
             ctol: mo.catol.unwrap_or(EPS.sqrt()),
             ftarget: mo.f_target.unwrap_or(f64::NEG_INFINITY),
-            callback: options.callback,
+            callback: options.iteration_callback(),
         },
         mode: options.mode,
     };

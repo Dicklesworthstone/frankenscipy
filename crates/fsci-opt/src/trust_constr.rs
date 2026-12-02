@@ -21,9 +21,9 @@
 use fsci_runtime::RuntimeMode;
 
 use crate::types::{
-    Bound, Bounds, Constraint, ConstraintType, ConvergenceStatus, GradientFunc, HessFunc,
-    HesspFunc, LinearConstraint, MinimizeCallback, MinimizeOptions, NonlinearConstraint, OptError,
-    OptimizeResult,
+    Bound, Bounds, Constraint, ConstraintType, ConvergenceStatus, LinearConstraint,
+    MinimizeGradient, MinimizeHessian, MinimizeHessianProduct, MinimizeOptions,
+    NonlinearConstraint, OptError, OptimizeResult, ResolvedMinimizeCallback,
 };
 use crate::{BfgsExceptionStrategy, BfgsHessian, HessianApproxType};
 
@@ -675,10 +675,10 @@ fn fd_steps(x0: &[f64], rel_step: Option<f64>, lb: &[f64], ub: &[f64]) -> Vec<f6
 // The objective: SciPy's ScalarFunction
 // ══════════════════════════════════════════════════════════════════════
 
-enum ObjHessKind {
+enum ObjHessKind<'a> {
     Bfgs(BfgsHessian),
-    Dense(HessFunc),
-    Hessp(HesspFunc),
+    Dense(MinimizeHessian<'a>),
+    Hessp(MinimizeHessianProduct<'a>),
 }
 
 /// What `objective.hess(x)` returned: the live BFGS approximation, or a snapshot.
@@ -692,11 +692,11 @@ enum ObjHess {
 
 struct ScalarFunction<'f, F> {
     fun: &'f F,
-    grad: Option<GradientFunc>,
+    grad: Option<MinimizeGradient<'f>>,
     rel_step: Option<f64>,
     fd_lb: Vec<f64>,
     fd_ub: Vec<f64>,
-    hess: ObjHessKind,
+    hess: ObjHessKind<'f>,
     h_dense: Mat,
     h_x: Vec<f64>,
     x: Vec<f64>,
@@ -720,8 +720,8 @@ where
     fn new(
         fun: &'f F,
         x0: &[f64],
-        grad: Option<GradientFunc>,
-        hess: ObjHessKind,
+        grad: Option<MinimizeGradient<'f>>,
+        hess: ObjHessKind<'f>,
         rel_step: Option<f64>,
         fd_bounds: (&[f64], &[f64]),
         mode: RuntimeMode,
@@ -2543,7 +2543,7 @@ struct Problem<'a, 'f, F> {
     xtol: f64,
     barrier_tol: f64,
     maxiter: usize,
-    callback: Option<MinimizeCallback>,
+    callback: Option<ResolvedMinimizeCallback<'f>>,
     state: State,
 }
 
@@ -2702,7 +2702,7 @@ where
         let state = &mut self.state;
         state.status = None;
         if let Some(callback) = self.callback
-            && callback(&state.x)
+            && callback.should_stop(&state.x, true)
         {
             state.status = Some(3);
             return true;
@@ -3264,10 +3264,10 @@ fn finish_prepared<'a>(
 /// The problem's options, functions and constraints, before any evaluation.
 struct Spec<'s, 'a> {
     x0: &'s [f64],
-    gradient: Option<GradientFunc>,
-    hess: Option<HessFunc>,
-    hessp: Option<HesspFunc>,
-    callback: Option<MinimizeCallback>,
+    gradient: Option<MinimizeGradient<'s>>,
+    hess: Option<MinimizeHessian<'s>>,
+    hessp: Option<MinimizeHessianProduct<'s>>,
+    callback: Option<ResolvedMinimizeCallback<'s>>,
     constraints: Vec<&'s TrustConstraint<'a>>,
     bounds: Option<&'s TrustBounds>,
     settings: Settings,
@@ -3574,10 +3574,10 @@ where
     let mo = options.method_options;
     let spec = Spec {
         x0,
-        gradient: options.gradient,
-        hess: options.hess,
-        hessp: options.hessp,
-        callback: options.callback,
+        gradient: options.gradient_fn(),
+        hess: options.hessian_fn(),
+        hessp: options.hessian_product_fn(),
+        callback: options.iteration_callback(),
         constraints: dict_constraints.iter().chain(constraints).collect(),
         bounds: tuple_bounds.as_ref().or(bounds),
         settings,
