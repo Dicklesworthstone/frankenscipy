@@ -413,7 +413,7 @@ What follows is the technical-depth pass: which algorithms FrankenSciPy actually
 | `eig` / `eigh` | `eig`: optional balancing, then nalgebra's real Schur (Francis double shift) with an in-house fallback. `eigh`: nalgebra `symmetric_eigen` below n = 512; from 512, in-house Householder tridiagonalisation, implicit-QR eigenvalues and inverse-iteration eigenvectors. |
 | `eigs` (sparse) | Implicitly-restarted Krylov-Schur over `ncv = min(n, max(2k+1, 20))` with double-shift QR on the projected Hessenberg matrix for complex Ritz pairs, shift-invert OP (`sigma` with `splu`), generalized `M`, and `v0` starting vector; `converged` is checked against each pair's residual. |
 | `eigsh` (symmetric sparse) | Thick-restart Lanczos (Wu & Simon) with full reorthogonalization over SciPy's `ncv = min(n, max(2k+1, 20))`, and ARPACK's relative convergence test; `converged` is the kernel's test AND an explicit residual check. It replaced a single-pass Krylov window and an earlier power-method prototype whose constant-seed bug on path Laplacians is described under **Case Studies**. |
-| `gmres` | Restarted GMRES (restart `min(n, 30)`; SciPy's default is 20) with Arnoldi via modified Gram-Schmidt, Givens rotations on the upper-Hessenberg factor, and SciPy's adaptive restart inner tolerance (`ptol` tightened by `0.25` when a cycle stalls). |
+| `gmres` | Restarted GMRES (default restart `min(n, 20)`) with Arnoldi via modified Gram-Schmidt, Givens rotations on the upper-Hessenberg factor, and SciPy's adaptive restart inner tolerance. `gmres_with_options` and its preconditioned counterpart expose restart length, absolute/relative tolerance, and restart-cycle budgets; convergence is checked against the true residual. |
 | `qmr` | QMR (Freund–Nachtigal, as in the Templates book) without look-ahead, using the transpose of `A` for the dual sequence. |
 | `lgmres` | Augmented Krylov subspace built from prior approximation-error vectors, which enter the Arnoldi basis as in SciPy; convergence is judged on the true residual with SciPy's `‖r‖ ≤ rtol·‖b‖`. |
 | `minres` | Paige–Saunders MINRES: Lanczos tridiagonalisation with a Givens-QR update of the least-squares problem. |
@@ -975,6 +975,15 @@ Graph:   dijkstra, bellman_ford, floyd_warshall, shortest_path,
 Misc:    sparse_density, sparse_frobenius_inner, frobenius_norm,
          reorder, permute, prune, sort_indices, sum_duplicates, …
 ```
+
+`gmres_with_options(A, b, GmresOptions { restart, rtol, atol, max_cycles, x0, .. })`
+accepts any `LinearOperator`, including CSR and matrix-free operators. It accepts
+a solution only when `||b - A*x|| <= max(rtol * ||b||, atol)`. Increase `restart`
+when the default 20-direction subspace stagnates; larger subspaces require
+`O(n * restart)` working memory. `max_cycles` counts restarts while the result's
+`iterations` counts inner Arnoldi steps. `gmres_preconditioned_with_options`
+accepts a fallible inverse-preconditioner callback and applies the same stopping
+rule to the original system, even when the preconditioner scales its residual.
 
 #### `fsci-opt` public surface (selected)
 

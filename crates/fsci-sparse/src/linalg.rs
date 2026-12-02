@@ -5455,13 +5455,9 @@ impl NativeSparseLu {
         Ok(solutions)
     }
 
-
     /// Solve Aᵀ against several RHS columns, streaming each factor entry once.
     /// Each lane retains the same scatter order and zero checks as solve_transpose.
-    fn solve_transpose_many(
-        &self,
-        right_hand_sides: &[Vec<f64>],
-    ) -> SparseResult<Vec<Vec<f64>>> {
+    fn solve_transpose_many(&self, right_hand_sides: &[Vec<f64>]) -> SparseResult<Vec<Vec<f64>>> {
         for right_hand_side in right_hand_sides {
             if right_hand_side.len() != self.n {
                 return Err(SparseError::IncompatibleShape {
@@ -10045,6 +10041,48 @@ pub fn pcg(
 /// harness prints it.
 pub const GMRES_DEFAULT_RESTART: usize = 20;
 
+/// Restarted GMRES controls, including SciPy's independent `rtol` and `atol`.
+///
+/// Convergence requires the true, unpreconditioned residual to satisfy
+/// `||b - A*x|| <= max(rtol * ||b||, atol)`. The preconditioned residual
+/// controls only the work performed inside each restart cycle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GmresOptions<'a> {
+    pub mode: RuntimeMode,
+    /// Check matrix/RHS entries before solving. Initial guesses and computed
+    /// operator/preconditioner products are always checked for finite values.
+    pub check_finite: bool,
+    /// Relative tolerance on the true residual (SciPy's `rtol`).
+    pub rtol: f64,
+    /// Absolute tolerance on the true residual (SciPy's `atol`).
+    pub atol: f64,
+    /// Arnoldi directions per cycle. `None` uses 20; values above n use n.
+    /// Zero is invalid. A larger restart can solve problems on which a
+    /// smaller subspace stagnates, at a cost of O(n * restart) workspace.
+    pub restart: Option<usize>,
+    /// Restart-cycle budget, matching SciPy's `maxiter` without its legacy
+    /// callback mode. `None` uses 10n. Zero checks the initial guess only.
+    /// The returned `iterations` counts inner Arnoldi steps, not cycles.
+    pub max_cycles: Option<usize>,
+    /// Initial guess; `None` starts at zero. With an exactly zero RHS,
+    /// GMRES returns the zero solution after validating this guess.
+    pub x0: Option<&'a [f64]>,
+}
+
+impl Default for GmresOptions<'_> {
+    fn default() -> Self {
+        Self {
+            mode: RuntimeMode::Strict,
+            check_finite: true,
+            rtol: 1e-5,
+            atol: 0.0,
+            restart: None,
+            max_cycles: None,
+            x0: None,
+        }
+    }
+}
+
 /// Shape checks and the initial iterate shared by the preconditioned Krylov ports.
 fn preconditioned_krylov_start(
     name: &str,
@@ -10079,7 +10117,7 @@ fn preconditioned_krylov_start(
 /// instead of truncating a zip.
 fn apply_preconditioner<M>(preconditioner: &M, v: &[f64]) -> SparseResult<Vec<f64>>
 where
-    M: Fn(&[f64]) -> SparseResult<Vec<f64>>,
+    M: Fn(&[f64]) -> SparseResult<Vec<f64>> + ?Sized,
 {
     let z = preconditioner(v)?;
     if z.len() != v.len() {
@@ -10144,7 +10182,7 @@ fn lapack_lartg(f: f64, g: f64) -> (f64, f64, f64) {
 /// steps, SciPy's `callback_type='pr_norm'` count. Convergence is SciPy's: the TRUE residual
 /// `‖b − A·x‖ ≤ tol·‖b‖` after a cycle.
 ///
-/// The existing unpreconditioned [`gmres`] keeps its own restart length and is not this port.
+/// Use [`gmres_preconditioned_with_options`] to set an absolute tolerance as well.
 ///
 /// # Errors
 /// Shape and input errors as [`gmres`], `InvalidArgument` for `restart == Some(0)`, and any
@@ -10160,69 +10198,88 @@ pub fn gmres_preconditioned<M>(
 where
     M: Fn(&[f64]) -> SparseResult<Vec<f64>>,
 {
-    let mut x = preconditioned_krylov_start("GMRES", a, b, x0, options)?;
-    if restart == Some(0) {
-        return Err(SparseError::InvalidArgument {
-            message: "GMRES restart must be at least 1".to_string(),
-        });
-    }
-    let n = b.len();
-    let b_norm = krylov_norm(b)?;
-    if rhs_is_zero(b_norm) {
-        return Ok(IterativeSolveResult {
-            solution: vec![0.0; n],
-            // status: ‖b‖ = 0, so x = 0 solves exactly (SciPy returns b)
-            converged: true,
-            iterations: 0,
-            residual_norm: 0.0,
-        });
-    }
-    let eps = f64::EPSILON;
-    let max_cycles = options.max_iter.unwrap_or_else(|| n.saturating_mul(10));
-    let restart = restart.unwrap_or(20).min(n);
+    gmres_preconditioned_with_options(
+        a,
+        b,
+        preconditioner,
+        GmresOptions {
+            mode: options.mode,
+            check_finite: options.check_finite,
+            rtol: options.tol,
+            atol: 0.0,
+            restart,
+            max_cycles: options.max_iter,
+            x0,
+        },
+    )
+}
 
-    let mut r = if x.iter().any(|&value| value != 0.0) {
-        checked_krylov_residual(a, b, &x)?
-    } else {
-        b.to_vec()
-    };
-    let mut r_norm = krylov_norm(&r)?;
-    let threshold = ScaledValue::from_f64(b_norm).mul(ScaledValue::from_f64(options.tol));
-    let initial_converged = ScaledValue::from_f64(r_norm).abs_le(threshold);
-    if initial_converged || max_cycles == 0 {
-        return Ok(IterativeSolveResult {
-            solution: x,
-            converged: initial_converged,
-            iterations: 0,
-            residual_norm: r_norm / b_norm,
-        });
+/// GMRES with configurable restart, relative and absolute tolerances, and a
+/// left inverse preconditioner. The preconditioner computes SciPy's `M*r`.
+///
+/// A singular preconditioner that annihilates a nonconverged residual ends the
+/// iteration with `converged=false`. It never substitutes a small preconditioned
+/// residual for the true residual required by [`GmresOptions`]. Operator and
+/// preconditioner failures, non-finite products, and shape errors propagate.
+pub fn gmres_preconditioned_with_options<M>(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    preconditioner: M,
+    options: GmresOptions<'_>,
+) -> SparseResult<IterativeSolveResult>
+where
+    M: Fn(&[f64]) -> SparseResult<Vec<f64>>,
+{
+    gmres_solve(a, b, Some(&preconditioner), options)
+}
+
+/// Scratch space reused by all cycles of the preconditioned Arnoldi kernel.
+struct PreconditionedGmresWorkspace {
+    basis: Vec<Vec<f64>>,
+    hessenberg: Vec<Vec<f64>>,
+    givens: Vec<(f64, f64)>,
+    product: Vec<f64>,
+}
+
+impl PreconditionedGmresWorkspace {
+    fn new(n: usize, restart: usize) -> Self {
+        Self {
+            basis: vec![vec![0.0; n]; restart + 1],
+            hessenberg: vec![vec![0.0; restart + 1]; restart],
+            givens: vec![(0.0, 0.0); restart],
+            product: vec![0.0; n],
+        }
     }
 
-    let mb_norm = krylov_norm(&apply_preconditioner(&preconditioner, b)?)?;
-    let mut ptol_max_factor = 1.0_f64;
-    let mut ptol = mb_norm * ptol_max_factor.min(options.tol);
-    let mut presid = 0.0_f64;
-    let mut v = vec![vec![0.0; n]; restart + 1];
-    let mut h = vec![vec![0.0; restart + 1]; restart];
-    let mut givens = vec![(0.0_f64, 0.0_f64); restart];
-    let mut inner = 0usize;
-    let mut av = vec![0.0; n];
-    for _cycle in 0..max_cycles {
-        v[0] = apply_preconditioner(&preconditioner, &r)?;
+    fn cycle(
+        &mut self,
+        a: &dyn LinearOperator,
+        preconditioner: &KrylovPreconditioner<'_>,
+        residual: &[f64],
+        x: &mut [f64],
+        tolerance: f64,
+    ) -> SparseResult<(KrylovCycleStop, usize, f64)> {
+        let v = &mut self.basis;
+        let h = &mut self.hessenberg;
+        let givens = &mut self.givens;
+        let restart = givens.len();
+        v[0] = apply_preconditioner(preconditioner, residual)?;
         let beta = krylov_norm(&v[0])?;
         if beta == 0.0 {
-            // M annihilated a nonconverged residual. There is no Arnoldi direction.
-            break;
+            // The outer driver decides convergence from b - A*x, including
+            // when a singular M removes a nonzero residual completely.
+            return Ok((KrylovCycleStop::Breakdown, 0, 0.0));
         }
         normalize_krylov_vector(&mut v[0], beta, true);
         let mut s = vec![0.0; restart + 1];
         s[0] = beta;
         let mut breakdown = false;
         let mut col = 0;
+        let mut presid = beta;
         for column in 0..restart {
             col = column;
-            checked_krylov_matvec(a, &v[col], &mut av)?;
-            let mut w = apply_preconditioner(&preconditioner, &av)?;
+            checked_krylov_matvec(a, &v[col], &mut self.product)?;
+            let mut w = apply_preconditioner(preconditioner, &self.product)?;
             let h0 = krylov_norm(&w)?;
             for k in 0..=col {
                 let projection = dot_product(&v[k], &w);
@@ -10231,7 +10288,7 @@ where
             }
             let h1 = krylov_norm(&w)?;
             h[col][col + 1] = h1;
-            if h1 <= eps * h0 {
+            if h1 <= f64::EPSILON * h0 {
                 h[col][col + 1] = 0.0;
                 breakdown = true;
                 v[col + 1] = w;
@@ -10253,8 +10310,7 @@ where
             s[col] *= c;
             s[col + 1] = rotated;
             presid = rotated.abs();
-            inner += 1;
-            if presid <= ptol || breakdown {
+            if presid <= tolerance || breakdown {
                 break;
             }
         }
@@ -10274,34 +10330,20 @@ where
         if y[0] != 0.0 {
             y[0] /= h[0][0];
         }
-        for (coefficient, basis) in y.iter().zip(&v) {
+        for (coefficient, basis) in y.iter().zip(v.iter()) {
             for (xi, bi) in x.iter_mut().zip(basis) {
                 *xi += coefficient * bi;
             }
         }
-        r = checked_krylov_residual(a, b, &x)?;
-        r_norm = krylov_norm(&r)?;
-        if ScaledValue::from_f64(r_norm).abs_le(threshold) || breakdown {
-            break;
-        }
-        if presid <= ptol {
-            ptol_max_factor = eps.max(0.25 * ptol_max_factor);
+        let stop = if breakdown {
+            KrylovCycleStop::Breakdown
+        } else if presid <= tolerance {
+            KrylovCycleStop::Tolerance
         } else {
-            ptol_max_factor = (1.5 * ptol_max_factor).min(1.0);
-        }
-        let remaining_tolerance = threshold
-            .div(ScaledValue::from_f64(r_norm))
-            .to_f64()
-            .unwrap_or(f64::INFINITY);
-        ptol = presid * ptol_max_factor.min(remaining_tolerance);
+            KrylovCycleStop::Exhausted
+        };
+        Ok((stop, col + 1, presid))
     }
-    Ok(IterativeSolveResult {
-        solution: x,
-        // status: SciPy's `info = 0 if rnorm <= atol`
-        converged: ScaledValue::from_f64(r_norm).abs_le(threshold),
-        iterations: inner,
-        residual_norm: r_norm / b_norm,
-    })
 }
 
 /// BiCGSTAB with a preconditioner: SciPy 1.17.1's
@@ -10341,65 +10383,151 @@ where
 /// its true residual. The zero-RHS shortcut still returns the zero solution.
 ///
 /// `A` may be any [`LinearOperator`], matrix or matrix-free.
+/// Use [`gmres_with_options`] to set `restart` and an absolute tolerance.
 pub fn gmres(
     a: &dyn LinearOperator,
     b: &[f64],
     x0: Option<&[f64]>,
     options: IterativeSolveOptions,
 ) -> SparseResult<IterativeSolveResult> {
-    let shape = a.shape();
-    if !shape.is_square() {
-        return Err(SparseError::InvalidShape {
-            message: "GMRES requires a square matrix".to_string(),
-        });
-    }
-    let n = shape.rows;
-    if b.len() != n {
-        return Err(SparseError::IncompatibleShape {
-            message: "rhs length must match matrix rows".to_string(),
-        });
-    }
-    validate_iterative_finite_inputs(a, b, x0, options)?;
-    let max_cycles = options.max_iter.unwrap_or_else(|| n.saturating_mul(10));
-    let restart = n.min(GMRES_DEFAULT_RESTART);
+    gmres_with_options(
+        a,
+        b,
+        GmresOptions {
+            mode: options.mode,
+            check_finite: options.check_finite,
+            rtol: options.tol,
+            atol: 0.0,
+            restart: None,
+            max_cycles: options.max_iter,
+            x0,
+        },
+    )
+}
 
-    let mut x = match x0 {
-        Some(initial) => {
-            if initial.len() != n {
-                return Err(SparseError::IncompatibleShape {
-                    message: "initial guess length must match matrix rows".to_string(),
-                });
-            }
-            initial.to_vec()
-        }
-        None => vec![0.0; n],
-    };
+/// Restarted GMRES with explicit residual tolerances, restart length and budget.
+///
+/// Operates directly on dense, CSR or matrix-free [`LinearOperator`] inputs.
+/// Increasing `restart` retains more directions before restarting, which can
+/// resolve stagnation caused by the default 20-dimensional subspace.
+/// A tolerance or cycle limit never replaces verification of `b - A*x`.
+///
+/// # Errors
+/// Invalid dimensions, a zero restart, negative/non-finite tolerances,
+/// non-finite initial guesses, incomplete/non-finite products, and operator
+/// errors are returned. Budget exhaustion or Krylov breakdown returns a
+/// result whose `converged` flag is determined by the true residual.
+pub fn gmres_with_options(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    options: GmresOptions<'_>,
+) -> SparseResult<IterativeSolveResult> {
+    gmres_solve(a, b, None, options)
+}
+
+/// One stopping/restart driver for both Arnoldi kernels. The unpreconditioned
+/// kernel retains its contiguous basis; the left-preconditioned kernel retains
+/// SciPy's LAPACK rotations and reusable workspace. Their recurrence order is
+/// independent of the shared true-residual convergence policy.
+fn gmres_solve(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    preconditioner: Option<&KrylovPreconditioner<'_>>,
+    options: GmresOptions<'_>,
+) -> SparseResult<IterativeSolveResult> {
+    if options.restart == Some(0) {
+        return Err(SparseError::InvalidArgument {
+            message: "GMRES restart must be at least 1".to_string(),
+        });
+    }
+    if !options.atol.is_finite() || options.atol < 0.0 {
+        return Err(SparseError::InvalidArgument {
+            message: "GMRES atol must be finite and non-negative".to_string(),
+        });
+    }
+    if options.x0.is_some_and(|initial| !all_finite(initial)) {
+        return Err(SparseError::NonFiniteInput {
+            message: "GMRES initial guess contains NaN or Inf".to_string(),
+        });
+    }
+    let mut x = preconditioned_krylov_start(
+        "GMRES",
+        a,
+        b,
+        options.x0,
+        IterativeSolveOptions {
+            mode: options.mode,
+            check_finite: options.check_finite,
+            tol: options.rtol,
+            max_iter: options.max_cycles,
+        },
+    )?;
+    let n = b.len();
+    let max_cycles = options.max_cycles.unwrap_or_else(|| n.saturating_mul(10));
+    let restart = options.restart.unwrap_or(GMRES_DEFAULT_RESTART).min(n);
 
     let b_norm = krylov_norm(b)?;
     if rhs_is_zero(b_norm) {
         return Ok(IterativeSolveResult {
             solution: vec![0.0; n],
-            // status: ‖b‖ = 0 (rhs_is_zero), so x = 0 solves exactly
+            // status: b = 0, so x = 0 solves exactly after input validation.
             converged: true,
             iterations: 0,
             residual_norm: 0.0,
         });
     }
 
-    let threshold = ScaledValue::from_f64(b_norm).mul(ScaledValue::from_f64(options.tol));
-    let mut total_iter = 0usize;
-    let mut ptol_max_factor = 1.0_f64;
-    let mut inner_tol = options.tol;
-
-    let mut residual = checked_krylov_residual(a, b, &x)?;
+    // Keep the product's exponent: neither overflow in rtol*||b|| nor
+    // underflow in ||r||/||b|| may change a convergence decision.
+    let relative_threshold = ScaledValue::from_f64(b_norm).mul(ScaledValue::from_f64(options.rtol));
+    let absolute_threshold = ScaledValue::from_f64(options.atol);
+    let threshold = if relative_threshold.abs_le(absolute_threshold) {
+        absolute_threshold
+    } else {
+        relative_threshold
+    };
+    let mut residual = if preconditioner.is_some() && x.iter().all(|&value| value == 0.0) {
+        b.to_vec()
+    } else {
+        checked_krylov_residual(a, b, &x)?
+    };
     let mut r_norm = krylov_norm(&residual)?;
     let mut converged = ScaledValue::from_f64(r_norm).abs_le(threshold);
-    for _ in 0..max_cycles {
-        if converged {
-            break;
+    if converged || max_cycles == 0 {
+        return Ok(IterativeSolveResult {
+            solution: x,
+            converged,
+            iterations: 0,
+            residual_norm: r_norm / b_norm,
+        });
+    }
+
+    let relative_tolerance = if options.atol == 0.0 {
+        // Preserve the established inner tolerance's bits at default atol.
+        options.rtol
+    } else {
+        threshold
+            .div(ScaledValue::from_f64(b_norm))
+            .to_f64()
+            .unwrap_or(f64::INFINITY)
+    };
+    let mut inner_tol = match preconditioner {
+        Some(apply) => {
+            let mb_norm = krylov_norm(&apply_preconditioner(apply, b)?)?;
+            mb_norm * relative_tolerance.min(1.0)
         }
-        let (stop, iters, presid_rel) =
-            gmres_inner(a, &residual, &mut x, r_norm, b_norm, restart, inner_tol)?;
+        None => relative_tolerance,
+    };
+    let mut workspace = preconditioner.map(|_| PreconditionedGmresWorkspace::new(n, restart));
+    let mut total_iter = 0usize;
+    let mut ptol_max_factor = 1.0_f64;
+    for _ in 0..max_cycles {
+        let (stop, iters, presid) = match (preconditioner, workspace.as_mut()) {
+            (Some(apply), Some(workspace)) => {
+                workspace.cycle(a, apply, &residual, &mut x, inner_tol)?
+            }
+            _ => gmres_inner(a, &residual, &mut x, r_norm, b_norm, restart, inner_tol)?,
+        };
         total_iter = total_iter
             .checked_add(iters)
             .ok_or_else(|| SparseError::InvalidArgument {
@@ -10423,7 +10551,9 @@ pub fn gmres(
             .div(ScaledValue::from_f64(r_norm))
             .to_f64()
             .unwrap_or(f64::INFINITY);
-        inner_tol = presid_rel * ptol_max_factor.min(remaining_tolerance);
+        // presid and inner_tol have the same units in each kernel: absolute
+        // preconditioned residual, or relative unpreconditioned residual.
+        inner_tol = presid * ptol_max_factor.min(remaining_tolerance);
     }
 
     Ok(IterativeSolveResult {
@@ -31352,7 +31482,10 @@ mod tests {
         .expect("CSR");
         let csc = nonsymmetric.to_csc().expect("CSC");
         let dense_factor = factorized(&csc).expect("factorized");
-        assert_eq!(dense_factor.factorization().backend_used, SparseBackend::DenseLu);
+        assert_eq!(
+            dense_factor.factorization().backend_used,
+            SparseBackend::DenseLu
+        );
         check_factorized_panel_operator(&nonsymmetric, dense_factor.factorization().clone());
         for ordering in [PermutationOrdering::Natural, PermutationOrdering::Amd] {
             let native = splu_native(
@@ -31389,8 +31522,8 @@ mod tests {
                 .map(|row| rhs.iter().map(|column| column[row]).collect())
                 .collect();
             let normal = crate::splu_solve_many(solver.factorization(), &rhs).expect("normal");
-            let adjoint = crate::splu_solve_transpose_many(solver.factorization(), &rhs)
-                .expect("adjoint");
+            let adjoint =
+                crate::splu_solve_transpose_many(solver.factorization(), &rhs).expect("adjoint");
             let forward_block = solver.matmat(&block).expect("matmat");
             let adjoint_block = solver.rmatmat(&block).expect("rmatmat");
             assert_eq!(forward_block.len(), n);
@@ -31402,8 +31535,14 @@ mod tests {
                 for row in 0..n {
                     assert_eq!(normal[lane][row].to_bits(), scalar[row].to_bits());
                     assert_eq!(adjoint[lane][row].to_bits(), scalar_adjoint[row].to_bits());
-                    assert_eq!(forward_block[row][lane].to_bits(), normal[lane][row].to_bits());
-                    assert_eq!(adjoint_block[row][lane].to_bits(), adjoint[lane][row].to_bits());
+                    assert_eq!(
+                        forward_block[row][lane].to_bits(),
+                        normal[lane][row].to_bits()
+                    );
+                    assert_eq!(
+                        adjoint_block[row][lane].to_bits(),
+                        adjoint[lane][row].to_bits()
+                    );
                 }
                 assert_close_slice(&a.matvec(&normal[lane]).unwrap(), &rhs[lane], 1e-11);
                 assert_close_slice(&a.rmatvec(&adjoint[lane]).unwrap(), &rhs[lane], 1e-11);
@@ -48744,7 +48883,9 @@ pub fn laplacian_with_options(
     #[cfg(any(test, feature = "sparse-incumbent-bench"))]
     if LAPLACIAN_FORCE_DENSE_REFERENCE.load(std::sync::atomic::Ordering::Relaxed) {
         let output = dense_laplacian_to_csr(laplacian_dense_reference(
-            adjacency, options.normed, &degree,
+            adjacency,
+            options.normed,
+            &degree,
         ));
         return Ok((output, if options.normed { scale } else { degree }));
     }
@@ -54800,14 +54941,16 @@ mod factorized_inv_laplacian_nd_tests {
         assert!(result.iterations <= 1, "{}", result.iterations);
     }
 
-
     #[test]
     fn factorized_inverse_supports_adjoint_least_squares() {
         // LSMR applies both the operator and its adjoint. Solving A⁻¹ x = b
         // should recover A b without materializing the inverse.
         let a = tridiagonal(300);
         let solver = factorized(&a.to_csc().unwrap()).unwrap();
-        assert_eq!(solver.factorization().backend_used, SparseBackend::NativeSparseLu);
+        assert_eq!(
+            solver.factorization().backend_used,
+            SparseBackend::NativeSparseLu
+        );
         let rhs: Vec<f64> = (0..300).map(|i| (i as f64 * 0.11).sin()).collect();
         let expected = a.matvec(&rhs).unwrap();
         let result = lsmr(
@@ -54844,7 +54987,10 @@ mod factorized_inv_laplacian_nd_tests {
                 run(&[vec![1.0], vec![1.0, 2.0], vec![1.0], vec![1.0]]),
                 Err(SparseError::InvalidShape { .. })
             ));
-            assert_eq!(run(&vec![Vec::new(); 4]).unwrap(), vec![Vec::<f64>::new(); 4]);
+            assert_eq!(
+                run(&vec![Vec::new(); 4]).unwrap(),
+                vec![Vec::<f64>::new(); 4]
+            );
         }
         let invalid = vec![vec![1.0; 4], vec![1.0; 3]];
         assert!(matches!(
