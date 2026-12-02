@@ -188,6 +188,8 @@ jobs:
               cargo test --locked -p fsci-stats --test permutation_scipy -- --nocapture
               ;;
             signal-state)
+              cargo test --locked -p fsci-signal --lib cspline1d -- --nocapture
+              cargo test --locked -p fsci-signal --test spline_smoothing -- --nocapture
               cargo test --locked -p fsci-signal --test state_space_mimo -- --nocapture
               cargo test --locked -p fsci-signal --test cont2discrete_mimo -- --nocapture
               cargo test --locked -p fsci-signal --lib frequency_response -- --nocapture

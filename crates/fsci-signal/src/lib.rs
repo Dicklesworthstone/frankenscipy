@@ -15166,19 +15166,92 @@ fn spline1d_coeff(signal: &[f64], zi: f64, gain: f64) -> Vec<f64> {
 }
 
 /// Compute cubic-spline coefficients of a 1-D signal under mirror-symmetric
-/// boundary conditions, matching `scipy.signal.cspline1d(signal, lamb=0.0)`.
+/// boundary conditions, matching `scipy.signal.cspline1d(signal, lamb)`.
 ///
 /// Convolving the returned coefficients with the length-3 FIR window
-/// `[1, 4, 1] / 6` (mirror-symmetric) reconstructs the signal. Only the
-/// non-smoothing case `lamb == 0` is supported; a nonzero smoothing parameter
-/// returns an error.
+/// `[1, 4, 1] / 6` (mirror-symmetric) reconstructs the signal when `lamb == 0`.
+/// Nonzero `lamb` selects the two-pole cubic smoothing filter; the returned
+/// coefficients can be evaluated with [`cspline1d_eval`]. Its finite-record
+/// boundary sums match SciPy's one-dimensional filter, including the first
+/// two causal states (which differ from [`cspline2d`]).
+///
+/// Smoothing requires at least three finite samples and a finite `lamb` above
+/// `1/144`, the real-pole-parameter domain of SciPy's smoothing formula. The
+/// singular boundary and any unrepresentable filter coefficients or outputs
+/// return an error instead of non-finite spline coefficients. `lamb == 0`
+/// retains the interpolation behavior, including empty and singleton inputs.
 pub fn cspline1d(signal: &[f64], lamb: f64) -> Result<Vec<f64>, SignalError> {
-    if lamb != 0.0 {
-        return Err(SignalError::InvalidArgument(
-            "cspline1d smoothing (lamb != 0) is not supported".to_string(),
+    if lamb == 0.0 {
+        return Ok(spline1d_coeff(signal, -2.0 + 3.0_f64.sqrt(), 6.0));
+    }
+    if !lamb.is_finite() || lamb <= 1.0 / 144.0 {
+        return Err(SignalError::InvalidParameter {
+            detail: "cspline1d lamb must be zero or finite and greater than 1/144".to_string(),
+        });
+    }
+    if signal.len() < 3 {
+        return Err(SignalError::InvalidInputLength {
+            expected: 3,
+            actual: signal.len(),
+        });
+    }
+    validate_real_values_finite(signal, "cspline1d smoothing samples must be finite")?;
+
+    let (rho, omega) = compute_root_from_lambda(lamb);
+    let rsq = rho * rho;
+    let a2 = 2.0 * rho * omega.cos();
+    let cs = 1.0 - a2 + rsq;
+    if !rho.is_finite() || !omega.is_finite() || omega == 0.0 || rsq == 1.0 {
+        return Err(SignalError::NumericalFailure(
+            "cspline1d smoothing pole parameters are not representable".to_string(),
         ));
     }
-    Ok(spline1d_coeff(signal, -2.0 + 3.0_f64.sqrt(), 6.0))
+
+    let n = signal.len();
+    let hc = |k| iir2_hc(k, cs, rho, omega);
+    let hs = |k: i64| {
+        // iir2_hs stores rho squared for the ordinary positive-radius IIR.
+        // SciPy's cubic formula can select a negative rho for small lamb;
+        // preserve its alternating powers in the finite boundary sums too.
+        let value = iir2_hs(k, cs, rsq, omega);
+        if rho < 0.0 && k.unsigned_abs() % 2 == 1 {
+            -value
+        } else {
+            value
+        }
+    };
+    let mut causal0 = 0.0;
+    let mut causal1 = 0.0;
+    let mut reverse0 = 0.0;
+    let mut reverse1 = 0.0;
+    for (k, &value) in signal.iter().enumerate() {
+        let k_signed = k as i64;
+        causal0 += hc(k_signed + 1) * value;
+        causal1 += hc(k_signed + 2) * value;
+        let reversed = signal[n - 1 - k];
+        reverse0 += (hs(k_signed) + hs(k_signed + 1)) * reversed;
+        reverse1 += (hs(k_signed - 1) + hs(k_signed + 2)) * reversed;
+    }
+    causal0 += hc(0) * signal[0];
+    causal1 += hc(0) * signal[0] + hc(1) * signal[1];
+
+    let mut output = vec![0.0; n];
+    output[0] = causal0;
+    output[1] = causal1;
+    for i in 2..n {
+        output[i] = cs * signal[i] + a2 * output[i - 1] - rsq * output[i - 2];
+    }
+    output[n - 1] = reverse0;
+    output[n - 2] = reverse1;
+    for i in (0..n - 2).rev() {
+        output[i] = cs * output[i] + a2 * output[i + 1] - rsq * output[i + 2];
+    }
+    if output.iter().any(|value| !value.is_finite()) {
+        return Err(SignalError::NumericalFailure(
+            "cspline1d smoothing produced non-finite coefficients".to_string(),
+        ));
+    }
+    Ok(output)
 }
 
 /// Compute quadratic-spline coefficients of a 1-D signal under mirror-symmetric
@@ -37086,8 +37159,51 @@ for whole in [False, True]:
         for (g, e) in q.iter().zip(&qexp) {
             assert!((g - e).abs() < 1e-8, "quad {g} vs {e}");
         }
-        // Smoothing branch is rejected.
-        assert!(cspline1d(&s, 1.0).is_err());
+        // Quadratic smoothing remains unsupported by SciPy as well.
+        assert!(qspline1d(&s, 1.0).is_err());
+    }
+
+    #[test]
+    fn cspline1d_smoothing_matches_finite_record_boundary_states() {
+        // SciPy 1.17.1: the unequal first two samples expose the distinct
+        // one-dimensional causal initialization; a symmetric-IIR wrapper
+        // would give a different curve near the left boundary.
+        let signal = [1.0, 3.0, 2.0, 5.0, 4.0];
+        let coefficients = cspline1d(&signal, 1.0).unwrap();
+        let expected = [
+            1.4195052215702426,
+            2.034597562239203,
+            2.92533101456909,
+            4.04015316382321,
+            4.364832464541742,
+        ];
+        for (actual, reference) in coefficients.iter().zip(expected) {
+            assert!((actual - reference).abs() < 1e-12, "{coefficients:?}");
+        }
+        let smoothed = cspline1d_eval(&coefficients, &[0.0, 1.0, 2.0, 3.0, 4.0], 1.0, 0.0).unwrap();
+        let roughness = |values: &[f64]| {
+            values
+                .windows(3)
+                .map(|window| (window[0] - 2.0 * window[1] + window[2]).powi(2))
+                .sum::<f64>()
+        };
+        assert!(roughness(&smoothed) < roughness(&signal));
+    }
+
+    #[test]
+    fn cspline1d_smoothing_rejects_invalid_or_unrepresentable_inputs() {
+        let signal = [1.0, 3.0, 2.0, 5.0, 4.0];
+        for lamb in [-1.0, 1e-6, 1.0 / 144.0, f64::NAN, f64::INFINITY] {
+            assert!(cspline1d(&signal, lamb).is_err(), "lamb={lamb}");
+        }
+        for len in 0..3 {
+            assert!(cspline1d(&signal[..len], 1.0).is_err());
+        }
+        assert!(cspline1d(&[1.0, f64::NAN, 2.0], 1.0).is_err());
+        assert!(cspline1d(&signal, 1e100).is_err());
+        assert!(cspline1d(&[f64::MAX; 5], 1.0).is_err());
+        assert!(cspline1d(&[], 0.0).unwrap().is_empty());
+        assert_eq!(cspline1d(&[1.0], 0.0).unwrap().len(), 1);
     }
 
     #[test]
