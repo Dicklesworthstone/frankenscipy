@@ -602,3 +602,192 @@ fn lsmr_condition_limit_preserves_strict_parity_and_hardened_scale_invariance() 
     assert_eq!(scale_sensitive_controls, 3);
     eprintln!("LSMR condition policy compared 9 strict SciPy cases and 9 hardened invariants");
 }
+
+#[test]
+fn hardened_zero_rhs_warm_starts_match_scipy_correction_problems() {
+    let base_cases: [(&'static str, &[&[f64]], &[f64]); 5] = [
+        (
+            "zero_rhs_diagonal_nullspace",
+            &[&[2.0, 0.0, 0.0], &[0.0, 4.0, 0.0], &[0.0, 0.0, 0.0]],
+            &[2.0, -3.0, 5.0],
+        ),
+        (
+            "zero_rhs_wide_nullspace",
+            &[&[1.0, 0.0, 1.0], &[0.0, 2.0, 1.0]],
+            &[3.0, -4.0, 5.0],
+        ),
+        (
+            "zero_rhs_tall_coupled",
+            &[&[1.0, 2.0], &[2.0, 1.0], &[1.0, -1.0]],
+            &[2.0, -3.0],
+        ),
+        (
+            "zero_rhs_zero_operator",
+            &[&[0.0, 0.0], &[0.0, 0.0]],
+            &[2.0, -3.0],
+        ),
+        (
+            "zero_rhs_stationary_nullspace",
+            &[&[1.0, 0.0], &[0.0, 0.0]],
+            &[0.0, 5.0],
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (id, a, start) in base_cases {
+        for damping in [0.0, -2.0, 2.0] {
+            let mut case = Case::new(id, a, &vec![0.0; a.len()]);
+            case.atol = 1e-12;
+            case.btol = 1e-12;
+            case.conlim = 0.0;
+            case.max_iter = Some(20);
+            case.damp = damping;
+            case.x0 = Some(start.to_vec());
+            cases.push(case);
+        }
+    }
+    let script = r#"
+import json, sys
+import numpy as np
+import scipy
+from scipy.sparse import csr_matrix
+from scipy.sparse.linalg import lsmr
+assert scipy.__version__ == "1.17.1", scipy.__version__
+assert np.__version__ == "2.4.3", np.__version__
+results = []
+for c in json.load(sys.stdin):
+    dense = np.asarray(c["a"], dtype=float)
+    a, start = csr_matrix(dense), np.asarray(c["x0"], dtype=float)
+    b = np.asarray(c["b"], dtype=float)
+    options = dict(atol=c["atol"], btol=c["btol"], conlim=c["conlim"],
+                   maxiter=c["maxiter"], damp=c["damp"])
+    strict = lsmr(a, b, x0=start, **options)
+    correction_rhs = b - a @ start
+    correction = lsmr(a, correction_rhs, **options)
+    assert correction[1] in (0, 1, 2, 4, 5)
+    x = start + correction[0]
+    augmented = np.vstack([dense, abs(c["damp"]) * np.eye(len(start))])
+    target = np.concatenate([correction_rhs, np.zeros(len(start))])
+    independent = start + np.linalg.lstsq(augmented, target, rcond=None)[0]
+    assert np.allclose(x, independent, rtol=1e-11, atol=1e-12)
+    residual = np.concatenate([a @ x - b, c["damp"] * (x - start)])
+    assert np.isfinite(residual).all() and np.isfinite(x).all()
+    results.append({
+        "id": c["id"], "x": x.tolist(),
+        "normr": float(np.linalg.norm(residual)),
+        "initial_norm": float(np.linalg.norm(correction_rhs)),
+        "strict": {
+            "x": strict[0].tolist(), "istop": int(strict[1]),
+            "iterations": int(strict[2]),
+            "diagnostics": [float(v) for v in strict[3:]],
+        },
+    })
+print(json.dumps(results, allow_nan=False))
+"#;
+    let Some(expected) = run_oracle(script, &cases) else {
+        return;
+    };
+    let expected = expected.as_array().expect("oracle correction results");
+    assert_eq!(expected.len(), cases.len());
+    let mut compared = 0;
+    let mut repaired = 0;
+    for (case, expected) in cases.iter().zip(expected) {
+        assert_eq!(expected["id"].as_str(), Some(case.id));
+        let initial_norm = expected["initial_norm"].as_f64().expect("initial norm");
+        let start = case.x0.as_deref().expect("warm start");
+        let dense = DenseLinearOperator::from_rows(&case.a).expect("dense operator");
+        let sparse = sparse_matrix(&case.a);
+        let matrix_free = FunctionOperator::new(dense.shape(), |x| dense.matvec(x))
+            .with_rmatvec(|x| dense.rmatvec(x));
+        for (kind, operator) in [
+            ("dense", &dense as &dyn LinearOperator),
+            ("csr", &sparse as &dyn LinearOperator),
+            ("matrix_free", &matrix_free as &dyn LinearOperator),
+        ] {
+            let strict =
+                lsmr_with_options(operator, &case.b, case.options()).expect("Strict LSMR");
+            assert!(
+                compare(&strict, &expected["strict"]),
+                "{} / {kind}: strict={strict:?}, oracle={expected}",
+                case.id
+            );
+            let detailed = lsmr_with_options(
+                operator,
+                &case.b,
+                LsmrOptions {
+                    mode: RuntimeMode::Hardened,
+                    ..case.options()
+                },
+            )
+            .expect("Hardened LSMR correction");
+            assert!(matches!(detailed.istop, 0 | 1 | 2 | 4 | 5), "{detailed:?}");
+            let basic = lsmr_regularized(
+                operator,
+                &case.b,
+                case.damp,
+                Some(start),
+                IterativeSolveOptions {
+                    mode: RuntimeMode::Hardened,
+                    tol: case.atol,
+                    max_iter: case.max_iter,
+                    ..IterativeSolveOptions::default()
+                },
+            )
+            .expect("Hardened LSMR correction without diagnostics");
+            assert!(basic.converged, "{basic:?}");
+            let reference = expected["x"].as_array().expect("oracle solution");
+            for solution in [&basic.solution, &detailed.solution] {
+                for (&actual, expected) in solution.iter().zip(reference) {
+                    assert!(close(actual, expected.as_f64().expect("finite solution")));
+                }
+                let residual = operator.matvec(solution).expect("actual residual");
+                let gradient = operator.rmatvec(&residual).expect("normal residual");
+                for ((&normal, (&x, &x0)), index) in gradient
+                    .iter()
+                    .zip(solution.iter().zip(start))
+                    .zip(0..solution.len())
+                {
+                    assert!(
+                        close(normal + case.damp.powi(2) * (x - x0), 0.0),
+                        "{} / {kind}: normal equation {index}",
+                        case.id
+                    );
+                }
+            }
+            let actual_residual = operator
+                .matvec(&basic.solution)
+                .expect("recompute returned residual")
+                .iter()
+                .fold(0.0_f64, |norm, &value| norm.hypot(value));
+            let relative_residual = if initial_norm == 0.0 {
+                0.0
+            } else {
+                actual_residual / initial_norm
+            };
+            assert!(close(basic.residual_norm, relative_residual));
+            assert!(close(
+                detailed.normr,
+                expected["normr"].as_f64().expect("augmented residual")
+            ));
+            if initial_norm == 0.0 {
+                assert_eq!(basic.iterations, 0);
+                assert_eq!(detailed.iterations, 0);
+            } else {
+                assert!(basic.iterations > 0);
+                assert!(detailed.iterations > 0);
+            }
+            if initial_norm > 0.0 && case.damp != 0.0 {
+                assert!(strict.solution.iter().all(|&x| x == 0.0));
+                assert!(detailed.solution.iter().any(|x| x.abs() > 0.1));
+                repaired += 1;
+            }
+            compared += 3;
+            eprintln!(
+                "{} / {kind}: damping={} strict_iterations={} hardened_iterations={}",
+                case.id, case.damp, strict.iterations, detailed.iterations
+            );
+        }
+    }
+    assert_eq!(compared, 135);
+    assert_eq!(repaired, 18);
+    eprintln!("LSMR zero-rhs policy compared 45 strict SciPy cases and 90 hardened corrections");
+}

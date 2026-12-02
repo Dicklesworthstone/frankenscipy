@@ -13986,6 +13986,13 @@ pub struct LsmrResult {
 /// can use that approximate step. Invalid controls, dimensions, non-finite
 /// inputs, or operator failures return a typed error.
 ///
+/// With a zero right-hand side, strict mode preserves SciPy's zero-solution
+/// shortcut for a nonstationary warm start. Hardened mode instead solves the
+/// stated regularized correction problem: it retains `x0`'s nullspace part,
+/// uses `||A*x0||` as the right-hand-side scale for stopping, and measures
+/// the correction `x - x0` in its backward-error tests. Returned `normx`
+/// still measures `x`; `normr` includes the damping of the correction.
+///
 /// Reference: `scipy/sparse/linalg/_isolve/lsmr.py`, SciPy 1.17.1.
 pub fn lsmr_with_options(
     a: &dyn LinearOperator,
@@ -14072,7 +14079,7 @@ pub fn lsmr_with_options(
     let mut iterations = 0;
     // SciPy checks stationarity before a zero rhs, which matters for a warm
     // start in the operator's nullspace.
-    if alpha == 0.0 || beta == 0.0 || normb == 0.0 {
+    if alpha == 0.0 || beta == 0.0 || (normb == 0.0 && options.mode == RuntimeMode::Strict) {
         if alpha != 0.0 && beta != 0.0 && normb == 0.0 {
             x.fill(0.0);
         }
@@ -14088,6 +14095,12 @@ pub fn lsmr_with_options(
         });
     }
 
+    // The homogeneous system is not a zero objective when damping penalizes
+    // departure from a nonstationary x0. Use the equivalent zero-start
+    // correction problem's scales in Hardened mode, without discarding the
+    // warm start or dividing by the original zero right-hand-side norm.
+    let zero_rhs_correction = normb == 0.0;
+    let stopping_rhs_norm = if zero_rhs_correction { beta } else { normb };
     let max_iter = options.max_iter.unwrap_or(m.min(n));
     let ctol = if options.conlim > 0.0 {
         1.0 / options.conlim
@@ -14144,7 +14157,16 @@ pub fn lsmr_with_options(
         }
         conda = max_r_bar.max(step.rho_temp) / min_r_bar.min(step.rho_temp);
         normx = vec_norm(&x);
-        if !normr.is_finite() || !norma.is_finite() || !normx.is_finite() {
+        let stopping_normx = if zero_rhs_correction {
+            options.x0.map_or(normx, |start| vec_norm_diff(&x, start))
+        } else {
+            normx
+        };
+        if !normr.is_finite()
+            || !norma.is_finite()
+            || !normx.is_finite()
+            || !stopping_normx.is_finite()
+        {
             return Err(SparseError::NonFiniteInput {
                 message: "lsmr arithmetic produced non-finite residual or solution norms"
                     .to_string(),
@@ -14153,13 +14175,13 @@ pub fn lsmr_with_options(
 
         let test2 = lsmr_relative_normal_residual(step.normar, norma, normr);
         let test3 = 1.0 / conda;
-        let ax_norm = ScaledValue::from_f64(norma).mul(ScaledValue::from_f64(normx));
+        let ax_norm = ScaledValue::from_f64(norma).mul(ScaledValue::from_f64(stopping_normx));
         let scaled_residual = ScaledValue::from_f64(normr)
-            .div(ScaledValue::from_f64(normb).add(ax_norm))
+            .div(ScaledValue::from_f64(stopping_rhs_norm).add(ax_norm))
             .to_f64()
             .unwrap_or(f64::INFINITY);
         let compatible_tolerance = ScaledValue::from_f64(options.btol)
-            .mul(ScaledValue::from_f64(normb))
+            .mul(ScaledValue::from_f64(stopping_rhs_norm))
             .add(ScaledValue::from_f64(options.atol).mul(ax_norm));
         let stationary = lsmr_normal_residual_within(step.normar, norma, normr, options.atol);
         // Later tests override earlier ones. In particular, convergence on
@@ -14320,6 +14342,13 @@ pub fn lsmr_damped(
 /// pulls the answer toward the GUESS rather than toward the origin. A caller who
 /// supplies both expecting ridge-regression-toward-zero gets shrinkage toward
 /// their starting point instead.
+///
+/// For `b = 0` and a nonstationary guess, strict mode preserves SciPy's early
+/// zero-solution shortcut. Hardened mode solves the correction problem above,
+/// including the undamped case where `x0`'s nullspace component must survive.
+/// Its reported residual is recomputed at the returned `x` and normalized by
+/// `||A*x0||`, because division by `||b|| = 0` is undefined. A stationary
+/// guess, including an all-zero operator, returns unchanged with zero residual.
 pub fn lsmr_regularized(
     a: &dyn LinearOperator,
     b: &[f64],
@@ -14366,7 +14395,7 @@ fn lsmr_impl(
     let a: &dyn LinearOperator = if a.as_csr().is_some() { a } else { &checked };
 
     let b_norm = finite_least_squares_norm(vec_norm(b))?;
-    if rhs_is_zero(b_norm) {
+    if rhs_is_zero(b_norm) && options.mode == RuntimeMode::Strict {
         if let Some(start) = x0 {
             let ax = a.matvec(start)?;
             if finite_least_squares_norm(vec_norm(&ax))? == 0.0 {
@@ -14379,9 +14408,8 @@ fn lsmr_impl(
                 });
             }
         }
-        // Unlike lsqr_impl (where SciPy's answer for b = 0 with a guess divides by zero and fsci
-        // solves the damped correction problem instead), lsmr keeps SciPy's behaviour for
-        // a nonstationary guess. SciPy tests stationarity before this zero-rhs shortcut.
+        // Retain SciPy's nonstationary zero-rhs shortcut only in strict mode.
+        // Hardened mode continues through the regularized correction below.
         return Ok(IterativeSolveResult {
             solution: vec![0.0; n],
             // status: SciPy's zero-rhs shortcut after the stationary-start check.
@@ -14406,10 +14434,10 @@ fn lsmr_impl(
     //
     // `beta_0` and `b_norm` are the same number only when `x0` is absent, and
     // conflating them is the easy mistake here: `beta_0` drives the ITERATION
-    // while `b_norm` is the denominator of the reported RELATIVE RESIDUAL, which
-    // stays relative to `b` regardless of where the solve started. Reusing
-    // `beta_0` as the denominator would make a warm start look better than a
-    // cold one on the same problem purely by rescaling its own yardstick.
+    // while `b_norm` is the denominator of the reported RELATIVE RESIDUAL for
+    // a nonzero rhs. Reusing `beta_0` there would make a warm start look better
+    // than a cold one purely by rescaling its own yardstick. Hardened zero-rhs
+    // corrections need a separate reference scale, chosen below.
     let (mut u, beta_0) = match x0 {
         None => (b.to_vec(), b_norm),
         Some(start) => {
@@ -14430,6 +14458,10 @@ fn lsmr_impl(
             residual_norm: 0.0,
         });
     }
+    // In Hardened mode a zero rhs can have a nonzero warm-start correction.
+    // Normalize its original residual by ||A*x0||, just as for a zero-start
+    // solve of A*dx = -A*x0. All nonzero-rhs calls retain their original scale.
+    let residual_scale = if b_norm == 0.0 { beta_0 } else { b_norm };
     for entry in &mut u {
         *entry /= beta_0;
     }
@@ -14448,8 +14480,8 @@ fn lsmr_impl(
         // A^T r = 0 at the starting point, so the starting point already
         // minimizes -- x0 if one was given, else 0. The reported residual is
         // that point's, which is 1.0 only in the cold-start case where the
-        // residual IS b.
-        let residual_norm = beta_0 / b_norm;
+        // residual IS b, or a Hardened zero-rhs correction.
+        let residual_norm = beta_0 / residual_scale;
         return Ok(IterativeSolveResult {
             solution: x0.map_or_else(|| vec![0.0; n], <[f64]>::to_vec),
             // status: alpha = 0 proves exact normal-equation stationarity,
@@ -14483,7 +14515,7 @@ fn lsmr_impl(
             false,
         )?;
         let Some(step) = recurrence.advance(alpha, beta, damp, &v, &mut x) else {
-            let residual_norm = least_squares_relative_residual(a, b, &x, b_norm)?;
+            let residual_norm = least_squares_relative_residual(a, b, &x, residual_scale)?;
             return Ok(IterativeSolveResult {
                 solution: x,
                 converged: residual_norm <= options.tol,
@@ -14493,7 +14525,7 @@ fn lsmr_impl(
         };
         finite_least_squares_norm(step.normr)?;
         finite_least_squares_norm(vec_norm(&x))?;
-        let estimated_residual = step.normr / b_norm;
+        let estimated_residual = step.normr / residual_scale;
 
         // SciPy's istop=2, in LSMR's own quantities: ‖Aᵀr‖ is estimated by
         // |ζ̄|, and `x` is the least-squares solution once that goes small
@@ -14509,7 +14541,7 @@ fn lsmr_impl(
         let a_norm = finite_least_squares_norm(a_norm_accumulated.hypot(beta))?;
         a_norm_accumulated = a_norm.hypot(alpha);
         if lsmr_normal_residual_within(step.normar, a_norm, step.normr, options.tol) {
-            let residual_norm = least_squares_relative_residual(a, b, &x, b_norm)?;
+            let residual_norm = least_squares_relative_residual(a, b, &x, residual_scale)?;
             return Ok(IterativeSolveResult {
                 solution: x,
                 // status: istop 2, ‖Aᵀr‖ estimate |ζ̄|/(‖A‖·‖r‖) ≤ tol (least-squares optimal)
@@ -14525,7 +14557,7 @@ fn lsmr_impl(
         // Golub-Kahan has terminated exactly when α or β is zero; below that it
         // is still producing information, however small the matrix happens to be.
         if estimated_residual <= options.tol || alpha == 0.0 || beta == 0.0 {
-            let residual_norm = least_squares_relative_residual(a, b, &x, b_norm)?;
+            let residual_norm = least_squares_relative_residual(a, b, &x, residual_scale)?;
             return Ok(IterativeSolveResult {
                 solution: x,
                 // status: estimated relative residual <= tol, or exact
@@ -14537,7 +14569,7 @@ fn lsmr_impl(
         }
     }
 
-    let residual_norm = least_squares_relative_residual(a, b, &x, b_norm)?;
+    let residual_norm = least_squares_relative_residual(a, b, &x, residual_scale)?;
     Ok(IterativeSolveResult {
         solution: x,
         converged: residual_norm <= options.tol,
@@ -14862,6 +14894,163 @@ mod lsmr_options_tests {
             assert_eq!(result.residual_norm, 0.0);
             assert_eq!(result.solution, start);
         }
+    }
+
+    #[test]
+    fn lsmr_hardened_zero_rhs_solves_the_damped_correction() {
+        let a = dense(&[
+            &[2.0, 0.0, 0.0],
+            &[0.0, 4.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+        ]);
+        let start = [2.0, -3.0, 5.0];
+        let rhs = [0.0; 4];
+        let initial_residual = 4.0_f64.hypot(12.0);
+        for damping in [0.0_f64, 1.0, -1.0, 3.0] {
+            let squared = damping * damping;
+            let expected = [
+                2.0 * squared / (4.0 + squared),
+                -3.0 * squared / (16.0 + squared),
+                5.0,
+            ];
+            let basic = lsmr_regularized(
+                &a,
+                &rhs,
+                damping,
+                Some(&start),
+                IterativeSolveOptions {
+                    mode: RuntimeMode::Hardened,
+                    tol: 1e-12,
+                    max_iter: Some(20),
+                    ..IterativeSolveOptions::default()
+                },
+            )
+            .expect("Hardened homogeneous correction");
+            assert!(basic.converged, "{basic:?}");
+            assert!(basic.iterations > 0, "{basic:?}");
+            let detailed = lsmr_with_options(
+                &a,
+                &rhs,
+                LsmrOptions {
+                    mode: RuntimeMode::Hardened,
+                    atol: 1e-12,
+                    btol: 1e-12,
+                    conlim: 0.0,
+                    max_iter: Some(20),
+                    damp: damping,
+                    x0: Some(&start),
+                },
+            )
+            .expect("Hardened homogeneous correction diagnostics");
+            assert!(matches!(detailed.istop, 1 | 2 | 4 | 5), "{detailed:?}");
+            assert!(detailed.iterations > 0, "{detailed:?}");
+            for solution in [&basic.solution, &detailed.solution] {
+                for (&actual, &expected) in solution.iter().zip(&expected) {
+                    close(actual, expected);
+                }
+                for ((&diagonal, &x), &x0) in
+                    [2.0, 4.0, 0.0].iter().zip(solution).zip(&start)
+                {
+                    close(diagonal * diagonal * x + squared * (x - x0), 0.0);
+                }
+            }
+            let basic_residual = (2.0 * basic.solution[0]).hypot(4.0 * basic.solution[1]);
+            close(basic.residual_norm, basic_residual / initial_residual);
+            let augmented_residual = detailed
+                .solution
+                .iter()
+                .zip(&start)
+                .fold(
+                    (2.0 * detailed.solution[0]).hypot(4.0 * detailed.solution[1]),
+                    |norm, (&x, &x0)| norm.hypot(damping * (x - x0)),
+                );
+            close(detailed.normr, augmented_residual);
+            close(detailed.normx, vec_norm(&detailed.solution));
+        }
+    }
+
+    #[test]
+    fn lsmr_hardened_zero_rhs_preserves_stationary_and_zero_operator_guesses() {
+        let cases = [
+            (dense(&[&[1.0, 0.0]]), vec![0.0, 5.0]),
+            (dense(&[&[0.0, 0.0], &[0.0, 0.0]]), vec![2.0, -3.0]),
+        ];
+        for (a, start) in cases {
+            let rhs = vec![0.0; a.shape().rows];
+            for damping in [0.0, 0.5, -0.5] {
+                let basic = lsmr_regularized(
+                    &a,
+                    &rhs,
+                    damping,
+                    Some(&start),
+                    IterativeSolveOptions {
+                        mode: RuntimeMode::Hardened,
+                        ..IterativeSolveOptions::default()
+                    },
+                )
+                .expect("stationary Hardened correction");
+                assert_eq!(basic.solution, start);
+                assert!(basic.converged);
+                assert_eq!(basic.iterations, 0);
+                assert_eq!(basic.residual_norm, 0.0);
+                let detailed = lsmr_with_options(
+                    &a,
+                    &rhs,
+                    LsmrOptions {
+                        mode: RuntimeMode::Hardened,
+                        damp: damping,
+                        x0: Some(&start),
+                        ..LsmrOptions::default()
+                    },
+                )
+                .expect("stationary Hardened correction diagnostics");
+                assert_eq!(detailed.solution, start);
+                assert_eq!(detailed.istop, 0);
+                assert_eq!(detailed.iterations, 0);
+                assert_eq!(detailed.normr, 0.0);
+                assert_eq!(detailed.normar, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn lsmr_hardened_zero_rhs_honors_the_iteration_limit() {
+        let a = dense(&[&[1.0, 0.0, 0.0], &[0.0, 0.1, 0.0], &[0.0, 0.0, 0.01]]);
+        let start = [2.0, -3.0, 4.0];
+        let detailed = lsmr_with_options(
+            &a,
+            &[0.0; 3],
+            LsmrOptions {
+                mode: RuntimeMode::Hardened,
+                atol: 0.0,
+                btol: 0.0,
+                conlim: 0.0,
+                max_iter: Some(1),
+                damp: 0.2,
+                x0: Some(&start),
+            },
+        )
+        .expect("limited Hardened correction");
+        assert_eq!(detailed.istop, 7);
+        assert_eq!(detailed.iterations, 1);
+        assert!(detailed.normar > 1e-4);
+        let basic = lsmr_regularized(
+            &a,
+            &[0.0; 3],
+            0.2,
+            Some(&start),
+            IterativeSolveOptions {
+                mode: RuntimeMode::Hardened,
+                tol: 0.0,
+                max_iter: Some(1),
+                ..IterativeSolveOptions::default()
+            },
+        )
+        .expect("limited Hardened correction without diagnostics");
+        assert!(!basic.converged, "{basic:?}");
+        assert_eq!(basic.iterations, 1);
+        assert!(basic.residual_norm > 0.0);
     }
 
     #[test]
