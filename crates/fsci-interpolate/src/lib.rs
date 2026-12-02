@@ -988,6 +988,23 @@ impl PchipInterpolator {
         }
         par_query_map(x_new, 24, |&xi| self.eval(xi))
     }
+
+    /// The `nu`-th piecewise derivative, with the same end-piece extrapolation.
+    /// Orders above three return zero; order zero preserves the fitted values.
+    pub fn derivative(&self, nu: usize) -> PPoly {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).derivative(nu)
+    }
+
+    /// A continuous `nu`-fold primitive, with integration constants zero at the
+    /// first data point. The result can be differentiated or integrated again.
+    pub fn antiderivative(&self, nu: usize) -> PPoly {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).antiderivative(nu)
+    }
+
+    /// Integrate the fitted interpolant, extending the end pieces outside the data.
+    pub fn integrate(&self, a: f64, b: f64) -> f64 {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).integrate(a, b)
+    }
 }
 
 /// One-shot PCHIP (piecewise cubic Hermite) interpolation: build a
@@ -1353,6 +1370,23 @@ impl Akima1DInterpolator {
         }
         par_query_map(x_new, 24, |&xi| self.eval(xi))
     }
+
+    /// The `nu`-th piecewise derivative. Like this type's `eval`, end pieces
+    /// extend outside the data (`extrapolate=True` for SciPy's Akima interpolator).
+    pub fn derivative(&self, nu: usize) -> PPoly {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).derivative(nu)
+    }
+
+    /// A continuous `nu`-fold primitive with integration constants zero at the
+    /// first data point, preserving this type's end-piece extrapolation.
+    pub fn antiderivative(&self, nu: usize) -> PPoly {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).antiderivative(nu)
+    }
+
+    /// Integrate the fitted interpolant, using the same extrapolation as `eval`.
+    pub fn integrate(&self, a: f64, b: f64) -> f64 {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).integrate(a, b)
+    }
 }
 
 /// Cubic Hermite spline: piecewise cubic interpolant with user-specified
@@ -1431,6 +1465,23 @@ impl CubicHermiteSpline {
             return v;
         }
         par_query_map(x_new, 24, |&xi| self.eval(xi))
+    }
+
+    /// The `nu`-th piecewise derivative, preserving end-piece extrapolation.
+    /// Order one reproduces the supplied derivatives at the data knots.
+    pub fn derivative(&self, nu: usize) -> PPoly {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).derivative(nu)
+    }
+
+    /// A continuous `nu`-fold primitive with integration constants zero at the
+    /// first data point, represented as a reusable piecewise polynomial.
+    pub fn antiderivative(&self, nu: usize) -> PPoly {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).antiderivative(nu)
+    }
+
+    /// Integrate the fitted interpolant, extending the end pieces outside the data.
+    pub fn integrate(&self, a: f64, b: f64) -> f64 {
+        PPoly::from_cubic_coefficients(&self.x, &self.coeffs).integrate(a, b)
     }
 }
 
@@ -7307,17 +7358,22 @@ pub fn polyval(coeffs: &[f64], x: f64) -> f64 {
 /// Piecewise polynomial representation.
 ///
 /// Stores polynomial coefficients for each interval between breakpoints.
-/// Matches `scipy.interpolate.PPoly`.
+/// Matches the real, scalar `scipy.interpolate.PPoly` with end-piece extrapolation.
+#[derive(Debug, Clone)]
 pub struct PPoly {
     /// Coefficients: `c[i][j]` is the j-th coefficient (highest degree first)
-    /// for the i-th interval.
+    /// for the i-th interval. Each interval may have its own degree.
     pub c: Vec<Vec<f64>>,
-    /// Breakpoints (n+1 values for n intervals).
+    /// Breakpoints (n+1 values for n intervals), in increasing or decreasing order.
+    /// Repeated breakpoints represent zero-width intervals.
     pub x: Vec<f64>,
 }
 
 impl PPoly {
     /// Create a piecewise polynomial from coefficients and breakpoints.
+    ///
+    /// Each coefficient row must be nonempty. Breakpoints must be monotone;
+    /// either direction and repeated knots are accepted, as in SciPy.
     pub fn new(c: Vec<Vec<f64>>, x: Vec<f64>) -> Result<Self, InterpError> {
         if c.is_empty() {
             return Err(InterpError::TooFewPoints {
@@ -7329,16 +7385,36 @@ impl PPoly {
             return Err(InterpError::InvalidArgument {
                 detail: format!(
                     "need {} intervals for {} breakpoints, got {}",
-                    x.len() - 1,
+                    x.len().saturating_sub(1),
                     x.len(),
                     c.len()
                 ),
             });
         }
+        if c.iter().any(Vec::is_empty) {
+            return Err(InterpError::InvalidArgument {
+                detail: "each polynomial must have at least one coefficient".to_string(),
+            });
+        }
+        if !x.windows(2).all(|w| w[0] <= w[1]) && !x.windows(2).all(|w| w[0] >= w[1]) {
+            return Err(InterpError::InvalidArgument {
+                detail: "breakpoints must be sorted in increasing or decreasing order".to_string(),
+            });
+        }
         Ok(Self { c, x })
     }
 
+    fn from_cubic_coefficients(x: &[f64], coeffs: &[[f64; 4]]) -> Self {
+        Self {
+            c: coeffs.iter().map(|&[a, b, c, d]| vec![d, c, b, a]).collect(),
+            x: x.to_vec(),
+        }
+    }
+
     /// Evaluate the piecewise polynomial at a point.
+    ///
+    /// At an interior breakpoint the next piece in knot order is used; the last
+    /// interval includes the final breakpoint. End pieces extend outside the data.
     pub fn evaluate(&self, xval: f64) -> f64 {
         if xval.is_nan() {
             return f64::NAN;
@@ -7348,15 +7424,14 @@ impl PPoly {
     }
 
     fn segment(&self, xval: f64) -> usize {
-        // Find interval: largest i in 1..n with x[i] <= xval, else 0. Binary search
-        // over the sorted breakpoints — byte-identical to the former O(n) linear
-        // scan (`partition_point` counts the leading run of x[i] <= xval), O(log n)
-        // per point. frankenscipy-2jmet.
         let n = self.x.len() - 1;
         if n == 0 {
             0
-        } else {
+        } else if self.x[n] >= self.x[0] {
+            // Preserve the ascending binary search and right-hand knot convention.
             self.x[1..n].partition_point(|&xi| xval >= xi)
+        } else {
+            self.x[1..n].partition_point(|&xi| xval <= xi)
         }
     }
 
@@ -7369,7 +7444,7 @@ impl PPoly {
     /// Evaluate at multiple points.
     pub fn evaluate_many(&self, xs: &[f64]) -> Vec<f64> {
         let sorted_non_nan = !xs.iter().any(|x| x.is_nan()) && xs.windows(2).all(|w| w[0] <= w[1]);
-        if sorted_non_nan {
+        if self.x[self.x.len() - 1] >= self.x[0] && sorted_non_nan {
             let n = self.x.len() - 1;
             let mut seg = 0usize;
             return xs
@@ -7386,6 +7461,129 @@ impl PPoly {
         }
 
         xs.iter().map(|&x| self.evaluate(x)).collect()
+    }
+
+    /// Differentiate each polynomial piece `nu` times.
+    ///
+    /// Order zero returns a copy. An order above a piece's degree gives the zero
+    /// polynomial. Knot selection and end-piece extrapolation are preserved;
+    /// jumps at knots do not introduce distributional derivatives.
+    pub fn derivative(&self, nu: usize) -> Self {
+        let c = self
+            .c
+            .iter()
+            .map(|coeffs| {
+                if nu >= coeffs.len() {
+                    return vec![0.0];
+                }
+                coeffs[..coeffs.len() - nu]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &coefficient)| {
+                        (0..nu).fold(coefficient, |value, order| {
+                            value * (coeffs.len() - index - order - 1) as f64
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            c,
+            x: self.x.clone(),
+        }
+    }
+
+    /// Integrate the piecewise polynomial `nu` times.
+    ///
+    /// Integration constants make the result and its first `nu - 1` derivatives
+    /// continuous at every knot, even when the original polynomial has jumps.
+    /// Those constants are zero at the first breakpoint. Order zero returns a
+    /// copy; end pieces continue to extrapolate.
+    pub fn antiderivative(&self, nu: usize) -> Self {
+        let mut result = self.clone();
+        for _ in 0..nu {
+            let mut at_knot = 0.0;
+            for (interval, coeffs) in result.c.iter_mut().enumerate() {
+                let count = coeffs.len();
+                for (index, coefficient) in coeffs.iter_mut().enumerate() {
+                    *coefficient /= (count - index) as f64;
+                }
+                coeffs.push(at_knot);
+                at_knot = polyval(coeffs, self.x[interval + 1] - self.x[interval]);
+            }
+        }
+        result
+    }
+
+    /// Definite integral from `a` to `b`, including partial intervals and
+    /// end-piece extrapolation. Reversing the bounds negates the result.
+    ///
+    /// Each intersected piece is integrated locally, so a large accumulated
+    /// primitive on earlier intervals cannot erase a small later integral.
+    /// A NaN bound returns NaN; equal finite bounds have zero integral.
+    pub fn integrate(&self, a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() {
+            return f64::NAN;
+        }
+        if a == b && a.is_finite() {
+            return 0.0;
+        }
+        let reversed = b < a;
+        let (lo, hi) = if reversed { (b, a) } else { (a, b) };
+        let ascending = self.x[self.x.len() - 1] >= self.x[0];
+        let (start, end) = if ascending { (lo, hi) } else { (hi, lo) };
+        let first = self.segment(start);
+        let last = self.segment(end);
+        let mut total = 0.0;
+        for interval in first..=last {
+            let left = if interval == first {
+                start
+            } else {
+                self.x[interval]
+            };
+            let right = if interval == last {
+                end
+            } else {
+                self.x[interval + 1]
+            };
+            total += Self::integrate_segment(
+                &self.c[interval],
+                left - self.x[interval],
+                right - self.x[interval],
+                right - left,
+            );
+        }
+        let total = if ascending { total } else { -total };
+        if reversed { -total } else { total }
+    }
+
+    fn integrate_segment(coeffs: &[f64], left: f64, right: f64, width: f64) -> f64 {
+        let Some((&leading, rest)) = coeffs.split_first() else {
+            return 0.0;
+        };
+        let count = coeffs.len();
+        let first = leading / count as f64;
+        if !left.is_finite() || !right.is_finite() || !width.is_finite() {
+            let primitive = |x: f64| {
+                let mut value = first;
+                for (index, &coefficient) in rest.iter().enumerate() {
+                    value = value * x + coefficient / (count - index - 1) as f64;
+                }
+                value * x
+            };
+            return primitive(right) - primitive(left);
+        }
+
+        // Horner's divided-difference recurrence for the local primitive:
+        // (F(right) - F(left)) / (right - left). Multiplying by the physical
+        // interval width avoids cancellation for very close integration bounds.
+        let mut at_left = first;
+        let mut divided_difference = 0.0;
+        for (index, &coefficient) in rest.iter().enumerate() {
+            divided_difference = divided_difference * right + at_left;
+            at_left = at_left * left + coefficient / (count - index - 1) as f64;
+        }
+        width * (divided_difference * right + at_left)
     }
 }
 
@@ -20913,5 +21111,475 @@ mod rch_source_freshness_tests {
         assert_eq!(capped, fingerprint_of(&long_x, &long_x, hardened));
         assert_ne!(capped, fingerprint_of(&long_tail, &long_x, hardened));
         assert_ne!(capped, fingerprint_of(&long_x, &long_tail, hardened));
+    }
+}
+
+#[cfg(test)]
+mod piecewise_calculus_tests {
+    use super::{Akima1DInterpolator, CubicHermiteSpline, PPoly, PchipInterpolator, polyval};
+    use std::process::Command;
+
+    fn agrees(actual: f64, expected: f64) -> bool {
+        if expected.is_nan() {
+            actual.is_nan()
+        } else if expected.is_finite() {
+            actual.is_finite() && (actual - expected).abs() <= 3e-11 * expected.abs().max(1.0)
+        } else {
+            actual == expected
+        }
+    }
+
+    fn close(actual: f64, expected: f64, label: &str) {
+        assert!(
+            agrees(actual, expected),
+            "{label}: got {actual:.17e}, expected {expected:.17e}"
+        );
+    }
+
+    #[test]
+    fn ppoly_calculus_preserves_jumps_and_primitive_continuity() {
+        let p = PPoly::new(
+            vec![vec![2.0, -3.0, 1.0], vec![1.0, 4.0], vec![7.0]],
+            vec![-1.0, 1.0, 2.0, 4.0],
+        )
+        .unwrap();
+        assert_eq!(p.derivative(0).c, p.c);
+        assert_eq!(p.antiderivative(0).c, p.c);
+        let derivative = p.derivative(1);
+        assert_eq!(derivative.c, vec![vec![4.0, -3.0], vec![1.0], vec![0.0]]);
+        assert_eq!(derivative.evaluate(1.0), 1.0);
+        assert_eq!(derivative.evaluate(2.0), 0.0);
+        assert_eq!(p.derivative(usize::MAX).c, vec![vec![0.0]; 3]);
+
+        let primitive = p.antiderivative(1);
+        for (&x, expected) in p.x.iter().zip([0.0, 4.0 / 3.0, 35.0 / 6.0, 119.0 / 6.0]) {
+            close(primitive.evaluate(x), expected, "continuous primitive");
+        }
+        close(p.integrate(-2.0, 5.0), 30.0, "extrapolated integral");
+        close(p.integrate(5.0, -2.0), -30.0, "reversed integral");
+
+        for order in 1..=4 {
+            let primitive = p.antiderivative(order);
+            let restored = primitive.derivative(order);
+            for (got, want) in restored.c.iter().zip(&p.c) {
+                assert_eq!(got.len(), want.len());
+                for (&got, &want) in got.iter().zip(want) {
+                    close(got, want, "differentiate primitive");
+                }
+            }
+            for derivative_order in 0..order {
+                let d = primitive.derivative(derivative_order);
+                close(d.evaluate(p.x[0]), 0.0, "anchored integration constant");
+                for interval in 1..p.c.len() {
+                    let left = polyval(&d.c[interval - 1], p.x[interval] - p.x[interval - 1]);
+                    let right = polyval(&d.c[interval], 0.0);
+                    close(left, right, "primitive derivative continuity");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ppoly_calculus_handles_descending_and_repeated_knots() {
+        for x in [
+            vec![-1.0, 1.0, 2.0, 4.0],
+            vec![4.0, 2.0, 1.0, -1.0],
+            vec![-1.0, 1.0, 1.0, 2.0, 4.0],
+            vec![4.0, 2.0, 2.0, 1.0, -1.0],
+        ] {
+            // Independent polynomial oracle: (offset + s)^3 on every piece.
+            let c = x[..x.len() - 1]
+                .iter()
+                .map(|&offset| {
+                    vec![
+                        1.0,
+                        3.0 * offset,
+                        3.0 * offset * offset,
+                        offset * offset * offset,
+                    ]
+                })
+                .collect();
+            let p = PPoly::new(c, x).unwrap();
+            let queries = [-2.0, -1.0, 0.0, 1.0, 2.0, 2.5, 4.0, 5.0];
+            let batch = p.evaluate_many(&queries);
+            let derivative = p.derivative(1);
+            let restored = p.antiderivative(2).derivative(2);
+            for (&q, got) in queries.iter().zip(batch) {
+                close(got, q * q * q, "knot-direction value");
+                close(derivative.evaluate(q), 3.0 * q * q, "knot-direction derivative");
+                close(restored.evaluate(q), q * q * q, "knot-direction primitive");
+            }
+            close(p.integrate(-2.0, 5.0), 609.0 / 4.0, "cubic integral");
+            close(p.integrate(5.0, -2.0), -609.0 / 4.0, "reversed cubic integral");
+        }
+
+        for (x, knot) in [
+            (vec![0.0, 1.0, 1.0, 3.0], 1.0),
+            (vec![3.0, 2.0, 2.0, 0.0], 2.0),
+        ] {
+            let p = PPoly::new(vec![vec![10.0], vec![99.0], vec![30.0]], x).unwrap();
+            assert_eq!(p.evaluate(knot), 30.0);
+            assert_eq!(p.integrate(0.0, 3.0), 70.0);
+        }
+    }
+
+    #[test]
+    fn ppoly_integrals_keep_local_scale_and_tiny_widths() {
+        let p = PPoly::new(vec![vec![1e300], vec![2.0]], vec![0.0, 1.0, 2.0]).unwrap();
+        let primitive = p.antiderivative(1);
+        // A global-primitive subtraction loses this entire local contribution.
+        assert_eq!(primitive.evaluate(1.5) - primitive.evaluate(1.25), 0.0);
+        assert_eq!(p.integrate(1.25, 1.5), 0.5);
+        assert_eq!(p.integrate(1.5, 1.25), -0.5);
+
+        let constant = PPoly::new(vec![vec![2.0]], vec![0.0, 1.0]).unwrap();
+        assert_eq!(constant.integrate(0.0, 1e-300), 2e-300);
+        assert_eq!(constant.integrate(1e-300, 0.0), -2e-300);
+        assert_eq!(constant.integrate(0.5, 0.5), 0.0);
+        assert!(constant.integrate(f64::NAN, 1.0).is_nan());
+        let cubic = PPoly::new(vec![vec![1.0, 0.0, 0.0, 0.0]], vec![0.0, 1.0]).unwrap();
+        assert_eq!(cubic.integrate(1e200, 1e200), 0.0);
+        assert_eq!(cubic.integrate(-1e200, -1e200), 0.0);
+
+        let linear = PPoly::new(vec![vec![1.0, 0.0]], vec![0.0, 1.0]).unwrap();
+        let a = 1e8_f64;
+        let b = f64::from_bits(a.to_bits() + 1);
+        let expected = (b - a) * (a + 0.5 * (b - a));
+        let actual = linear.integrate(a, b);
+        assert!((actual - expected).abs() <= 1e-14 * expected.abs());
+    }
+
+    #[test]
+    fn ppoly_calculus_rejects_empty_pieces_and_nonmonotone_knots() {
+        assert!(PPoly::new(vec![vec![1.0]], Vec::new()).is_err());
+        assert!(PPoly::new(vec![Vec::new()], vec![0.0, 1.0]).is_err());
+        assert!(PPoly::new(vec![vec![1.0], vec![2.0]], vec![0.0, 2.0, 1.0]).is_err());
+        assert!(PPoly::new(vec![vec![1.0]], vec![0.0, f64::NAN]).is_err());
+        assert!(PPoly::new(Vec::new(), vec![0.0]).is_err());
+    }
+
+    #[test]
+    fn cubic_interpolators_expose_reusable_calculus() {
+        let x = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
+        let cubic = |v: f64| v * v * v - 2.0 * v + 1.0;
+        let cubic_integral = |v: f64| v.powi(4) / 4.0 - v * v + v;
+        let y: Vec<f64> = x.iter().map(|&v| cubic(v)).collect();
+        let dy: Vec<f64> = x.iter().map(|&v| 3.0 * v * v - 2.0).collect();
+        let hermite = CubicHermiteSpline::new(&x, &y, &dy).unwrap();
+        let linear_y: Vec<f64> = x.iter().map(|&v| 2.0 * v - 3.0).collect();
+        let pchip = PchipInterpolator::new(&x, &linear_y).unwrap();
+        let quadratic_y: Vec<f64> = x.iter().map(|&v| v * v + 2.0 * v - 1.0).collect();
+        let akima = Akima1DInterpolator::new(&x, &quadratic_y).unwrap();
+        for q in [-2.5, -2.0, -0.7, 0.0, 1.6, 3.0, 3.75] {
+            close(hermite.derivative(0).evaluate(q), cubic(q), "Hermite value");
+            close(
+                hermite.derivative(1).evaluate(q),
+                3.0 * q * q - 2.0,
+                "Hermite derivative",
+            );
+            close(hermite.derivative(3).evaluate(q), 6.0, "Hermite third derivative");
+            close(hermite.derivative(4).evaluate(q), 0.0, "Hermite higher derivative");
+            close(
+                hermite.antiderivative(1).evaluate(q),
+                cubic_integral(q) - cubic_integral(x[0]),
+                "Hermite primitive",
+            );
+            close(pchip.derivative(1).evaluate(q), 2.0, "PCHIP derivative");
+            close(pchip.derivative(2).evaluate(q), 0.0, "PCHIP higher derivative");
+            close(
+                pchip.antiderivative(3).derivative(3).evaluate(q),
+                2.0 * q - 3.0,
+                "PCHIP primitive composition",
+            );
+            close(akima.derivative(1).evaluate(q), 2.0 * q + 2.0, "Akima derivative");
+            close(akima.derivative(2).evaluate(q), 2.0, "Akima second derivative");
+            close(
+                akima.antiderivative(2).derivative(2).evaluate(q),
+                q * q + 2.0 * q - 1.0,
+                "Akima primitive composition",
+            );
+        }
+        close(
+            hermite.integrate(-2.5, 3.75),
+            cubic_integral(3.75) - cubic_integral(-2.5),
+            "Hermite integral",
+        );
+        let linear_integral = |v: f64| v * v - 3.0 * v;
+        close(
+            pchip.integrate(-2.5, 3.75),
+            linear_integral(3.75) - linear_integral(-2.5),
+            "PCHIP integral",
+        );
+        let quadratic_integral = |v: f64| v * v * v / 3.0 + v * v - v;
+        close(
+            akima.integrate(-2.5, 3.75),
+            quadratic_integral(3.75) - quadratic_integral(-2.5),
+            "Akima integral",
+        );
+    }
+
+    const QUERIES: [f64; 13] = [
+        -2.5, -2.0, -1.1, -0.7, -0.1, 0.1, 0.6, 1.4, 2.1, 3.0, 4.5, 5.0, f64::NAN,
+    ];
+    const BOUNDS: [(f64, f64); 7] = [
+        (-2.5, 5.0),
+        (-2.0, 4.5),
+        (-1.25, 2.25),
+        (0.3, 0.3),
+        (2.25, -1.25),
+        (5.0, 4.5),
+        (-2.1, -2.0),
+    ];
+
+    struct CalculusCase {
+        label: String,
+        polynomials: Vec<PPoly>,
+        integrals: Vec<f64>,
+    }
+
+    fn calculus_case<D, A, I>(
+        label: &str,
+        derivative: D,
+        antiderivative: A,
+        integrate: I,
+    ) -> CalculusCase
+    where
+        D: Fn(usize) -> PPoly,
+        A: Fn(usize) -> PPoly,
+        I: Fn(f64, f64) -> f64,
+    {
+        let mut polynomials: Vec<PPoly> = (0..=5).map(derivative).collect();
+        polynomials.extend((0..=3).map(antiderivative));
+        CalculusCase {
+            label: label.to_string(),
+            polynomials,
+            integrals: BOUNDS.iter().map(|&(a, b)| integrate(a, b)).collect(),
+        }
+    }
+
+    fn calculus_cases() -> Vec<CalculusCase> {
+        let x = vec![-2.0, -0.7, 0.1, 1.4, 3.0, 4.5];
+        let c = vec![
+            vec![0.75, -0.5, 1.0, -2.0],
+            vec![-0.125, 1.25, 0.5, 3.0],
+            vec![2.0, 0.1, -3.0, 1.0],
+            vec![0.25, -2.0, 0.7, -1.0],
+            vec![0.5, 1.0, -0.2, 2.0],
+        ];
+        let mut cases = Vec::new();
+        for (label, coefficients, knots) in [
+            ("ascending", c.clone(), x.clone()),
+            ("descending", c.clone(), x.iter().rev().copied().collect()),
+            (
+                "repeated",
+                c.clone(),
+                vec![-2.0, -0.7, -0.7, 1.4, 3.0, 4.5],
+            ),
+            (
+                "repeated_descending",
+                c,
+                vec![4.5, 3.0, 1.4, 1.4, -0.7, -2.0],
+            ),
+            (
+                "constant",
+                vec![vec![1.0], vec![-2.0], vec![0.5], vec![3.0], vec![-1.0]],
+                x.clone(),
+            ),
+            (
+                "ragged",
+                vec![
+                    vec![2.0, -1.0, 3.0],
+                    vec![4.0],
+                    vec![-0.5, 1.0],
+                    vec![1.0, -2.0, 0.5, 4.0],
+                    vec![-3.0, 2.0],
+                ],
+                x.clone(),
+            ),
+        ] {
+            let p = PPoly::new(coefficients, knots).unwrap();
+            cases.push(calculus_case(
+                label,
+                |order| p.derivative(order),
+                |order| p.antiderivative(order),
+                |a, b| p.integrate(a, b),
+            ));
+        }
+
+        for (suffix, knots, values, slopes) in [
+            (
+                "",
+                x,
+                vec![1.0, -0.4, 0.9, 2.8, -0.3, 1.7],
+                vec![0.3, -1.2, 0.8, 0.0, 1.4, -0.5],
+            ),
+            (
+                "_two",
+                vec![-0.7, 1.4],
+                vec![2.0, -0.25],
+                vec![0.75, -1.5],
+            ),
+        ] {
+            let pchip = PchipInterpolator::new(&knots, &values).unwrap();
+            cases.push(calculus_case(
+                &format!("pchip{suffix}"),
+                |order| pchip.derivative(order),
+                |order| pchip.antiderivative(order),
+                |a, b| pchip.integrate(a, b),
+            ));
+            let akima = Akima1DInterpolator::new(&knots, &values).unwrap();
+            cases.push(calculus_case(
+                &format!("akima{suffix}"),
+                |order| akima.derivative(order),
+                |order| akima.antiderivative(order),
+                |a, b| akima.integrate(a, b),
+            ));
+            let hermite = CubicHermiteSpline::new(&knots, &values, &slopes).unwrap();
+            cases.push(calculus_case(
+                &format!("hermite{suffix}"),
+                |order| hermite.derivative(order),
+                |order| hermite.antiderivative(order),
+                |a, b| hermite.integrate(a, b),
+            ));
+        }
+        cases
+    }
+
+    #[test]
+    fn piecewise_calculus_matches_live_scipy() {
+        // A missing comparison, NaN substitution, or a material numerical error
+        // must not pass the same detector used for every live-oracle value.
+        assert!(!agrees(1.001, 1.0));
+        assert!(!agrees(f64::NAN, 1.0));
+        assert!(!agrees(1.0, f64::NAN));
+
+        let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+        let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".to_string());
+        let available = Command::new(&python)
+            .args(["-c", "import scipy; import numpy"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !available {
+            assert!(!required, "required SciPy calculus oracle unavailable via {python}");
+            eprintln!("SKIP piecewise calculus: missing SciPy; compared cases = 0");
+            return;
+        }
+        let script = r#"
+import os
+import numpy as np
+import scipy
+from scipy.interpolate import PPoly, PchipInterpolator, Akima1DInterpolator, CubicHermiteSpline
+if os.environ.get("FSCI_REQUIRE_SCIPY_ORACLE") == "1":
+    assert (scipy.__version__, np.__version__) == ("1.17.1", "2.4.3")
+x = [-2., -.7, .1, 1.4, 3., 4.5]
+c = [[.75, -.5, 1., -2.], [-.125, 1.25, .5, 3.], [2., .1, -3., 1.],
+     [.25, -2., .7, -1.], [.5, 1., -.2, 2.]]
+q = np.array([-2.5, -2., -1.1, -.7, -.1, .1, .6, 1.4, 2.1, 3., 4.5, 5., np.nan])
+bounds = [(-2.5, 5.), (-2., 4.5), (-1.25, 2.25), (.3, .3),
+          (2.25, -1.25), (5., 4.5), (-2.1, -2.)]
+cases = []
+for label, coefficients, knots in [
+    ("ascending", c, x),
+    ("descending", c, x[::-1]),
+    ("repeated", c, [-2., -.7, -.7, 1.4, 3., 4.5]),
+    ("repeated_descending", c, [4.5, 3., 1.4, 1.4, -.7, -2.]),
+    ("constant", [[1.], [-2.], [.5], [3.], [-1.]], x),
+    ("ragged", [[2., -1., 3.], [4.], [-.5, 1.], [1., -2., .5, 4.], [-3., 2.]], x),
+]:
+    # Rust stores interval-major rows; pad missing leading powers before transposing.
+    count = max(map(len, coefficients))
+    matrix = np.zeros((count, len(coefficients)))
+    for column, row in enumerate(coefficients):
+        matrix[-len(row):, column] = row
+    cases.append((label, PPoly(matrix, knots)))
+for suffix, knots, values, slopes in [
+    ("", x, [1., -.4, .9, 2.8, -.3, 1.7], [.3, -1.2, .8, 0., 1.4, -.5]),
+    ("_two", [-.7, 1.4], [2., -.25], [.75, -1.5]),
+]:
+    cases.extend([
+        ("pchip" + suffix, PchipInterpolator(knots, values)),
+        # This library's existing Akima eval extrapolates the end pieces.
+        ("akima" + suffix, Akima1DInterpolator(knots, values, extrapolate=True)),
+        ("hermite" + suffix, CubicHermiteSpline(knots, values, slopes)),
+    ])
+assert len(cases) == 12
+print(scipy.__version__, np.__version__)
+for label, polynomial in cases:
+    values = []
+    for order in range(6):
+        values.extend(polynomial.derivative(order)(q))
+    for order in range(4):
+        values.extend(polynomial.antiderivative(order)(q))
+    values.extend(polynomial.integrate(a, b) for a, b in bounds)
+    assert len(values) == 137
+    print(label, " ".join(format(float(value), ".17e") for value in values))
+"#;
+        let output = Command::new(&python)
+            .args(["-c", script])
+            .output()
+            .expect("launch piecewise calculus SciPy oracle");
+        assert!(
+            output.status.success(),
+            "piecewise calculus SciPy oracle failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let versions: Vec<&str> = lines
+            .next()
+            .expect("oracle versions")
+            .split_whitespace()
+            .collect();
+        assert_eq!(versions.len(), 2);
+        if required {
+            assert_eq!(versions, ["1.17.1", "2.4.3"]);
+        }
+        let cases = calculus_cases();
+        assert_eq!(cases.len(), 12);
+        let mut compared = 0usize;
+        for case in &cases {
+            let mut row = lines
+                .next()
+                .unwrap_or_else(|| panic!("missing oracle row for {}", case.label))
+                .split_whitespace();
+            assert_eq!(row.next(), Some(case.label.as_str()));
+            let reference: Vec<f64> = row
+                .map(|token| token.parse().expect("oracle float"))
+                .collect();
+            assert_eq!(reference.len(), 137, "{}", case.label);
+            let mut offset = 0;
+            for (operation, polynomial) in case.polynomials.iter().enumerate() {
+                let all = polynomial.evaluate_many(&QUERIES);
+                let finite_batch = polynomial.evaluate_many(&QUERIES[..QUERIES.len() - 1]);
+                for (index, &query) in QUERIES.iter().enumerate() {
+                    let expected = reference[offset + index];
+                    let label = format!("{}/operation{operation}/query{index}", case.label);
+                    close(polynomial.evaluate(query), expected, &label);
+                    close(all[index], expected, &label);
+                    compared += 2;
+                    if index < finite_batch.len() {
+                        close(finite_batch[index], expected, &label);
+                        compared += 1;
+                    }
+                }
+                offset += QUERIES.len();
+            }
+            for (index, &actual) in case.integrals.iter().enumerate() {
+                close(
+                    actual,
+                    reference[offset + index],
+                    &format!("{}/integral{index}", case.label),
+                );
+                compared += 1;
+            }
+        }
+        assert!(lines.next().is_none(), "unexpected extra oracle rows");
+        assert_eq!(compared, 4644);
+        eprintln!(
+            "piecewise calculus: {} cases, {compared} comparisons against SciPy {} / NumPy {}",
+            cases.len(),
+            versions[0],
+            versions[1]
+        );
     }
 }
