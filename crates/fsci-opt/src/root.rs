@@ -1676,10 +1676,16 @@ pub struct MultivariateRootResult {
 
 /// Find roots of a system of nonlinear equations F(x) = 0.
 ///
-/// Matches `scipy.optimize.fsolve(func, x0)`.
+/// The nonlinear-system interface corresponding to `scipy.optimize.fsolve`.
 ///
-/// Uses Newton's method with finite-difference Jacobian and
-/// simple step-size damping for robustness.
+/// Uses finite-difference Newton steps, Broyden Jacobian updates and a
+/// residual-decreasing line search. Like SciPy's `xtol`, convergence measures
+/// relative parameter accuracy, not the absolute size of the residuals.
+/// A nonzero residual is accepted only when a fresh Jacobian gives a small
+/// correction and a small componentwise backward error; a damped correction
+/// additionally requires residuals at roundoff. A failed line search retains
+/// the last accepted iterate and reports non-convergence. See MINPACK's
+/// [relative parameter accuracy contract](https://www.netlib.org/minpack/hybrd.f).
 ///
 /// # Arguments
 /// * `func` — Vector function F: R^n → R^n.
@@ -1726,14 +1732,16 @@ where
     let mut jac_valid = false;
 
     for iteration in 0..=maxiter {
-        let norm_fx = euclidean_norm(&fx);
-        if norm_fx < tol {
+        // A change of residual units must not make the starting point a root.
+        // In particular, ||1e-12 * (x - 10)|| < 1e-10 at x = 0 is not the
+        // relative-parameter convergence test specified by MINPACK's XTOL.
+        if fx.iter().all(|&value| value == 0.0) {
             return Ok(MultivariateRootResult {
                 x,
                 fun: fx,
-                // status: ‖F(x)‖₂ < tol
+                // status: every evaluated residual is exactly zero.
                 converged: true,
-                message: "fsolve converged".to_string(),
+                message: "fsolve: all residuals are zero".to_string(),
                 iterations: iteration,
                 function_calls: nfev,
             });
@@ -1748,9 +1756,18 @@ where
         if !jac_valid {
             for j in 0..n {
                 let original = x[j];
-                let step = eps * original.abs().max(1.0);
+                // MINPACK's relative difference step. A unit-sized floor
+                // changes the model completely for small physical coordinates
+                // (for example F(x) = (x / 1e-100)^2 - 2).
+                let step = if original == 0.0 {
+                    eps
+                } else {
+                    eps * original.abs()
+                };
                 let forward = original + step;
-                x[j] = if forward.is_finite() {
+                x[j] = if forward == original {
+                    original.next_up()
+                } else if forward.is_finite() {
                     forward
                 } else {
                     original - step
@@ -1760,10 +1777,14 @@ where
                 x[j] = original; // restore
                 nfev += 1;
                 for i in 0..n {
-                    jac[i][j] = (fx_plus[i] - fx[i]) / h;
+                    jac[i][j] = fsolve_difference_quotient(fx_plus[i], fx[i], h);
                 }
             }
-            jac_valid = true;
+            if jac.iter().flatten().any(|value| !value.is_finite()) {
+                return Err(OptError::NonFiniteInput {
+                    detail: String::from("fsolve: finite-difference Jacobian is not finite"),
+                });
+            }
         }
 
         // Solve J * dx = -F(x) using Gaussian elimination with partial pivoting.
@@ -1797,9 +1818,40 @@ where
             }
         };
 
+        // A shortened line-search step is not an accuracy estimate: an
+        // arbitrarily bad direction can be made arbitrarily small. Test the
+        // full correction, and never certify a stale Broyden model or a
+        // damped stationary point solely because its step is small. A damped
+        // correction requires every residual to be at roundoff relative to
+        // its equation, not merely below the caller's requested tolerance.
+        if fsolve_small_correction(&jac, &x, &dx, tol) {
+            if !fresh_jacobian {
+                jac_valid = false;
+                continue;
+            }
+            let residual_tol = if singular {
+                tol.min(8.0 * f64::EPSILON)
+            } else {
+                tol
+            };
+            if fsolve_small_backward_error(&jac, &x, &fx, residual_tol) {
+                return Ok(MultivariateRootResult {
+                    x,
+                    fun: fx,
+                    // status: fresh correction and per-equation backward error meet tol; damped residuals are at roundoff.
+                    converged: true,
+                    message: String::from(
+                        "fsolve: relative correction and scaled residuals are below tolerance",
+                    ),
+                    iterations: iteration,
+                    function_calls: nfev,
+                });
+            }
+        }
+
         // Line search: try full step, then halve until ‖F‖ improves. Keep the
         // residual at the accepted point so the Broyden update needs no extra eval.
-        let (mut accepted, alpha) = fsolve_backtrack(&func, &x, &dx, norm_fx, &mut nfev)?;
+        let mut accepted = fsolve_backtrack(&func, &x, &dx, &fx, &mut nfev)?;
         if accepted.is_none() && !singular && fresh_jacobian {
             // solve_dense keeps any nonzero pivot, so a Jacobian that is singular
             // up to roundoff (two coinciding finite-difference columns leave a
@@ -1808,11 +1860,29 @@ where
             // out by ~1e11 and left only a linearly convergent crawl back along
             // the null direction. Try the damped step first, exactly as for an
             // exactly singular Jacobian. Only a freshly differenced Jacobian
-            // qualifies: a failed step from a stale Broyden update is handled, as
-            // before, by rebuilding the Jacobian, which on Powell's badly scaled
-            // system takes 167 residual evaluations where the damped retry took 252.
+            // qualifies: a failed step from a stale Broyden update first rebuilds
+            // the Jacobian to recover a reliable model at the accepted point.
             if let Some(damped) = fsolve_damped_step(&jac, &fx) {
-                let (retry, _) = fsolve_backtrack(&func, &x, &damped, norm_fx, &mut nfev)?;
+                // A nearly singular Newton solve can amplify rounding even
+                // after a root has been reached to working precision. Only
+                // the joint step-and-roundoff-residual test can accept the
+                // damped fallback without a decreasing trial.
+                if fsolve_small_correction(&jac, &x, &damped, tol)
+                    && fsolve_small_backward_error(&jac, &x, &fx, tol.min(8.0 * f64::EPSILON))
+                {
+                    return Ok(MultivariateRootResult {
+                        x,
+                        fun: fx,
+                        // status: fresh damped correction meets tol and every residual is at roundoff.
+                        converged: true,
+                        message: String::from(
+                            "fsolve: relative correction is below tolerance and scaled residuals are at roundoff",
+                        ),
+                        iterations: iteration,
+                        function_calls: nfev,
+                    });
+                }
+                let retry = fsolve_backtrack(&func, &x, &damped, &fx, &mut nfev)?;
                 if retry.is_some() {
                     accepted = retry;
                     singular = true;
@@ -1828,20 +1898,27 @@ where
                 // well-conditioned, then let Broyden take over.
                 jac_valid = false;
             } else {
-                // Broyden "good" update: J ← J + ((y − J s) / (sᵀs)) sᵀ, with
-                // s = new_x − x and y = new_fx − fx. Costs O(n^2) and no residual evals.
+                // Broyden "good" update in units of the largest step entry.
+                // Forming sᵀs directly overflows/underflows for ordinary
+                // relative steps in large/small coordinate units.
                 let s: Vec<f64> = new_x.iter().zip(&x).map(|(a, b)| a - b).collect();
-                let sts: f64 = s.iter().map(|v| v * v).sum();
-                if sts.is_finite() && sts > 0.0 {
+                let step_scale = s
+                    .iter()
+                    .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+                if step_scale.is_finite() && step_scale > 0.0 {
+                    let unit: Vec<f64> = s.iter().map(|value| value / step_scale).collect();
+                    let utu: f64 = unit.iter().map(|value| value * value).sum();
                     for i in 0..n {
-                        let js_i: f64 = (0..n).map(|k| jac[i][k] * s[k]).sum();
-                        let coeff = (new_fx[i] - fx[i] - js_i) / sts;
+                        let ju: f64 = jac[i].iter().zip(&unit).map(|(j, u)| j * u).sum();
+                        let difference = fsolve_difference_quotient(new_fx[i], fx[i], step_scale);
+                        let coeff = (difference - ju) / utu;
                         if coeff != 0.0 {
                             for k in 0..n {
-                                jac[i][k] += coeff * s[k];
+                                jac[i][k] += coeff * unit[k];
                             }
                         }
                     }
+                    jac_valid = jac.iter().flatten().all(|value| value.is_finite());
                 } else {
                     // A degenerate or unrepresentable update requires a fresh Jacobian.
                     jac_valid = false;
@@ -1850,29 +1927,23 @@ where
             x = new_x;
             fx = new_fx;
         } else {
-            // No tried step reduced ‖F‖. Take the smallest step to avoid stalling and
-            // force a fresh FD Jacobian next iteration (whether the current Jacobian
-            // was a stale Broyden approximation or a fresh finite-difference one).
-            let trial: Vec<f64> = x
-                .iter()
-                .zip(&dx)
-                .map(|(&xi, &di)| xi + alpha * di)
-                .collect();
-            if trial.iter().any(|value| !value.is_finite()) {
-                return Ok(MultivariateRootResult {
-                    x,
-                    fun: fx,
-                    converged: false,
-                    message: String::from("fsolve: no finite trial within the line search"),
-                    iterations: iteration + 1,
-                    function_calls: nfev,
-                });
+            // Refresh a stale model at the same point. If even a fresh model
+            // and its damped fallback cannot reduce the residual, retaining
+            // that point is more useful than taking an unaccepted step.
+            if !fresh_jacobian {
+                jac_valid = false;
+                continue;
             }
-            let ftrial = evaluate_multivariate_root(&func, &trial, n, "fsolve")?;
-            nfev += 1;
-            x = trial;
-            fx = ftrial;
-            jac_valid = false;
+            return Ok(MultivariateRootResult {
+                x,
+                fun: fx,
+                converged: false,
+                message: String::from(
+                    "fsolve: iteration is not making good progress; no decreasing representable step from a fresh Jacobian",
+                ),
+                iterations: iteration + 1,
+                function_calls: nfev,
+            });
         }
     }
 
@@ -1889,20 +1960,135 @@ where
 /// An accepted `fsolve` trial point and its residual.
 type FsolveTrial = (Vec<f64>, Vec<f64>);
 
+fn fsolve_difference_quotient(after: f64, before: f64, step: f64) -> f64 {
+    let difference = after - before;
+    if difference.is_finite() {
+        difference / step
+    } else {
+        (0.5 * after - 0.5 * before) / (0.5 * step)
+    }
+}
+
+/// Compare a nonnegative number with a product without forming an overflowing
+/// or underflowing intermediate. All factors are finite and nonnegative.
+fn fsolve_le_product(value: f64, factors: &[f64]) -> bool {
+    if value == 0.0 {
+        return true;
+    }
+    if factors.contains(&0.0) {
+        return false;
+    }
+    let decompose = |value: f64| {
+        let (value, adjustment) = if value < f64::MIN_POSITIVE {
+            (value * 18_014_398_509_481_984.0, -54)
+        } else {
+            (value, 0)
+        };
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1022 + adjustment;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1022_u64 << 52));
+        (mantissa, exponent)
+    };
+    let (mut mantissa, mut exponent) = (0.5, 1);
+    for &factor in factors {
+        let (m, e) = decompose(factor);
+        mantissa *= m;
+        exponent += e;
+        if mantissa < 0.5 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+    }
+    let (value_mantissa, value_exponent) = decompose(value);
+    value_exponent < exponent || (value_exponent == exponent && value_mantissa <= mantissa)
+}
+
+/// MINPACK's parameter metric uses Jacobian-column norms. Dividing both
+/// operands by the same Jacobian and coordinate scales preserves the ratio
+/// without multiplying two possibly extreme physical quantities.
+fn fsolve_small_correction(jac: &[Vec<f64>], x: &[f64], step: &[f64], tol: f64) -> bool {
+    let jac_scale = jac
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+    let coordinate_scale = x
+        .iter()
+        .chain(step)
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+    if jac_scale == 0.0 || coordinate_scale == 0.0 {
+        return false;
+    }
+    let mut x_norm = 0.0_f64;
+    let mut step_norm = 0.0_f64;
+    for j in 0..x.len() {
+        let column_norm = jac
+            .iter()
+            .fold(0.0_f64, |norm, row| norm.hypot(row[j] / jac_scale));
+        x_norm = x_norm.hypot(column_norm * (x[j] / coordinate_scale));
+        step_norm = step_norm.hypot(column_norm * (step[j] / coordinate_scale));
+    }
+    x_norm > 0.0 && fsolve_le_product(step_norm, &[tol, x_norm])
+}
+
+/// Bound each residual relative to |J| |x|. This is invariant to the units
+/// of individual equations and rejects a zero damped step at a non-root.
+fn fsolve_small_backward_error(jac: &[Vec<f64>], x: &[f64], residual: &[f64], tol: f64) -> bool {
+    let x_scale = x
+        .iter()
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+    if x_scale == 0.0 {
+        return false;
+    }
+    jac.iter().zip(residual).all(|(row, &value)| {
+        if value == 0.0 {
+            return true;
+        }
+        let row_scale = row
+            .iter()
+            .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+        if row_scale == 0.0 {
+            return false;
+        }
+        let action: f64 = row
+            .iter()
+            .zip(x)
+            .map(|(j, x)| (j.abs() / row_scale) * (x.abs() / x_scale))
+            .sum();
+        fsolve_le_product(value.abs(), &[tol, row_scale, x_scale, action])
+    })
+}
+
 /// Levenberg-Marquardt damped Gauss-Newton step for `fsolve`:
-/// solve (JᵀJ + λI) dx = -Jᵀ F with λ = 1e-3·trace(JᵀJ)/n (at least 1e-12).
+/// solve (JᵀJ + λI) dx = -Jᵀ F with λ = 1e-3·trace(JᵀJ)/n.
+/// Normalize the model first so changing residual units neither destroys the
+/// normal products nor changes the damping relative to the Jacobian.
 fn fsolve_damped_step(jac: &[Vec<f64>], fx: &[f64]) -> Option<Vec<f64>> {
     let n = fx.len();
+    let scale = jac
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let scaled: Vec<Vec<f64>> = jac
+        .iter()
+        .map(|row| row.iter().map(|value| value / scale).collect())
+        .collect();
+    let residual: Vec<f64> = fx.iter().map(|value| value / scale).collect();
+    if residual.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
     let mut jtj = vec![vec![0.0; n]; n];
     let mut jtf = vec![0.0; n];
     for i in 0..n {
         for j in 0..n {
-            jtj[i][j] = (0..n).map(|k| jac[k][i] * jac[k][j]).sum();
+            jtj[i][j] = (0..n).map(|k| scaled[k][i] * scaled[k][j]).sum();
         }
-        jtf[i] = (0..n).map(|k| jac[k][i] * fx[k]).sum();
+        jtf[i] = (0..n).map(|k| scaled[k][i] * residual[k]).sum();
     }
     let trace: f64 = (0..n).map(|i| jtj[i][i]).sum();
-    let lambda = (1.0e-3 * trace / n as f64).max(1.0e-12);
+    let lambda = 1.0e-3 * trace / n as f64;
     for (i, row) in jtj.iter_mut().enumerate() {
         row[i] += lambda;
     }
@@ -1912,15 +2098,15 @@ fn fsolve_damped_step(jac: &[Vec<f64>], fx: &[f64]) -> Option<Vec<f64>> {
 
 /// Backtracking line search for `fsolve`: try `x + α·dx` for α = 1, 1/2, …, 2⁻⁹,
 /// skipping non-finite trials, and accept the first whose residual norm is below
-/// `norm_fx`. Returns the accepted point with its residual (if any) and the α
-/// after the last halving.
+/// that of `fx`. Normalize both vectors together so comparing large or tiny
+/// residual norms cannot manufacture a tie through overflow or underflow.
 fn fsolve_backtrack<F>(
     func: &F,
     x: &[f64],
     dx: &[f64],
-    norm_fx: f64,
+    fx: &[f64],
     nfev: &mut usize,
-) -> Result<(Option<FsolveTrial>, f64), OptError>
+) -> Result<Option<FsolveTrial>, OptError>
 where
     F: Fn(&[f64]) -> Vec<f64>,
 {
@@ -1932,14 +2118,27 @@ where
             alpha *= 0.5;
             continue;
         }
+        if trial == x {
+            break;
+        }
         let ftrial = evaluate_multivariate_root(func, &trial, n, "fsolve")?;
         *nfev += 1;
-        if euclidean_norm(&ftrial) < norm_fx {
-            return Ok((Some((trial, ftrial)), alpha));
+        let scale = fx
+            .iter()
+            .chain(&ftrial)
+            .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+        let old_norm = fx
+            .iter()
+            .fold(0.0_f64, |norm, value| norm.hypot(value / scale));
+        let new_norm = ftrial
+            .iter()
+            .fold(0.0_f64, |norm, value| norm.hypot(value / scale));
+        if new_norm < old_norm {
+            return Ok(Some((trial, ftrial)));
         }
         alpha *= 0.5;
     }
-    Ok((None, alpha))
+    Ok(None)
 }
 
 /// Solve a dense linear system Ax = b using Gaussian elimination with partial pivoting.
@@ -2016,7 +2215,7 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
 /// Method for multivariate root finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MultivariateRootMethod {
-    /// Powell's hybrid method (Newton + finite-difference Jacobian + line search).
+    /// Hybrid Newton/Broyden solve with finite-difference Jacobians and line search.
     #[default]
     Hybr,
     /// Broyden's first method (quasi-Newton with approximate Jacobian updates).
@@ -2037,6 +2236,10 @@ pub enum MultivariateRootMethod {
 #[derive(Debug, Clone)]
 pub struct MultivariateRootOptions {
     pub method: MultivariateRootMethod,
+    /// `Hybr`: relative parameter accuracy, checked with a fresh Newton
+    /// correction and componentwise scaled residuals. `Lm`: relative cost,
+    /// parameter and orthogonality tolerances. Other methods retain their
+    /// residual-tolerance conventions.
     pub tol: f64,
     pub max_iter: usize,
 }
@@ -2056,7 +2259,7 @@ impl Default for MultivariateRootOptions {
 /// Matches `scipy.optimize.root(fun, x0, method)`.
 ///
 /// Supports:
-/// - method="hybr" (Powell's hybrid: Newton with finite-difference Jacobian)
+/// - method="hybr" (Newton/Broyden with relative-parameter convergence)
 /// - method="broyden1" (Broyden's first quasi-Newton method)
 /// - method="broyden2" (Broyden's second "bad" method)
 /// - method="anderson" (Anderson acceleration/DIIS mixing)
@@ -4726,6 +4929,110 @@ mod tests {
             "y = {}, expected 1.0",
             result.x[1]
         );
+    }
+
+    #[test]
+    fn fsolve_small_residual_units_do_not_certify_the_initial_guess() {
+        // Negative witness: the old absolute-residual stop accepts this
+        // starting point despite a ten-unit parameter error.
+        assert!(1e-12_f64 * 10.0 < MultivariateRootOptions::default().tol);
+        for scale in [2.0_f64.powi(-1000), 1e-12, 1.0, 2.0_f64.powi(900)] {
+            let calls = std::cell::Cell::new(0);
+            let result = fsolve(
+                |x| {
+                    calls.set(calls.get() + 1);
+                    vec![scale * (x[0] - 10.0)]
+                },
+                &[0.0],
+            )
+            .expect("uniform residual units do not change the root");
+            assert!(result.converged, "scale={scale:e}: {result:?}");
+            assert_eq!(result.x, [10.0]);
+            assert_eq!(result.fun, [0.0]);
+            assert!(result.function_calls > 1);
+            assert_eq!(result.function_calls, calls.get());
+        }
+    }
+
+    #[test]
+    fn fsolve_nonlinear_roots_preserve_residual_and_coordinate_units() {
+        for unit in [1e-100, 1.0, 1e100] {
+            for scale in [1e-200, 1.0, 1e200] {
+                let result = root(
+                    |x| vec![scale * ((x[0] / unit).powi(2) - 2.0)],
+                    &[unit],
+                    MultivariateRootOptions::default(),
+                )
+                .expect("finite scaled nonlinear system");
+                assert!(
+                    result.converged,
+                    "unit={unit:e}, scale={scale:e}: {result:?}"
+                );
+                assert!((result.x[0] / unit - 2.0_f64.sqrt()).abs() < 2e-10);
+                assert!(result.fun[0].abs() / scale < 1e-9);
+                assert!(result.iterations > 0 && result.function_calls > 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fsolve_no_root_remains_a_failure_under_residual_rescaling() {
+        for scale in [1e-200, 1e-12, 1.0, 1e200] {
+            for constant in [false, true] {
+                let result = fsolve(
+                    |x| vec![scale * if constant { 1.0 } else { 1.0 + x[0] * x[0] }],
+                    &[1.0],
+                )
+                .expect("stationarity without a root is a non-converged result");
+                assert!(
+                    !result.converged,
+                    "scale={scale:e}, constant={constant}: {result:?}"
+                );
+                assert!(result.x[0].is_finite());
+                assert!(result.fun[0] / scale >= 1.0);
+                if !constant {
+                    assert!(result.x[0].abs() < 1e-6, "{result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fsolve_failed_line_search_retains_the_accepted_point() {
+        let calls = std::cell::Cell::new(0);
+        let result = fsolve(
+            |x| {
+                calls.set(calls.get() + 1);
+                vec![if x[0] == 0.0 { 1.0 } else { 2.0 }]
+            },
+            &[0.0],
+        )
+        .expect("a discontinuous model has no residual-decreasing step");
+        assert!(!result.converged);
+        assert_eq!(result.x, [0.0]);
+        assert_eq!(result.fun, [1.0]);
+        assert_eq!(result.function_calls, calls.get());
+        assert!(result.message.contains("not making good progress"));
+    }
+
+    #[test]
+    fn fsolve_singular_roots_preserve_residual_units() {
+        for scale in [1e-150, 1.0, 1e150] {
+            let result = fsolve(
+                |x| {
+                    vec![
+                        scale * (x[0] + x[1] + x[2] - 3.0),
+                        scale * (x[0] * x[0] + x[1] * x[1] - x[2] - 1.0),
+                        scale * (x[0] * x[1] * x[2] - 1.0),
+                    ]
+                },
+                &[1.5, 1.5, 0.5],
+            )
+            .expect("singular-start system with a root");
+            assert!(result.converged, "scale={scale:e}: {result:?}");
+            assert!(result.x.iter().all(|value| (value - 1.0).abs() < 1e-6));
+            assert!(result.fun.iter().all(|value| value.abs() / scale < 1e-12));
+        }
     }
 
     #[test]

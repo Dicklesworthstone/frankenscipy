@@ -87,6 +87,7 @@ jobs:
               cargo test --locked -p fsci-opt --lib isotonic_regression -- --nocapture
               cargo test --locked -p fsci-conformance --no-default-features --test diff_opt_nnls_isotonic_lsa -- --nocapture
               cargo test --locked -p fsci-opt --lib fsolve -- --nocapture
+              cargo test --locked -p fsci-opt --test root_extreme_brackets -- --nocapture
               cargo test --locked -p fsci-opt --lib lm_root -- --nocapture
               cargo test --locked -p fsci-conformance --no-default-features --test diff_opt_lm_root -- --nocapture
               cargo test --locked -p fsci-opt --lib curvefit::tests -- --nocapture
