@@ -7944,8 +7944,10 @@ impl NdPPoly {
     }
 }
 
-/// FITPACK `curfit` smoothing: `fpcurf.f` and `fpknot.f` from scipy v1.17.1
-/// (`scipy/interpolate/fitpack/`), transcribed line for line (frankenscipy-c4oxk).
+/// FITPACK `curfit`/`parcur` smoothing: the common knot-placement and QR algorithm
+/// of `fpcurf.f`, `fppara.f`, and `fpknot.f` from scipy v1.17.1
+/// (`scipy/interpolate/fitpack/`). Each coordinate has its own right-hand side;
+/// all coordinates share the observation matrix, knots, and smoothing parameter.
 ///
 /// The helpers `fpcurf` shares with `surfit` (`fpback`, `fpbspl`, `fpdisc`, `fpgivs`,
 /// `fprati`, `fprota`) are already faithful transcriptions in `surfit.rs` and are reused.
@@ -7988,7 +7990,7 @@ mod curfit {
     pub(crate) struct Curfit {
         pub(crate) n: usize,
         pub(crate) t: Vec<f64>,
-        pub(crate) c: Vec<f64>,
+        pub(crate) c: Vec<Vec<f64>>,
         pub(crate) fp: f64,
         pub(crate) fpint: Vec<Option<f64>>,
         pub(crate) nrdata: Vec<Option<usize>>,
@@ -7999,11 +8001,11 @@ mod curfit {
         /// The state of a first (`iopt = 0`) call with room for `nest` knots. `c` is f2py's
         /// zero-filled output (its entries past `n - k - 1` are returned as they are); `t`
         /// is only ever read where `fpcurf` wrote it.
-        pub(crate) fn new(nest: usize) -> Self {
+        pub(crate) fn new(nest: usize, ndim: usize) -> Self {
             Self {
                 n: 0,
                 t: vec![0.0; nest + 1],
-                c: vec![0.0; nest + 1],
+                c: vec![vec![0.0; nest + 1]; ndim],
                 fp: 0.0,
                 fpint: vec![None; nest + 1],
                 nrdata: vec![None; nest + 1],
@@ -8015,7 +8017,9 @@ mod curfit {
         /// `nest` entries, which repeats the old entries cyclically into the new tail.
         pub(crate) fn resize(&mut self, nest: usize) {
             numpy_resize(&mut self.t, nest);
-            numpy_resize(&mut self.c, nest);
+            for coordinate in &mut self.c {
+                numpy_resize(coordinate, nest);
+            }
             numpy_resize(&mut self.fpint, nest);
             numpy_resize(&mut self.nrdata, nest);
         }
@@ -8116,7 +8120,8 @@ mod curfit {
     }
 
     /// `fpcurf.f` for `s > 0`, `iopt` 0 (start from the least-squares polynomial) or 1
-    /// (continue from the knots in `st`). `x`, `y`, `w` are 1-based with `m` points, `x`
+    /// (continue from the knots in `st`). `x`, each coordinate of `y`, and `w` are
+    /// 1-based with `m` points, `x`
     /// non-decreasing within `[xb, xe]`, `1 <= k <= 5`. On return `st` holds `n`, the knots
     /// `t[1..=n]`, the coefficients `c[1..=n-k-1]`, `fp` and FITPACK's `ier`: 0 (`|fp - s|`
     /// within `0.001 s`), -1 (interpolating spline), -2 (least-squares polynomial, `fp0 <= s`),
@@ -8124,7 +8129,7 @@ mod curfit {
     pub(crate) fn fpcurf(
         iopt: i32,
         x: &[f64],
-        y: &[f64],
+        y: &[Vec<f64>],
         w: &[f64],
         m: usize,
         xb: f64,
@@ -8154,7 +8159,9 @@ mod curfit {
         let mut b = vec![vec![0.0_f64; k2 + 1]; nest + 1];
         let mut g = vec![vec![0.0_f64; k2 + 1]; nest + 1];
         let mut q = vec![vec![0.0_f64; k1 + 1]; m + 1];
-        let mut z = vec![0.0_f64; nest + 1];
+        let ndim = y.len();
+        let mut z = vec![vec![0.0_f64; nest + 1]; ndim];
+        let mut yi = vec![0.0_f64; ndim];
         let mut h = [0.0_f64; 8];
 
         // Part 1: the number of knots and their position.
@@ -8203,7 +8210,9 @@ mod curfit {
                 // Givens rotations; fp = f(p = inf) accumulates alongside.
                 *fp = 0.0;
                 for i in 1..=nk1 {
-                    z[i] = 0.0;
+                    for coordinate in &mut z {
+                        coordinate[i] = 0.0;
+                    }
                     for j in 1..=k1 {
                         a[i][j] = 0.0;
                     }
@@ -8212,7 +8221,9 @@ mod curfit {
                 for it in 1..=m {
                     let xi = x[it];
                     let wi = w[it];
-                    let mut yi = y[it] * wi;
+                    for dimension in 0..ndim {
+                        yi[dimension] = y[dimension][it] * wi;
+                    }
                     while !(xi < t[l + 1] || l == nk1) {
                         l += 1;
                     }
@@ -8229,7 +8240,9 @@ mod curfit {
                             continue;
                         }
                         let (cos, sin) = fpgivs(piv, &mut a[j][1]);
-                        fprota(cos, sin, &mut yi, &mut z[j]);
+                        for dimension in 0..ndim {
+                            fprota(cos, sin, &mut yi[dimension], &mut z[dimension][j]);
+                        }
                         if i == k1 {
                             break;
                         }
@@ -8239,7 +8252,9 @@ mod curfit {
                             fprota(cos, sin, &mut h[i1], &mut a[j][i2]);
                         }
                     }
-                    *fp += yi * yi;
+                    for &value in &yi {
+                        *fp += value * value;
+                    }
                 }
                 if *ier == -2 {
                     fp0 = *fp;
@@ -8247,7 +8262,9 @@ mod curfit {
                 fpint[*n] = Some(fp0);
                 fpint[*n - 1] = Some(fpold);
                 nrdata[*n] = Some(nplus);
-                fpback(&a, &z, nk1, k1, c);
+                for dimension in 0..ndim {
+                    fpback(&a, &z[dimension], nk1, k1, &mut c[dimension]);
+                }
                 fpms = *fp - s;
                 if fpms.abs() < acc {
                     return Ok(());
@@ -8289,14 +8306,17 @@ mod curfit {
                         new = true;
                         l += 1;
                     }
-                    let mut sum = 0.0_f64;
-                    let mut l0 = l - k2;
-                    for j in 1..=k1 {
-                        l0 += 1;
-                        sum += c[l0] * q[it][j];
+                    let mut term = 0.0_f64;
+                    for dimension in 0..ndim {
+                        let mut sum = 0.0_f64;
+                        let mut l0 = l - k2;
+                        for j in 1..=k1 {
+                            l0 += 1;
+                            sum += c[dimension][l0] * q[it][j];
+                        }
+                        let r = w[it] * (sum - y[dimension][it]);
+                        term += r * r;
                     }
-                    let r = w[it] * (sum - y[it]);
-                    let term = r * r;
                     fpart += term;
                     if new {
                         let store = term * half;
@@ -8346,7 +8366,9 @@ mod curfit {
         for iter in 1..=MAXIT {
             let pinv = one / p;
             for i in 1..=nk1 {
-                c[i] = z[i];
+                for dimension in 0..ndim {
+                    c[dimension][i] = z[dimension][i];
+                }
                 g[i][k2] = 0.0;
                 for j in 1..=k1 {
                     g[i][j] = a[i][j];
@@ -8356,11 +8378,13 @@ mod curfit {
                 for i in 1..=k2 {
                     h[i] = b[it][i] * pinv;
                 }
-                let mut yi = 0.0_f64;
+                yi.fill(0.0);
                 for j in it..=nk1 {
                     let piv = h[1];
                     let (cos, sin) = fpgivs(piv, &mut g[j][1]);
-                    fprota(cos, sin, &mut yi, &mut c[j]);
+                    for dimension in 0..ndim {
+                        fprota(cos, sin, &mut yi[dimension], &mut c[dimension][j]);
+                    }
                     if j == nk1 {
                         break;
                     }
@@ -8374,22 +8398,28 @@ mod curfit {
                 }
             }
             // `call fpback(g,c,nk1,k2,c,nest)`: z and c are the same array in the Fortran.
-            let rhs = c[..=nk1].to_vec();
-            fpback(&g, &rhs, nk1, k2, c);
+            for coordinate in &mut *c {
+                let rhs = coordinate[..=nk1].to_vec();
+                fpback(&g, &rhs, nk1, k2, coordinate);
+            }
             *fp = 0.0;
             let mut l = k2;
             for it in 1..=m {
                 if !(x[it] < t[l] || l > nk1) {
                     l += 1;
                 }
-                let mut l0 = l - k2;
-                let mut sum = 0.0_f64;
-                for j in 1..=k1 {
-                    l0 += 1;
-                    sum += c[l0] * q[it][j];
+                let mut term = 0.0_f64;
+                for dimension in 0..ndim {
+                    let mut l0 = l - k2;
+                    let mut sum = 0.0_f64;
+                    for j in 1..=k1 {
+                        l0 += 1;
+                        sum += c[dimension][l0] * q[it][j];
+                    }
+                    let r = w[it] * (sum - y[dimension][it]);
+                    term += r * r;
                 }
-                let r = w[it] * (sum - y[it]);
-                *fp += r * r;
+                *fp += term;
             }
             fpms = *fp - s;
             if fpms.abs() < acc {
@@ -8459,11 +8489,30 @@ fn curfit_smoothing(
     nest: usize,
     grow_nest: bool,
 ) -> Result<(Vec<f64>, Vec<f64>, f64), InterpError> {
+    let (t, mut coefficients, fp) = curfit_smoothing_coordinates(x, &[y], k, s, nest, grow_nest)?;
+    Ok((t, coefficients.remove(0), fp))
+}
+
+/// Fit all coordinates against one parameter with one FITPACK residual budget.
+/// The scalar and parametric entry points share the QR and knot-placement loop;
+/// fitting the coordinates separately would choose different knots and spend
+/// the smoothing budget once per coordinate instead of once per curve.
+fn curfit_smoothing_coordinates(
+    x: &[f64],
+    coordinates: &[&[f64]],
+    k: usize,
+    s: f64,
+    nest: usize,
+    grow_nest: bool,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>, f64), InterpError> {
     let m = x.len();
     let one_based =
         |v: &[f64]| -> Vec<f64> { std::iter::once(0.0).chain(v.iter().copied()).collect() };
     let xs = one_based(x);
-    let ys = one_based(y);
+    let ys: Vec<Vec<f64>> = coordinates
+        .iter()
+        .map(|coordinate| one_based(coordinate))
+        .collect();
     let ws = vec![1.0_f64; m + 1];
     let (xb, xe) = (x[0], x[m - 1]);
     let uninitialised = |_: curfit::Uninitialised| InterpError::InvalidArgument {
@@ -8471,7 +8520,7 @@ fn curfit_smoothing(
                  never initialised (scipy 1.17.1 returns garbage knots or crashes here)"
             .to_string(),
     };
-    let mut st = curfit::Curfit::new(nest);
+    let mut st = curfit::Curfit::new(nest, coordinates.len());
     curfit::fpcurf(0, &xs, &ys, &ws, m, xb, xe, k, s, nest, &mut st).map_err(uninitialised)?;
     if grow_nest && st.ier == 1 {
         let nest = m + k + 1;
@@ -8479,7 +8528,11 @@ fn curfit_smoothing(
         curfit::fpcurf(1, &xs, &ys, &ws, m, xb, xe, k, s, nest, &mut st).map_err(uninitialised)?;
     }
     let n = st.n;
-    Ok((st.t[1..=n].to_vec(), st.c[1..=n].to_vec(), st.fp))
+    let coefficients =
+        st.c.iter()
+            .map(|coordinate| coordinate[1..=n].to_vec())
+            .collect();
+    Ok((st.t[1..=n].to_vec(), coefficients, st.fp))
 }
 
 /// B-spline representation of 1-D data, matching `scipy.interpolate.splrep(x, y, k=k, s=s)`
@@ -9285,29 +9338,28 @@ pub fn make_smoothing_spline(
     BSpline::new(t, cfull, 3)
 }
 
-/// Fit a parametric interpolating B-spline through N-D points, matching
-/// `scipy.interpolate.splprep(points, k=k, s=0)` (the interpolation case).
+/// Fit a parametric B-spline through N-D points, matching
+/// `scipy.interpolate.splprep(points, k=k, s=s)` with unit weights.
 ///
 /// `points` is a list of coordinate arrays (`[x, y, …]`), each of length `m`.
 /// The curve is parameterized by cumulative chord length normalized to `[0, 1]`,
-/// then each coordinate is fit against that parameter with [`splrep`] (`s = 0`),
-/// sharing one knot vector. Returns `((t, c, k), u)` where `c[d]` are the
+/// with one shared knot vector. Returns `((t, c, k), u)` where `c[d]` are the
 /// (unpadded) coefficients for coordinate `d` and `u` is the parameter sample.
 ///
-/// Only smoothing factor `s = 0` (interpolation) is supported; a positive `s`
-/// (FITPACK smoothing, which fits all coordinates with a shared adaptive knot
-/// set) returns an error.
+/// `s = 0` interpolates. For `s > 0`, FITPACK adds knots until the summed squared
+/// residual over **all** coordinates is at most `s`, then chooses the common
+/// smoothing parameter to meet that budget within `0.001 s`. A sufficiently
+/// large `s` yields the least-squares polynomial curve. The legacy FITPACK knot
+/// policy is preserved; [`make_splprep`] can choose different knots.
+///
+/// As in SciPy, `1 <= k <= 5`, `m > k`, and consecutive points must be distinct.
+/// Negative `s` is rejected; a NaN `s` follows FITPACK's interpolation branch.
 #[allow(clippy::type_complexity)]
 pub fn splprep(
     points: &[Vec<f64>],
     k: usize,
     s: f64,
 ) -> Result<((Vec<f64>, Vec<Vec<f64>>, usize), Vec<f64>), InterpError> {
-    if s != 0.0 {
-        return Err(InterpError::InvalidArgument {
-            detail: "splprep currently supports only s = 0 (interpolation)".to_string(),
-        });
-    }
     if points.is_empty() {
         return Err(InterpError::InvalidArgument {
             detail: "splprep requires at least one coordinate array".to_string(),
@@ -9317,6 +9369,27 @@ pub fn splprep(
     if points.iter().any(|p| p.len() != m) {
         return Err(InterpError::InvalidArgument {
             detail: "all coordinate arrays must have the same length".to_string(),
+        });
+    }
+    if points.len() > 10 {
+        return Err(InterpError::InvalidArgument {
+            detail: "0 < idim < 11 must hold".to_string(),
+        });
+    }
+    if !(1..=5).contains(&k) {
+        return Err(InterpError::InvalidArgument {
+            detail: format!("1 <= k= {k} <=5 must hold"),
+        });
+    }
+    if m <= k {
+        return Err(InterpError::TooFewPoints {
+            minimum: k + 1,
+            actual: m,
+        });
+    }
+    if s < 0.0 {
+        return Err(InterpError::InvalidArgument {
+            detail: "Invalid inputs.".to_string(),
         });
     }
     // Cumulative chord-length parameter, normalized to [0, 1].
@@ -9345,17 +9418,6 @@ pub fn splprep(
     // with NaN interior knots and NaN coefficients rather than raising; an infinite coordinate
     // further on zeroes the `u` before it and fails the ordering.
     if u.iter().any(|v| v.is_nan()) {
-        if !(1..=5).contains(&k) {
-            return Err(InterpError::InvalidArgument {
-                detail: format!("1 <= k= {k} <=5 must hold"),
-            });
-        }
-        if m <= k {
-            return Err(InterpError::TooFewPoints {
-                minimum: k + 1,
-                actual: m,
-            });
-        }
         u[0] = 0.0;
         u[m - 1] = 1.0;
         if u.windows(2).any(|p| p[0] >= p[1]) {
@@ -9367,6 +9429,22 @@ pub fn splprep(
         t.extend(std::iter::repeat_n(f64::NAN, m - k - 1));
         t.extend(std::iter::repeat_n(1.0, k + 1));
         return Ok(((t, vec![vec![f64::NAN; m]; points.len()], k), u));
+    }
+    if u.windows(2).any(|p| p[0] >= p[1]) {
+        return Err(InterpError::InvalidArgument {
+            detail: "Invalid inputs.".to_string(),
+        });
+    }
+    if s > 0.0 {
+        let coordinates: Vec<&[f64]> = points.iter().map(Vec::as_slice).collect();
+        let nest = (m + 2 * k).max(2 * k + 3);
+        let (t, mut coefficients, _) =
+            curfit_smoothing_coordinates(&u, &coordinates, k, s, nest, false)?;
+        let ncoef = t.len() - k - 1;
+        for coordinate in &mut coefficients {
+            coordinate.truncate(ncoef);
+        }
+        return Ok(((t, coefficients, k), u));
     }
     // Fit each coordinate against u; all share the same knot vector.
     let (t, _, _) = splrep(&u, &points[0], k, 0.0)?;
@@ -13343,14 +13421,165 @@ mod tests {
         for (g, e) in c[1].iter().zip(&cy_exp) {
             assert!((g - e).abs() < 1e-9, "cy {g} vs {e}");
         }
-        // s>0 (FITPACK smoothing) is rejected.
-        assert!(
-            splprep(
-                &[vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 1.0, 0.0, 1.0]],
-                3,
-                1.0
-            )
-            .is_err()
+        // The minimum-size curve is already a polynomial; a positive budget
+        // accepts it without inventing interior knots.
+        let ((knots, coefficients, _), _) = splprep(
+            &[vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 1.0, 0.0, 1.0]],
+            3,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(knots, [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert!(coefficients.iter().all(|coordinate| coordinate.len() == 4));
+    }
+
+    #[test]
+    fn splprep_smoothing_matches_scipy_parcur() {
+        // SciPy 1.17.1 / NumPy 2.4.3: the first fit spends a single residual
+        // budget across both coordinates; the second is the least-squares
+        // polynomial branch. Before this implementation both returned Err.
+        let points = [
+            vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            vec![0.0, 1.0, 0.5, 2.0, 1.5, 3.0],
+        ];
+        let queries = [0.0, 0.17, 0.53, 0.88, 1.0];
+        let references = [
+            (
+                0.1,
+                10,
+                [
+                    [
+                        -0.005239615958010973,
+                        0.8731219328553924,
+                        2.7302728519453936,
+                        4.686660878464204,
+                        5.003341748859205,
+                    ],
+                    [
+                        0.021583272684210536,
+                        0.9129826605434481,
+                        1.5778746948704927,
+                        1.6456508601558155,
+                        2.987263321388917,
+                    ],
+                ],
+            ),
+            (
+                100.0,
+                8,
+                [
+                    [
+                        -0.006720981312891606,
+                        0.924736248064328,
+                        2.814975020958337,
+                        4.489955395586847,
+                        5.015390254782592,
+                    ],
+                    [
+                        0.048096098115961175,
+                        0.630946531999357,
+                        1.322609858383302,
+                        2.3185435145690017,
+                        2.9539519663050258,
+                    ],
+                ],
+            ),
+        ];
+        for (s, knot_count, expected) in references {
+            let ((knots, coefficients, k), u) = splprep(&points, 3, s).unwrap();
+            assert_eq!(knots.len(), knot_count);
+            assert_eq!(coefficients.len(), points.len());
+            let mut residual = 0.0;
+            for (dimension, c) in coefficients.into_iter().enumerate() {
+                assert_eq!(c.len(), knots.len() - k - 1);
+                let spline = BSpline::new(knots.clone(), c, k).unwrap();
+                for (&query, &want) in queries.iter().zip(&expected[dimension]) {
+                    let got = spline.eval(query);
+                    assert!(
+                        (got - want).abs() <= 1e-10,
+                        "s={s}, d={dimension}: {got} vs {want}"
+                    );
+                }
+                for (&parameter, &value) in u.iter().zip(&points[dimension]) {
+                    residual += (spline.eval(parameter) - value).powi(2);
+                }
+            }
+            if knot_count > 8 {
+                assert!((residual - s).abs() <= 0.001 * s);
+            } else {
+                assert!(residual < s);
+            }
+        }
+    }
+
+    #[test]
+    fn splprep_smoothing_preserves_legacy_knot_policy() {
+        use std::f64::consts::PI;
+
+        // FITPACK parcur and modern make_splprep differ here: parcur keeps
+        // 17 knots, while make_splprep uses 18. Dispatching to the modern
+        // fitter would change the curve by about 0.02 despite meeting s.
+        let tt: Vec<f64> = (0..15).map(|i| f64::from(i) / 14.0).collect();
+        let points = [
+            tt.iter()
+                .map(|&t| (2.0 * PI * t).cos() + 0.05 * (20.0 * t).sin())
+                .collect(),
+            tt.iter().map(|&t| (2.0 * PI * t).sin()).collect(),
+        ];
+        let ((knots, coefficients, k), u) = splprep(&points, 2, 1e-5).unwrap();
+        let mut expected_knots = vec![0.0; 3];
+        expected_knots.extend([2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13].map(|i| u[i]));
+        expected_knots.extend([1.0; 3]);
+        assert_eq!(knots, expected_knots);
+        let queries = [0.07, 0.3, 0.65, 0.93];
+        let expected = [
+            [
+                0.9498154465025993,
+                -0.30006149563653817,
+                -0.5969994642404443,
+                0.9030098424766112,
+            ],
+            [
+                0.43550979209200125,
+                0.9638722634587633,
+                -0.7894586026558026,
+                -0.41520027690646555,
+            ],
+        ];
+        for (dimension, c) in coefficients.into_iter().enumerate() {
+            let spline = BSpline::new(knots.clone(), c, k).unwrap();
+            for (&query, &want) in queries.iter().zip(&expected[dimension]) {
+                assert!((spline.eval(query) - want).abs() <= 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn splprep_rejects_malformed_curves_without_panicking() {
+        let curve = [vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 1.0, 0.0, 1.0]];
+        for s in [0.0, 0.1] {
+            assert!(splprep(&[], 3, s).is_err());
+            assert!(matches!(
+                splprep(&[Vec::new()], 3, s),
+                Err(InterpError::TooFewPoints {
+                    minimum: 4,
+                    actual: 0
+                })
+            ));
+            assert!(splprep(&[vec![0.0], vec![1.0]], 3, s).is_err());
+            assert!(splprep(&[vec![0.0; 4], vec![1.0; 3]], 3, s).is_err());
+            assert!(splprep(&[vec![0.0; 4], vec![1.0; 4]], 3, s).is_err());
+            assert!(splprep(&[vec![0.0, 1.0, 1.0, 2.0]], 3, s).is_err());
+            for k in [0, 6, usize::MAX] {
+                assert!(splprep(&curve, k, s).is_err());
+            }
+            assert!(splprep(&vec![vec![0.0, 1.0, 2.0, 3.0]; 11], 3, s).is_err());
+        }
+        assert!(splprep(&curve, 3, -1.0).is_err());
+        assert_eq!(
+            splprep(&curve, 3, f64::NAN).unwrap(),
+            splprep(&curve, 3, 0.0).unwrap(),
+            "NaN s follows legacy FITPACK's interpolation branch"
         );
     }
 

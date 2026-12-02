@@ -13,8 +13,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fsci_conformance::{ArmCounts, CompareLedger};
 use fsci_interpolate::{
-    NearestNDInterpolator, RbfInterpolator, RbfKernel, UnivariateSpline, interp1d_linear, lagrange,
-    polyfit, polyval, splev, splrep,
+    BSpline, NearestNDInterpolator, RbfInterpolator, RbfKernel, UnivariateSpline, interp1d_linear,
+    lagrange, polyfit, polyval, splev, splprep, splrep,
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,26 @@ struct SmoothingOracleResult {
     case_id: String,
     knots: Option<Vec<f64>>,
     values: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ParametricCase {
+    case_id: String,
+    points: Vec<Vec<f64>>,
+    k: usize,
+    s: f64,
+    u_eval: Vec<f64>,
+    expect_error: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ParametricOracleResult {
+    case_id: String,
+    knots: Option<Vec<f64>>,
+    /// Parameters, coordinate-major coefficients, evaluated coordinates, then
+    /// the total squared residual. Counts are checked before any comparison.
+    values: Option<Vec<f64>>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -365,6 +385,111 @@ fn smoothing_cases() -> Vec<SmoothingCase> {
         for j in 0..12 {
             push("UnivariateSpline", 3, j);
         }
+    }
+    cases
+}
+
+fn parametric_cases() -> Vec<ParametricCase> {
+    use std::f64::consts::PI;
+
+    let circle = smoothing_grid(15, 0.0, 1.0);
+    let helix = smoothing_grid(31, 0.0, 4.0);
+    let irregular: Vec<f64> = (0..25).map(|i| (f64::from(i) / 24.0).powf(1.7)).collect();
+    let scalar = smoothing_grid(17, 0.0, 5.0);
+    let curves = [
+        (
+            "circle15",
+            vec![
+                circle
+                    .iter()
+                    .map(|&t| (2.0 * PI * t).cos() + 0.05 * (20.0 * t).sin())
+                    .collect(),
+                circle.iter().map(|&t| (2.0 * PI * t).sin()).collect(),
+            ],
+        ),
+        (
+            "helix31",
+            vec![
+                helix.iter().map(|&t| t.cos()).collect(),
+                helix.iter().map(|&t| t.sin()).collect(),
+                helix
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| t + 0.03 * smoothing_noise(i))
+                    .collect(),
+            ],
+        ),
+        (
+            "irregular25",
+            vec![
+                irregular.clone(),
+                irregular
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (9.0 * t).sin() + 0.04 * smoothing_noise(i))
+                    .collect(),
+            ],
+        ),
+        (
+            "scalar17",
+            vec![
+                scalar
+                    .iter()
+                    .map(|&t| t.sin() + 0.07 * (8.0 * t).cos())
+                    .collect(),
+            ],
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (name, points) in curves {
+        for k in 1..=5 {
+            for (index, s) in [0.0, 1e-5, 0.01, 0.25, 100.0].into_iter().enumerate() {
+                cases.push(ParametricCase {
+                    case_id: format!("{name}_k{k}_s{index}"),
+                    points: points.clone(),
+                    k,
+                    s,
+                    u_eval: smoothing_grid(29, 0.0, 1.0),
+                    expect_error: false,
+                });
+            }
+        }
+    }
+    for (name, points, k, s) in [
+        ("empty", vec![vec![]], 3, 0.0),
+        ("empty_smoothing", vec![vec![]], 3, 0.1),
+        (
+            "ragged",
+            vec![vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 1.0]],
+            3,
+            0.1,
+        ),
+        ("too_short", vec![vec![0.0, 1.0, 2.0]], 3, 0.1),
+        ("degree_zero", vec![vec![0.0, 1.0, 2.0, 3.0]], 0, 0.1),
+        (
+            "degree_six",
+            vec![vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]],
+            6,
+            0.1,
+        ),
+        ("negative_budget", vec![vec![0.0, 1.0, 2.0, 3.0]], 3, -0.1),
+        ("repeated_point", vec![vec![0.0, 1.0, 1.0, 2.0]], 3, 0.1),
+        ("constant_curve", vec![vec![1.0; 6]], 3, 0.1),
+        (
+            "too_many_dimensions",
+            vec![vec![0.0, 1.0, 2.0, 3.0]; 11],
+            3,
+            0.1,
+        ),
+    ] {
+        cases.push(ParametricCase {
+            case_id: name.into(),
+            points,
+            k,
+            s,
+            u_eval: vec![0.0, 0.5, 1.0],
+            expect_error: true,
+        });
     }
     cases
 }
@@ -759,6 +884,215 @@ print(json.dumps(results))
         .into_iter()
         .map(|r| (r.case_id.clone(), r))
         .collect()
+}
+
+fn run_scipy_parametric_oracle(
+    cases: &[ParametricCase],
+) -> HashMap<String, ParametricOracleResult> {
+    let python_code = r#"
+import sys
+import json
+import warnings
+import numpy as np
+import scipy
+from scipy import interpolate
+
+warnings.simplefilter('ignore')
+print(f"splprep oracle: scipy={scipy.__version__} numpy={np.__version__}", file=sys.stderr)
+results = []
+for case in json.load(sys.stdin):
+    result = {'case_id': case['case_id'], 'knots': None, 'values': None, 'error': None}
+    try:
+        points = np.array(case['points'], dtype=float)
+        tck, u = interpolate.splprep(points, k=case['k'], s=case['s'])
+        t, c, k = tck
+        assert len(c) == len(points)
+        assert all(len(coordinate) == len(t) - k - 1 for coordinate in c)
+        values = list(u)
+        for coordinate in c:
+            values.extend(coordinate)
+        values.extend(np.asarray(interpolate.splev(case['u_eval'], tck)).ravel())
+        fitted = np.asarray(interpolate.splev(u, tck))
+        values.append(float(np.sum((fitted - points)**2)))
+        if not np.isfinite(t).all() or not np.isfinite(values).all():
+            raise ValueError('nonfinite result for a finite parametric case')
+        result['knots'] = [float(v) for v in t]
+        result['values'] = [float(v) for v in values]
+    except Exception as error:
+        result['error'] = f'{type(error).__name__}: {error}'
+    results.append(result)
+print(json.dumps(results, allow_nan=False))
+"#;
+    let mut child = fsci_conformance::scipy_oracle_command()
+        .args(["-c", python_code])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn splprep oracle");
+    child
+        .stdin
+        .take()
+        .expect("access oracle stdin")
+        .write_all(
+            serde_json::to_string(cases)
+                .expect("serialize parametric cases")
+                .as_bytes(),
+        )
+        .expect("write parametric cases");
+    let output = child.wait_with_output().expect("wait for splprep oracle");
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    let results: Vec<ParametricOracleResult> =
+        serde_json::from_slice(&output.stdout).expect("parse splprep oracle");
+    results
+        .into_iter()
+        .map(|result| (result.case_id.clone(), result))
+        .collect()
+}
+
+/// Legacy splprep must retain FITPACK's shared residual budget and stored
+/// interval-residual knot policy. The 100 finite cases cover interpolation,
+/// adaptive smoothing, and the polynomial limit in 1D/2D/3D for every degree.
+#[test]
+fn diff_splprep_parametric_smoothing() {
+    let start = Instant::now();
+    let cases = parametric_cases();
+    let oracle = run_scipy_parametric_oracle(&cases);
+    if oracle.is_empty() {
+        assert!(
+            std::env::var(REQUIRE_SCIPY_ENV).is_err(),
+            "splprep SciPy oracle is required"
+        );
+        eprintln!("skipping splprep diff: SciPy oracle unavailable");
+        return;
+    }
+    assert_complete_oracle_results(
+        "splprep_parametric_smoothing",
+        cases.iter().map(|case| case.case_id.clone()),
+        &oracle,
+    );
+    let mut ledger = CompareLedger::new("diff_splprep_parametric_smoothing", &["splprep"]);
+    let mut diffs = Vec::new();
+    let mut max_diff = 0.0_f64;
+    let mut all_pass = true;
+    for case in &cases {
+        let scipy = &oracle[&case.case_id];
+        let rust = splprep(&case.points, case.k, case.s);
+        if case.expect_error {
+            assert!(
+                scipy.error.is_some(),
+                "{}: expected SciPy to reject this input",
+                case.case_id
+            );
+            let pass = rust.is_err();
+            ledger.expected_raise("splprep", &case.case_id, pass);
+            all_pass &= pass;
+            diffs.push(CaseDiff {
+                case_id: case.case_id.clone(),
+                method: "splprep error".into(),
+                rust_values: Vec::new(),
+                scipy_values: Vec::new(),
+                max_diff: 0.0,
+                tolerance: 0.0,
+                pass,
+            });
+            continue;
+        }
+        let rust = rust.ok().map(|((knots, coefficients, k), parameters)| {
+            assert_eq!(parameters.len(), case.points[0].len(), "{}", case.case_id);
+            assert_eq!(coefficients.len(), case.points.len(), "{}", case.case_id);
+            assert_eq!(k, case.k);
+            let ncoef = knots.len() - k - 1;
+            assert!(
+                coefficients
+                    .iter()
+                    .all(|coordinate| coordinate.len() == ncoef)
+            );
+            let mut values = parameters.clone();
+            values.extend(coefficients.iter().flatten().copied());
+            let mut residual = 0.0;
+            for (dimension, coordinate) in coefficients.into_iter().enumerate() {
+                let spline =
+                    BSpline::new(knots.clone(), coordinate, k).expect("valid returned spline");
+                values.extend(spline.eval_many(&case.u_eval));
+                for (&u, &value) in parameters.iter().zip(&case.points[dimension]) {
+                    residual += (spline.eval(u) - value).powi(2);
+                }
+            }
+            // Non-polynomial fits meet one aggregate budget, not one per
+            // coordinate. Interpolation has only rounding residual.
+            assert!(
+                residual <= 1.001 * case.s + 1e-12,
+                "{}: residual {residual} exceeds s={}",
+                case.case_id,
+                case.s
+            );
+            values.push(residual);
+            (knots, values)
+        });
+        let Some((scipy_values, rust_values)) = ledger.slices(
+            "splprep",
+            &case.case_id,
+            scipy.values.as_deref(),
+            rust.as_ref().map(|(_, values)| values.as_slice()),
+        ) else {
+            eprintln!("{}: oracle error {:?}", case.case_id, scipy.error);
+            continue;
+        };
+        let scipy_knots = scipy.knots.as_deref().expect("finite oracle knots");
+        let rust_knots = &rust.as_ref().expect("finite Rust result").0;
+        let knots_match = rust_knots.len() == scipy_knots.len()
+            && rust_knots
+                .iter()
+                .zip(scipy_knots)
+                .all(|(a, b)| (a - b).abs() <= 1e-12);
+        let error = rust_values
+            .iter()
+            .zip(scipy_values)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        let pass = knots_match && error <= INTERP_TOL;
+        if !pass {
+            eprintln!(
+                "{}: error={error}, fsci knots={rust_knots:?}, scipy knots={scipy_knots:?}",
+                case.case_id
+            );
+        }
+        ledger.compared("splprep", &case.case_id, pass);
+        max_diff = max_diff.max(error);
+        all_pass &= pass;
+        diffs.push(CaseDiff {
+            case_id: case.case_id.clone(),
+            method: "splprep".into(),
+            rust_values: rust_values.to_vec(),
+            scipy_values: scipy_values.to_vec(),
+            max_diff: error,
+            tolerance: INTERP_TOL,
+            pass,
+        });
+    }
+    let log = DiffLog {
+        test_id: "splprep_parametric_smoothing".into(),
+        category: "interpolate".into(),
+        case_count: diffs.len(),
+        compared: ledger.counts().clone(),
+        max_abs_diff: max_diff,
+        tolerance: INTERP_TOL,
+        pass: all_pass && diffs.len() == cases.len(),
+        timestamp_ms: timestamp_ms(),
+        duration_ns: start.elapsed().as_nanos(),
+        cases: diffs,
+    };
+    emit_log(&log);
+    assert_all_cases_compared("splprep_parametric_smoothing", log.case_count, cases.len());
+    ledger.finish(cases.len());
+    eprintln!(
+        "splprep: compared {} cases, maximum absolute error {max_diff:e}",
+        cases.len()
+    );
 }
 
 #[test]

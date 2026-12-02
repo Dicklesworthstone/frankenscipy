@@ -21,6 +21,7 @@ on:
       - "crates/fsci-conformance/python_oracle/scipy_fft_oracle.py"
       - "crates/fsci-conformance/tests/diff_stats_truncnorm.rs"
       - "crates/fsci-conformance/tests/diff_integrate.rs"
+      - "crates/fsci-conformance/tests/diff_interpolate.rs"
       - "crates/fsci-conformance/tests/diff_integrate_solve_ivp_dense_events.rs"
       - "crates/fsci-conformance/tests/diff_integrate_monte_carlo_qmc_quad.rs"
       - "crates/fsci-conformance/tests/diff_linalg_matrix_functions.rs"
@@ -136,6 +137,8 @@ jobs:
               cargo test --locked -p fsci-conformance --no-default-features --test diff_integrate_solve_bvp_collocation -- --nocapture
               ;;
             interpolation)
+              cargo test --locked -p fsci-interpolate --lib -- --nocapture
+              cargo test --locked -p fsci-conformance --no-default-features --test diff_interpolate diff_splprep_parametric_smoothing -- --nocapture
               cargo test --locked -p fsci-interpolate --test linear_nd -- --nocapture
               cargo test --locked -p fsci-interpolate --test linear_nd_scipy -- --nocapture
               ;;
