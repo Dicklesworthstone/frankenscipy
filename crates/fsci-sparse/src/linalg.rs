@@ -8965,6 +8965,43 @@ fn cg_curvature_floor(p_sq: f64, ap_sq: f64) -> f64 {
     f64::EPSILON * 100.0 * p_sq.sqrt() * ap_sq.sqrt()
 }
 
+/// Conjugate-gradient controls with independent relative and absolute tolerances.
+///
+/// The true, unpreconditioned residual must satisfy
+/// `||b - A*x|| <= max(rtol * ||b||, atol)` before convergence is reported.
+/// An absolute tolerance sets a residual floor in the units of `b`, useful
+/// when the right-hand side or a warm-start residual is already small.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CgOptions<'a> {
+    pub mode: RuntimeMode,
+    /// Check matrix/RHS entries before solving. Initial guesses and computed
+    /// operator/preconditioner products are always checked for finite values.
+    pub check_finite: bool,
+    /// Relative tolerance on the true residual (SciPy's `rtol`).
+    pub rtol: f64,
+    /// Absolute tolerance on the true residual (SciPy's `atol`).
+    pub atol: f64,
+    /// CG iteration budget. `None` uses 10n. As in the existing CG API,
+    /// exhausting this budget returns a non-converged result.
+    pub max_iter: Option<usize>,
+    /// Initial guess; `None` starts at zero. An exactly zero right-hand side
+    /// returns the zero solution after validating the guess.
+    pub x0: Option<&'a [f64]>,
+}
+
+impl Default for CgOptions<'_> {
+    fn default() -> Self {
+        Self {
+            mode: RuntimeMode::Strict,
+            check_finite: true,
+            rtol: 1e-5,
+            atol: 0.0,
+            max_iter: None,
+            x0: None,
+        }
+    }
+}
+
 /// Conjugate Gradient for a symmetric positive-definite operator `A`, matrix or matrix-free:
 /// `scipy.sparse.linalg.cg(A, b, x0, rtol=tol, atol=0, maxiter)`.
 ///
@@ -8972,6 +9009,7 @@ fn cg_curvature_floor(p_sq: f64, ap_sq: f64) -> f64 {
 /// squared norms are in the normal range. All returned solutions are checked
 /// against the actual residual. Use [`cg_preconditioned`] for a caller-supplied
 /// inverse preconditioner; [`pcg`] applies an existing ILU factorization.
+/// Use [`cg_with_options`] to set an absolute residual tolerance as well.
 ///
 /// # Errors
 /// Invalid dimensions, non-finite inputs or operator products, incomplete
@@ -8982,7 +9020,40 @@ pub fn cg(
     x0: Option<&[f64]>,
     options: IterativeSolveOptions,
 ) -> SparseResult<IterativeSolveResult> {
-    cg_solve(a, b, None, x0, options)
+    cg_solve(a, b, None, x0, options, 0.0)
+}
+
+/// Solve a symmetric positive-definite system with SciPy's CG tolerance controls.
+///
+/// Accepts dense, CSR and matrix-free operators. The iteration and all true-
+/// residual checks use `max(rtol * ||b||, atol)` without converting the
+/// absolute tolerance into a possibly underflowed relative tolerance.
+/// `residual_norm` remains `||b - A*x|| / ||b||`, as for [`cg`].
+///
+/// [`cg_preconditioned_with_options`] also accepts an inverse preconditioner;
+/// [`pcg_with_options`] applies an existing ILU factorization.
+///
+/// # Errors
+/// Invalid controls, dimensions, non-finite inputs or incomplete/non-finite
+/// operator products, and errors returned by the operator are propagated.
+pub fn cg_with_options(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    options: CgOptions<'_>,
+) -> SparseResult<IterativeSolveResult> {
+    cg_solve(
+        a,
+        b,
+        None,
+        options.x0,
+        IterativeSolveOptions {
+            mode: options.mode,
+            check_finite: options.check_finite,
+            tol: options.rtol,
+            max_iter: options.max_iter,
+        },
+        options.atol,
+    )
 }
 
 /// Preconditioned CG with an arbitrary inverse preconditioner, matching
@@ -9011,7 +9082,38 @@ pub fn cg_preconditioned<M>(
 where
     M: Fn(&[f64]) -> SparseResult<Vec<f64>>,
 {
-    cg_solve(a, b, Some(&preconditioner), x0, options)
+    cg_solve(a, b, Some(&preconditioner), x0, options, 0.0)
+}
+
+/// CG with an arbitrary inverse preconditioner and independent tolerances.
+///
+/// `preconditioner(r)` applies the inverse preconditioner, as in
+/// [`cg_preconditioned`]. Both tolerances are applied to the unpreconditioned
+/// residual `b - A*x`, so scaling the preconditioner cannot loosen accuracy.
+/// Initial guesses, limits, finite-value checks and operator errors follow
+/// [`cg_with_options`].
+pub fn cg_preconditioned_with_options<M>(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    preconditioner: M,
+    options: CgOptions<'_>,
+) -> SparseResult<IterativeSolveResult>
+where
+    M: Fn(&[f64]) -> SparseResult<Vec<f64>>,
+{
+    cg_solve(
+        a,
+        b,
+        Some(&preconditioner),
+        options.x0,
+        IterativeSolveOptions {
+            mode: options.mode,
+            check_finite: options.check_finite,
+            tol: options.rtol,
+            max_iter: options.max_iter,
+        },
+        options.atol,
+    )
 }
 
 type KrylovPreconditioner<'a> = dyn Fn(&[f64]) -> SparseResult<Vec<f64>> + 'a;
@@ -9046,9 +9148,10 @@ fn cg_relative_norm(norm: ScaledValue, rhs_norm: ScaledValue) -> f64 {
     norm.div(rhs_norm).to_f64().unwrap_or(f64::INFINITY)
 }
 
-fn cg_within_tolerance(norm: ScaledValue, rhs_norm: ScaledValue, tolerance: f64) -> bool {
-    // Exact residual zero is valid even when the user requests zero tolerance.
-    norm.mantissa == 0.0 || !rhs_norm.mul(ScaledValue::from_f64(tolerance)).abs_le(norm)
+fn cg_within_tolerance(norm: ScaledValue, threshold: ScaledValue) -> bool {
+    // Retain CG's strict comparison and exact-zero stop, including at rtol=0.
+    // The threshold carries its exponent until after the comparison.
+    norm.mantissa == 0.0 || !threshold.abs_le(norm)
 }
 
 /// Whether every entry is finite, as a branch-free fold that vectorizes.
@@ -9175,7 +9278,13 @@ fn cg_solve(
     preconditioner: Option<&KrylovPreconditioner<'_>>,
     x0: Option<&[f64]>,
     options: IterativeSolveOptions,
+    atol: f64,
 ) -> SparseResult<IterativeSolveResult> {
+    if !atol.is_finite() || atol < 0.0 {
+        return Err(SparseError::InvalidArgument {
+            message: "CG atol must be finite and non-negative".to_string(),
+        });
+    }
     let mut x = preconditioned_krylov_start("CG", a, b, x0, options)?;
     if b.iter().chain(&x).any(|value| !value.is_finite()) {
         return Err(SparseError::NonFiniteInput {
@@ -9193,6 +9302,26 @@ fn cg_solve(
         });
     }
 
+    let relative_threshold = rhs_norm.mul(ScaledValue::from_f64(options.tol));
+    let absolute_threshold = ScaledValue::from_f64(atol);
+    let absolute_dominates = !absolute_threshold.abs_le(relative_threshold);
+    let threshold = if absolute_dominates {
+        absolute_threshold
+    } else {
+        relative_threshold
+    };
+    // The persistent kernel compares relative residuals. Retain the caller's
+    // exact rtol when it dominates; use the equivalent absolute threshold only
+    // if that ratio is representable. Otherwise the scaled scalar kernel below
+    // handles it without erasing the requested residual floor.
+    let worker_tolerance = if absolute_dominates {
+        absolute_threshold
+            .div(rhs_norm)
+            .to_f64()
+            .filter(|tolerance| *tolerance > 0.0)
+    } else {
+        Some(options.tol)
+    };
     let mut residual = checked_krylov_residual(a, b, &x)?;
     let max_iter = options
         .max_iter
@@ -9201,6 +9330,7 @@ fn cg_solve(
     let raw_rhs_squared = b.iter().map(|value| value * value).sum::<f64>();
     let raw_residual_squared = residual.iter().map(|value| value * value).sum::<f64>();
     let persistent = a.as_csr().and_then(|matrix| {
+        let tolerance = worker_tolerance?;
         let workers = if preconditioner.is_some()
             || !raw_rhs_squared.is_normal()
             || !raw_residual_squared.is_normal()
@@ -9224,26 +9354,26 @@ fn cg_solve(
                 .min(b.len())
                 .max(1)
         };
-        (workers > 1).then_some((matrix, workers))
+        (workers > 1).then_some((matrix, workers, tolerance))
     });
-    if let Some((matrix, workers)) = persistent {
+    if let Some((matrix, workers, tolerance)) = persistent {
         let fast = cg_persistent_workers(
             matrix,
             x,
             residual,
             raw_rhs_squared.sqrt(),
             max_iter,
-            options.tol,
+            tolerance,
             workers,
         );
         x = fast.solution;
         completed = fast.iterations;
         residual = checked_krylov_residual(a, b, &x)?;
         let norm = cg_dot(&residual, &residual).sqrt();
-        if cg_within_tolerance(norm, rhs_norm, options.tol) || completed >= max_iter {
+        if cg_within_tolerance(norm, threshold) || completed >= max_iter {
             return Ok(IterativeSolveResult {
                 solution: x,
-                converged: fast.converged && cg_within_tolerance(norm, rhs_norm, options.tol),
+                converged: fast.converged && cg_within_tolerance(norm, threshold),
                 iterations: completed,
                 residual_norm: cg_relative_norm(norm, rhs_norm),
             });
@@ -9260,13 +9390,13 @@ fn cg_solve(
 
     while completed < max_iter {
         let norm = cg_dot(&residual, &residual).sqrt();
-        if cg_within_tolerance(norm, rhs_norm, options.tol) {
+        if cg_within_tolerance(norm, threshold) {
             residual = checked_krylov_residual(a, b, &x)?;
             let actual_norm = cg_dot(&residual, &residual).sqrt();
-            if cg_within_tolerance(actual_norm, rhs_norm, options.tol) {
+            if cg_within_tolerance(actual_norm, threshold) {
                 return Ok(IterativeSolveResult {
                     solution: x,
-                    // status: the actual scaled norm of b - A*x is zero or below tol*norm(b)
+                    // status: the true residual is zero or below max(rtol*norm(b), atol)
                     converged: true,
                     iterations: completed,
                     residual_norm: cg_relative_norm(actual_norm, rhs_norm),
@@ -9328,7 +9458,7 @@ fn cg_solve(
         solution: x,
         // Keep the existing maxiter contract: exhausting the budget is a
         // non-converged result, even if its last step happened to solve exactly.
-        converged: completed < max_iter && cg_within_tolerance(norm, rhs_norm, options.tol),
+        converged: completed < max_iter && cg_within_tolerance(norm, threshold),
         iterations: completed,
         residual_norm: cg_relative_norm(norm, rhs_norm),
     })
@@ -9350,6 +9480,263 @@ mod cg_checked_tests {
             max_iter: Some(100),
             ..IterativeSolveOptions::default()
         }
+    }
+
+    #[test]
+    fn cg_options_absolute_tolerance_sets_a_physical_residual_floor() {
+        let a = dense(&[vec![4.0, 1.0], vec![1.0, 3.0]]);
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            for scale in [1e-200, 1.0, 1e200] {
+                let rhs = [scale, 2.0 * scale];
+                let controls = CgOptions {
+                    mode,
+                    rtol: 0.0,
+                    atol: 0.75 * scale,
+                    max_iter: Some(10),
+                    ..CgOptions::default()
+                };
+                let plain = cg_with_options(&a, &rhs, controls).unwrap();
+                let preconditioned = cg_preconditioned_with_options(
+                    &a,
+                    &rhs,
+                    |r| Ok(vec![r[0] / 4.0, r[1] / 3.0]),
+                    controls,
+                )
+                .unwrap();
+                for result in [&plain, &preconditioned] {
+                    assert!(result.converged, "scale={scale:e}: {result:?}");
+                    assert_eq!(result.iterations, 1);
+                    let ax = a.matvec(&result.solution).unwrap();
+                    let residual = (rhs[0] - ax[0]).hypot(rhs[1] - ax[1]);
+                    assert!(residual < controls.atol);
+                    assert!(residual > 0.1 * scale, "the absolute floor must stop early");
+                    let relative = residual / rhs[0].hypot(rhs[1]);
+                    assert!((result.residual_norm - relative).abs() < 1e-14);
+                }
+                assert!((plain.solution[0] / scale - 0.25).abs() < 1e-14);
+                assert!((plain.solution[1] / scale - 0.5).abs() < 1e-14);
+            }
+        }
+
+        let relative = cg_with_options(
+            &a,
+            &[1.0, 2.0],
+            CgOptions {
+                rtol: 0.3,
+                atol: 0.01,
+                ..CgOptions::default()
+            },
+        )
+        .unwrap();
+        let absolute = cg_with_options(
+            &a,
+            &[1.0, 2.0],
+            CgOptions {
+                rtol: 0.0,
+                atol: 0.01,
+                ..CgOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(relative.iterations, 1, "the larger relative threshold wins");
+        assert_eq!(absolute.iterations, 2);
+        assert!((absolute.solution[0] - 1.0 / 11.0).abs() < 1e-14);
+        assert!((absolute.solution[1] - 7.0 / 11.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn cg_options_absolute_tolerance_survives_relative_ratio_underflow() {
+        let a = dense(&[vec![1.0, 0.0], vec![0.0, 2.0]]);
+        let start = [1e150, 1e-200];
+        let rhs = [1e150, 0.0];
+        let controls = CgOptions {
+            rtol: 0.0,
+            atol: 3e-200,
+            x0: Some(&start),
+            ..CgOptions::default()
+        };
+        assert_eq!(controls.atol / rhs[0], 0.0, "relative conversion would erase atol");
+        let result = cg_preconditioned_with_options(
+            &a,
+            &rhs,
+            |_| panic!("the initial residual already meets the absolute floor"),
+            controls,
+        )
+        .unwrap();
+        assert!(result.converged);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.solution, start);
+        let actual = a.matvec(&result.solution).unwrap();
+        assert_eq!(actual[0] - rhs[0], 0.0);
+        assert_eq!(actual[1], 2e-200);
+        assert!(actual[1] < controls.atol);
+
+        let identity = dense(&[vec![1.0, 0.0], vec![0.0, 1.0]]);
+        let result = cg_with_options(
+            &identity,
+            &[f64::MAX, f64::MAX],
+            CgOptions {
+                rtol: 0.0,
+                atol: f64::MAX,
+                ..CgOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(result.converged);
+        assert_eq!(result.iterations, 1, "the rhs norm exceeds the finite atol");
+        assert_eq!(result.solution, vec![f64::MAX; 2]);
+        assert_eq!(result.residual_norm, 0.0);
+    }
+
+    #[test]
+    fn cg_options_warm_starts_zero_rhs_and_iteration_limits() {
+        let a = dense(&[vec![1.0, 0.0], vec![0.0, 1.0]]);
+        let start = [1.0 + 1e-7, 2.0 - 1e-7];
+        let controls = CgOptions {
+            rtol: 0.0,
+            atol: 1e-6,
+            x0: Some(&start),
+            ..CgOptions::default()
+        };
+        let warm = cg_preconditioned_with_options(
+            &a,
+            &[1.0, 2.0],
+            |_| panic!("a sufficiently accurate warm start needs no preconditioner"),
+            controls,
+        )
+        .unwrap();
+        assert!(warm.converged);
+        assert_eq!(warm.iterations, 0);
+        assert_eq!(warm.solution, start);
+        let zero = cg_preconditioned_with_options(
+            &a,
+            &[0.0, 0.0],
+            |_| panic!("the zero rhs needs no preconditioner"),
+            controls,
+        )
+        .unwrap();
+        assert!(zero.converged);
+        assert_eq!(zero.iterations, 0);
+        assert_eq!(zero.solution, vec![0.0; 2]);
+        let a = dense(&[vec![4.0, 1.0], vec![1.0, 3.0]]);
+        for budget in [0, 1] {
+            let limited = cg_with_options(
+                &a,
+                &[1.0, 2.0],
+                CgOptions {
+                    rtol: 0.0,
+                    atol: 1e-6,
+                    max_iter: Some(budget),
+                    ..CgOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(!limited.converged, "the requested floor was not reached");
+            assert_eq!(limited.iterations, budget);
+            assert!(limited.residual_norm > 0.2);
+        }
+    }
+
+    #[test]
+    fn cg_options_validate_tolerances_before_operator_products() {
+        let calls = Cell::new(0);
+        let a = FunctionOperator::new(Shape2D::new(2, 2), |x: &[f64]| {
+            calls.set(calls.get() + 1);
+            Ok(x.to_vec())
+        });
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            for controls in [
+                CgOptions { rtol: invalid, ..CgOptions::default() },
+                CgOptions { atol: invalid, ..CgOptions::default() },
+            ] {
+                assert!(matches!(
+                    cg_with_options(&a, &[1.0, 2.0], controls),
+                    Err(SparseError::InvalidArgument { .. })
+                ));
+                assert_eq!(calls.get(), 0);
+            }
+        }
+        assert!(matches!(
+            cg_with_options(
+                &a,
+                &[0.0, 0.0],
+                CgOptions { x0: Some(&[f64::NAN, 0.0]), ..CgOptions::default() },
+            ),
+            Err(SparseError::NonFiniteInput { .. })
+        ));
+        assert_eq!(calls.get(), 0);
+        assert!(matches!(
+            cg_preconditioned_with_options(
+                &a,
+                &[1.0, 2.0],
+                |_| Ok(vec![1.0]),
+                CgOptions { atol: 1e-12, ..CgOptions::default() },
+            ),
+            Err(SparseError::IncompatibleShape { .. })
+        ));
+    }
+
+    #[test]
+    fn cg_options_keep_zero_atol_results_and_support_ilu() {
+        let a = dense(&[vec![4.0, 1.0], vec![1.0, 3.0]]);
+        let rhs = [1.0, 2.0];
+        let start = [0.1, 0.2];
+        let old = options();
+        let controls = CgOptions {
+            mode: old.mode,
+            check_finite: old.check_finite,
+            rtol: old.tol,
+            atol: 0.0,
+            max_iter: old.max_iter,
+            x0: Some(&start),
+        };
+        assert_eq!(
+            cg(&a, &rhs, Some(&start), old).unwrap(),
+            cg_with_options(&a, &rhs, controls).unwrap()
+        );
+        let precondition = |r: &[f64]| Ok(vec![r[0] / 4.0, r[1] / 3.0]);
+        assert_eq!(
+            cg_preconditioned(&a, &rhs, precondition, Some(&start), old).unwrap(),
+            cg_preconditioned_with_options(&a, &rhs, precondition, controls).unwrap()
+        );
+
+        let diagonal = CooMatrix::from_triplets(
+            Shape2D::new(2, 2),
+            vec![2.0, 3.0],
+            vec![0, 1],
+            vec![0, 1],
+            true,
+        )
+        .unwrap()
+        .to_csc()
+        .unwrap();
+        let ilu = spilu(&diagonal, IluOptions::default()).unwrap();
+        let a = dense(&[vec![2.0, 0.0], vec![0.0, 3.0]]);
+        let result = pcg_with_options(
+            &a,
+            &[2e-6, 3e-6],
+            &ilu,
+            CgOptions { rtol: 0.0, atol: 1e-5, ..CgOptions::default() },
+        )
+        .unwrap();
+        assert!(result.converged);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.solution, vec![0.0; 2]);
+        let result = pcg_with_options(
+            &a,
+            &[2e-6, 3e-6],
+            &ilu,
+            CgOptions { rtol: 0.0, atol: 1e-12, ..CgOptions::default() },
+        )
+        .unwrap();
+        assert!(result.converged);
+        assert_eq!(result.iterations, 1);
+        assert!(result.solution.iter().all(|x| (x - 1e-6).abs() < 1e-20));
+        let wrong_shape = dense(&[vec![1.0]]);
+        assert!(matches!(
+            pcg_with_options(&wrong_shape, &[0.0], &ilu, CgOptions::default()),
+            Err(SparseError::IncompatibleShape { .. })
+        ));
     }
 
     #[test]
@@ -10030,6 +10417,26 @@ pub fn pcg(
         });
     }
     cg_preconditioned(a, b, |r| preconditioner.solve(r), x0, options)
+}
+
+/// Apply an ILU factorization with [`CgOptions`]' independent tolerances.
+///
+/// This is [`cg_preconditioned_with_options`] with
+/// `|r| preconditioner.solve(r)`, including the factorization shape check
+/// performed by [`pcg`].
+pub fn pcg_with_options(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    preconditioner: &SparseIluFactorization,
+    options: CgOptions<'_>,
+) -> SparseResult<IterativeSolveResult> {
+    let shape = a.shape();
+    if preconditioner.shape != (shape.rows, shape.cols) {
+        return Err(SparseError::IncompatibleShape {
+            message: "PCG preconditioner shape must match the operator".to_string(),
+        });
+    }
+    cg_preconditioned_with_options(a, b, |r| preconditioner.solve(r), options)
 }
 
 /// The Krylov dimension [`gmres`] restarts at, capped at `n`: SciPy's default `restart=20`
