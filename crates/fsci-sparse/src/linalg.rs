@@ -12229,50 +12229,173 @@ fn bicgstab_solve(
 // QMR — Quasi-Minimal Residual Method
 // ══════════════════════════════════════════════════════════════════════
 
-/// QMR solver for general non-symmetric sparse linear systems.
+/// Controls for [`qmr_with_options`].
 ///
-/// Freund–Nachtigal quasi-minimal residual in the coupled two-term form of the
-/// Templates book (Barrett et al. 1994), which is also what
-/// `scipy.sparse.linalg.qmr(A, b)` runs: two-sided Lanczos with `A` and `Aᵀ`,
-/// WITHOUT look-ahead, so a Lanczos breakdown (ρ, ξ, δ or ε vanishing) ends the
-/// iteration with `converged = false`. Smoother convergence than BiCG. Unlike
-/// SciPy there are no `M1`/`M2` preconditioners. `A` may be any [`LinearOperator`] that defines
-/// `rmatvec` (SciPy's QMR needs `A.rmatvec` too).
+/// The preconditioners follow SciPy's `M1` and `M2` convention: they apply
+/// approximate inverse factors, so `M1 * A * M2` should be better conditioned
+/// than `A`. Both forward and transpose products are required. They may be
+/// nonsymmetric, but must remain fixed during the solve. An absent factor is
+/// the identity, independently of whether the other factor is supplied.
+#[derive(Clone, Copy)]
+pub struct QmrOptions<'a> {
+    /// Relative true-residual tolerance, iteration budget and runtime mode.
+    pub iterative: IterativeSolveOptions,
+    /// Absolute true-residual tolerance, finite and nonnegative. Default: zero.
+    pub atol: f64,
+    /// Left inverse preconditioner (`M1`), or identity when absent.
+    pub left_preconditioner: Option<&'a dyn LinearOperator>,
+    /// Right inverse preconditioner (`M2`), or identity when absent.
+    pub right_preconditioner: Option<&'a dyn LinearOperator>,
+}
+
+impl Default for QmrOptions<'_> {
+    fn default() -> Self {
+        Self {
+            iterative: IterativeSolveOptions::default(),
+            atol: 0.0,
+            left_preconditioner: None,
+            right_preconditioner: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for QmrOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QmrOptions")
+            .field("iterative", &self.iterative)
+            .field("atol", &self.atol)
+            .field(
+                "left_preconditioner",
+                &self.left_preconditioner.map(LinearOperator::shape),
+            )
+            .field(
+                "right_preconditioner",
+                &self.right_preconditioner.map(LinearOperator::shape),
+            )
+            .finish()
+    }
+}
+
+/// QMR solver for general non-symmetric sparse or matrix-free linear systems.
+///
+/// Uses the coupled two-term Freund–Nachtigal recurrence with `A` and `Aᵀ`,
+/// without look-ahead. A Lanczos breakdown returns `converged = false`.
+/// See [`qmr_with_options`] for two-sided inverse preconditioning and an
+/// absolute residual tolerance. `A` must support transpose products.
 pub fn qmr(
     a: &dyn LinearOperator,
     b: &[f64],
     x0: Option<&[f64]>,
     options: IterativeSolveOptions,
 ) -> SparseResult<IterativeSolveResult> {
-    let shape = a.shape();
-    if !shape.is_square() {
-        return Err(SparseError::InvalidShape {
-            message: "QMR requires a square matrix".to_string(),
-        });
-    }
-    let n = shape.rows;
-    if b.len() != n {
+    qmr_with_options(
+        a,
+        b,
+        x0,
+        QmrOptions {
+            iterative: options,
+            ..QmrOptions::default()
+        },
+    )
+}
+
+/// Check transpose products as strictly as the forward Krylov products. Keep
+/// the cached CSR transpose used by QMR; opaque operators supply `rmatvec`.
+fn qmr_transpose_product(
+    a: &dyn LinearOperator,
+    cached_transpose: Option<&CsrMatrix>,
+    x: &[f64],
+    out: &mut [f64],
+) -> SparseResult<()> {
+    let expected = Shape2D::new(x.len(), out.len());
+    if a.shape() != expected {
         return Err(SparseError::IncompatibleShape {
-            message: "rhs length must match matrix rows".to_string(),
+            message: "QMR operator changed shape before a transpose product".to_string(),
         });
     }
-    validate_iterative_finite_inputs(a, b, x0, options)?;
+    ensure_finite(x)?;
+    out.fill(f64::NAN);
+    transpose_matvec_into(a, cached_transpose, x, out)?;
+    if a.shape() != expected {
+        return Err(SparseError::IncompatibleShape {
+            message: "QMR operator changed shape while applying a transpose product".to_string(),
+        });
+    }
+    if !all_finite(out) {
+        return Err(SparseError::NonFiniteInput {
+            message: "QMR transpose product is non-finite or incomplete".to_string(),
+        });
+    }
+    Ok(())
+}
 
-    let max_iter = options.max_iter.unwrap_or(n * 10);
-
-    let mut x: Vec<f64> = match x0 {
-        Some(initial) => {
-            if initial.len() != n {
-                return Err(SparseError::IncompatibleShape {
-                    message: "initial guess length must match matrix rows".to_string(),
-                });
-            }
-            initial.to_vec()
+fn qmr_precondition(
+    operator: Option<&dyn LinearOperator>,
+    transpose: bool,
+    x: &[f64],
+    out: &mut [f64],
+) -> SparseResult<()> {
+    match operator {
+        Some(operator) if transpose => qmr_transpose_product(operator, None, x, out),
+        Some(operator) => checked_krylov_matvec(operator, x, out),
+        None => {
+            ensure_finite(x)?;
+            out.copy_from_slice(x);
+            Ok(())
         }
-        None => vec![0.0; n],
-    };
+    }
+}
 
-    let b_norm = vec_norm(b);
+/// Two-sided preconditioned QMR, following SciPy's coupled Lanczos recurrence.
+///
+/// Solves `A x = b` using forward and transpose products of `A`, `M1` and `M2`,
+/// retaining only a fixed number of vectors. It does not construct the product
+/// `M1 * A * M2` or invert a supplied operator. Preconditioners are applied in
+/// the Lanczos normalization and both search directions, including `M1ᵀ` and
+/// `M2ᵀ`; replacing these transpose products with forward products is invalid
+/// for nonsymmetric factors.
+///
+/// Convergence requires the actual residual to satisfy
+/// `||b - A*x|| <= max(iterative.tol * ||b||, atol)`. The actual residual is
+/// recomputed after every completed step, including the final allowed step,
+/// as in [`qmr`]. A vanishing preconditioned residual alone is not convergence.
+/// `iterations` counts completed solution updates, including before a
+/// breakdown. The default budget is `10 * b.len()`.
+///
+/// # Errors
+/// Invalid dimensions or tolerances, changing operator shapes, nonfinite or
+/// incomplete products, and errors from any operator are returned. Transpose
+/// products are only requested when an iteration is necessary.
+pub fn qmr_with_options(
+    a: &dyn LinearOperator,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    options: QmrOptions<'_>,
+) -> SparseResult<IterativeSolveResult> {
+    let iterative = options.iterative;
+    let mut x = preconditioned_krylov_start("QMR", a, b, x0, iterative)?;
+    let n = b.len();
+    if !options.atol.is_finite() || options.atol < 0.0 {
+        return Err(SparseError::InvalidArgument {
+            message: "QMR atol must be finite and non-negative".to_string(),
+        });
+    }
+    ensure_finite(b)?;
+    ensure_finite(&x)?;
+    for preconditioner in [options.left_preconditioner, options.right_preconditioner]
+        .into_iter()
+        .flatten()
+    {
+        if preconditioner.shape() != Shape2D::new(n, n) {
+            return Err(SparseError::IncompatibleShape {
+                message: "QMR preconditioner must match the system's square shape".to_string(),
+            });
+        }
+        validate_iterative_finite_inputs(preconditioner, b, x0, iterative)?;
+    }
+    let max_iter = iterative.max_iter.unwrap_or_else(|| n.saturating_mul(10));
+    let b_norm = krylov_norm(b)?;
     if rhs_is_zero(b_norm) {
         return Ok(IterativeSolveResult {
             solution: vec![0.0; n],
@@ -12283,46 +12406,45 @@ pub fn qmr(
         });
     }
 
-    // r = b - A*x
-    let ax = a.matvec(&x)?;
-    let r: Vec<f64> = b.iter().zip(ax.iter()).map(|(bi, axi)| bi - axi).collect();
-
-    // Transpose of A for the dual Lanczos iteration (a concrete matrix only; an operator
-    // uses rmatvec)
-    let at = a.as_csr().map(csr_transpose);
-
-    // Initialize Lanczos vectors
-    let r_norm = vec_norm(&r);
-    if r_norm / b_norm < options.tol {
+    // Compare separately to avoid overflow in tol * ||b||.
+    let within_tolerance = |norm: f64| {
+        norm <= options.atol || (iterative.tol > 0.0 && norm / b_norm <= iterative.tol)
+    };
+    let r = checked_krylov_residual(a, b, &x)?;
+    let mut residual_norm = krylov_norm(&r)?;
+    if within_tolerance(residual_norm) || max_iter == 0 {
         return Ok(IterativeSolveResult {
             solution: x,
-            // status: initial guess already solves: ‖b − Ax0‖/‖b‖ < tol
-            converged: true,
+            // status: the initial true residual satisfies the requested tolerance
+            converged: within_tolerance(residual_norm),
             iterations: 0,
-            residual_norm: r_norm / b_norm,
+            residual_norm: residual_norm / b_norm,
         });
     }
 
-    // v_tilde = r, w_tilde = r (use same initial vector for both sequences)
+    let at = a.as_csr().map(csr_transpose);
     let mut v_tilde = r.clone();
-    let mut w_tilde = r.clone();
-
-    let mut rho = vec_norm(&v_tilde);
-    let mut xi = vec_norm(&w_tilde);
-
+    let mut w_tilde = r;
+    let mut y = vec![0.0; n];
+    let mut z = vec![0.0; n];
+    qmr_precondition(options.left_preconditioner, false, &v_tilde, &mut y)?;
+    qmr_precondition(options.right_preconditioner, true, &w_tilde, &mut z)?;
+    let mut rho = krylov_norm(&y)?;
+    let mut xi = krylov_norm(&z)?;
     let mut gamma = 1.0;
     let mut eta = -1.0;
-
     let mut v = vec![0.0; n];
     let mut w = vec![0.0; n];
-    let mut d = vec![0.0; n];
-    let mut s = vec![0.0; n];
-
-    let mut delta;
+    let mut p = vec![0.0; n];
+    let mut q = vec![0.0; n];
+    let mut y_tilde = vec![0.0; n];
+    let mut z_tilde = vec![0.0; n];
+    let mut ap = vec![0.0; n];
+    let mut atq = vec![0.0; n];
     let mut epsilon_prev = 0.0;
-    // theta_{n-1} and the accumulated QMR solution-update direction d_n.
     let mut theta = 0.0;
     let mut d_upd = vec![0.0; n];
+    let mut completed = 0;
 
     // SciPy's QMR treats only values at machine epsilon as a Lanczos
     // breakdown.  The bilinear delta and epsilon terms can legitimately fall
@@ -12331,126 +12453,91 @@ pub fn qmr(
     const BREAKDOWN_TOL: f64 = f64::EPSILON;
 
     for iteration in 0..max_iter {
-        // Check for breakdown
         if rho.abs() < BREAKDOWN_TOL || xi.abs() < BREAKDOWN_TOL {
-            let final_r = b
-                .iter()
-                .zip(a.matvec(&x)?.iter())
-                .map(|(bi, axi)| bi - axi)
-                .collect::<Vec<_>>();
-            return Ok(IterativeSolveResult {
-                solution: x,
-                converged: false,
-                iterations: iteration,
-                residual_norm: vec_norm(&final_r) / b_norm,
-            });
+            break;
         }
 
-        // Normalize Lanczos vectors
         for i in 0..n {
             v[i] = v_tilde[i] / rho;
+            y[i] /= rho;
             w[i] = w_tilde[i] / xi;
+            z[i] /= xi;
         }
-
-        // delta = w^T * v
-        delta = dot_product(&w, &v);
+        let delta = dot_product(&z, &y);
         if delta.abs() < BREAKDOWN_TOL {
-            // Breakdown: w ⊥ v
-            let final_r = b
-                .iter()
-                .zip(a.matvec(&x)?.iter())
-                .map(|(bi, axi)| bi - axi)
-                .collect::<Vec<_>>();
-            return Ok(IterativeSolveResult {
-                solution: x,
-                converged: false,
-                iterations: iteration,
-                residual_norm: vec_norm(&final_r) / b_norm,
-            });
+            break;
         }
 
-        // Update d and s (search directions)
+        // M2 applies to the primal direction; M1^T applies to the dual.
+        qmr_precondition(options.right_preconditioner, false, &y, &mut y_tilde)?;
+        qmr_precondition(options.left_preconditioner, true, &z, &mut z_tilde)?;
         if iteration == 0 {
-            d[..n].copy_from_slice(&v[..n]);
-            s[..n].copy_from_slice(&w[..n]);
+            p.copy_from_slice(&y_tilde);
+            q.copy_from_slice(&z_tilde);
         } else {
             let psi = xi * delta / epsilon_prev;
             for i in 0..n {
-                d[i] = v[i] - psi * d[i];
-                s[i] = w[i] - (rho * delta / epsilon_prev) * s[i];
+                p[i] = y_tilde[i] - psi * p[i];
+                q[i] = z_tilde[i] - (rho * delta / epsilon_prev) * q[i];
             }
         }
 
-        // epsilon = s^T * A * d
-        let ad = a.matvec(&d)?;
-        let epsilon = dot_product(&s, &ad);
-        if epsilon.abs() < BREAKDOWN_TOL {
-            // Breakdown
-            let final_r = b
-                .iter()
-                .zip(a.matvec(&x)?.iter())
-                .map(|(bi, axi)| bi - axi)
-                .collect::<Vec<_>>();
-            return Ok(IterativeSolveResult {
-                solution: x,
-                converged: false,
-                iterations: iteration,
-                residual_norm: vec_norm(&final_r) / b_norm,
+        checked_krylov_matvec(a, &p, &mut ap)?;
+        let epsilon = dot_product(&q, &ap);
+        if !epsilon.is_finite() {
+            return Err(SparseError::NonFiniteInput {
+                message: "QMR Lanczos product is outside the finite floating-point range".to_string(),
             });
         }
-
-        // beta = epsilon / delta
+        if epsilon.abs() < BREAKDOWN_TOL {
+            break;
+        }
         let beta = epsilon / delta;
-
-        // Advance the coupled two-term Lanczos recurrences:
-        //   v~_{n+1} = A p_n - beta v_n,   w~_{n+1} = A^T q_n - beta w_n
-        // where p_n = d, q_n = s and v_n = v, w_n = w. `ad = A d` is already
-        // computed above; the v-recurrence must use A*p_n (not A*v_n) and the
-        // w-recurrence A^T*q_n (not A^T*w_n).
-        let mut ats = vec![0.0; n];
-        transpose_matvec_into(a, at.as_ref(), &s, &mut ats)?;
-        for i in 0..n {
-            v_tilde[i] = ad[i] - beta * v[i];
-            w_tilde[i] = ats[i] - beta * w[i];
+        if !beta.is_finite() {
+            return Err(SparseError::NonFiniteInput {
+                message: "QMR Lanczos coefficient is outside the finite floating-point range"
+                    .to_string(),
+            });
+        }
+        if beta.abs() < BREAKDOWN_TOL {
+            break;
         }
 
-        let rho_new = vec_norm(&v_tilde);
-        let xi_new = vec_norm(&w_tilde);
+        qmr_transpose_product(a, at.as_ref(), &q, &mut atq)?;
+        for i in 0..n {
+            v_tilde[i] = ap[i] - beta * v[i];
+            w_tilde[i] = atq[i] - beta * w[i];
+        }
+        qmr_precondition(options.left_preconditioner, false, &v_tilde, &mut y)?;
+        qmr_precondition(options.right_preconditioner, true, &w_tilde, &mut z)?;
+        let rho_new = krylov_norm(&y)?;
+        let xi_new = krylov_norm(&z)?;
 
         // QMR update using a Givens rotation.
         let theta_new = rho_new / (gamma * beta.abs());
-        let gamma_new = 1.0 / (1.0 + theta_new * theta_new).sqrt();
-        let eta_new = -eta * rho * gamma_new * gamma_new / (beta * gamma * gamma);
+        let gamma_new = 1.0 / theta_new.hypot(1.0);
+        if gamma_new < BREAKDOWN_TOL {
+            break;
+        }
+        let eta_new = -eta * (rho / beta) * (gamma_new / gamma).powi(2);
 
-        // Quasi-minimal-residual solution update: the search direction
-        // accumulates d_n = eta_n p_n + (theta_{n-1} gamma_n)^2 d_{n-1}, then
-        // x_n = x_{n-1} + d_n. (theta starts at 0, so the first step is just
-        // eta_1 p_1.)
         let smoothing = (theta * gamma_new).powi(2);
         for i in 0..n {
-            d_upd[i] = eta_new * d[i] + smoothing * d_upd[i];
+            d_upd[i] = eta_new * p[i] + smoothing * d_upd[i];
             x[i] += d_upd[i];
         }
-
-        // Check convergence
-        let r_new = b
-            .iter()
-            .zip(a.matvec(&x)?.iter())
-            .map(|(bi, axi)| bi - axi)
-            .collect::<Vec<_>>();
-        let r_new_norm = vec_norm(&r_new);
-
-        if r_new_norm / b_norm < options.tol {
+        completed = iteration + 1;
+        residual_norm = krylov_norm(&checked_krylov_residual(a, b, &x)?)?;
+        if within_tolerance(residual_norm) {
             return Ok(IterativeSolveResult {
                 solution: x,
-                // status: true residual ‖b − Ax‖/‖b‖ < tol
+                // status: the true residual, not a preconditioned norm, meets tolerance
                 converged: true,
-                iterations: iteration + 1,
-                residual_norm: r_new_norm / b_norm,
+                iterations: completed,
+                residual_norm: residual_norm / b_norm,
             });
         }
 
-        // Prepare for next iteration
         rho = rho_new;
         xi = xi_new;
         gamma = gamma_new;
@@ -12459,16 +12546,11 @@ pub fn qmr(
         theta = theta_new;
     }
 
-    let final_r = b
-        .iter()
-        .zip(a.matvec(&x)?.iter())
-        .map(|(bi, axi)| bi - axi)
-        .collect::<Vec<_>>();
     Ok(IterativeSolveResult {
         solution: x,
         converged: false,
-        iterations: max_iter,
-        residual_norm: vec_norm(&final_r) / b_norm,
+        iterations: completed,
+        residual_norm: residual_norm / b_norm,
     })
 }
 

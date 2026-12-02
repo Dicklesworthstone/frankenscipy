@@ -114,6 +114,7 @@ jobs:
               cargo test --locked -p fsci-sparse --no-default-features --test gmres_options_scipy -- --nocapture
               cargo test --locked -p fsci-sparse --no-default-features --lib cg_ -- --nocapture
               cargo test --locked -p fsci-sparse --no-default-features --test cg_preconditioned_scipy -- --nocapture
+              cargo test --locked -p fsci-sparse --no-default-features --test qmr_options_scipy -- --nocapture
               cargo test --locked -p fsci-sparse --no-default-features --lib lsmr -- --nocapture
               cargo test --locked -p fsci-sparse --no-default-features --lib lsqr -- --nocapture
               cargo test --locked -p fsci-sparse --no-default-features --test lsmr_options_scipy -- --nocapture
