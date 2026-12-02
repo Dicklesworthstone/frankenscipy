@@ -3718,9 +3718,21 @@ pub(crate) fn inverse_gamma_shape_mle(data: &[f64]) -> Result<f64, FitError> {
 /// Solve a positive shape score `psi(a) = target`. Several fixed-scale
 /// gamma-family likelihoods share this strictly monotone equation.
 pub(crate) fn shape_from_digamma(target: f64, family: &str) -> Result<f64, FitError> {
+    if !target.is_finite() {
+        return Err(FitError::NonConvergent(format!(
+            "{family} MLE requires a finite digamma score target"
+        )));
+    }
     // psi(a) increases strictly from -infinity to infinity. The asymptotic
     // inverse gives a starting upper bound; expand it if rounding requires it.
-    let mut upper = (target.exp() + 1.0).max(1.0);
+    // For very negative targets, psi(a) = -1/a - EulerGamma + O(a).
+    // Starting at one and doing a fixed number of bisections cannot resolve
+    // the small, representable shapes that such targets require.
+    let mut upper = if target < -2.22 {
+        -1.0 / (target + 0.577_215_664_901_532_9)
+    } else {
+        target.exp() + 1.0
+    };
     if !upper.is_finite() {
         return Err(FitError::NonConvergent(format!(
             "{family} MLE shape exceeds the finite parameter range"
@@ -3748,6 +3760,51 @@ pub(crate) fn shape_from_digamma(target: f64, family: &str) -> Result<f64, FitEr
         }
     }
     Ok(lower + 0.5 * (upper - lower))
+}
+
+/// Standardized log-gamma MLE: the complete score equation is
+/// psi(c) = mean(x). Constant samples still have a finite shape maximum.
+pub(crate) fn loggamma_shape_mle(data: &[f64]) -> Result<f64, FitError> {
+    validate_shape_sample(data, 1, "LogGamma")?;
+    let target = compensated_mean(data.iter().copied(), data.len());
+    shape_from_digamma(target, "LogGamma")
+}
+
+/// Evaluate the log-gamma density around its mode without subtracting
+/// c*log(c)-sized terms. The nonnegative exponential remainder also keeps
+/// both infinite tails at log density -infinity rather than infinity-infinity.
+/// Accuracy near the peak is still limited by rounding log(c) when the
+/// distribution's width 1/sqrt(c) approaches that rounding error.
+pub(crate) fn loggamma_log_density(c: f64, x: f64) -> f64 {
+    if !c.is_finite() || c <= 0.0 || x.is_nan() {
+        return f64::NAN;
+    }
+    if !x.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    if c < 16.0 {
+        let exponential = x.exp();
+        return if exponential.is_infinite() {
+            f64::NEG_INFINITY
+        } else {
+            c * x - exponential - crate::ln_gamma(c)
+        };
+    }
+    let log_shape = c.ln();
+    let offset = x - log_shape;
+    let remainder = if offset.abs() < 0.125 {
+        // expm1(offset)-offset loses its quadratic leading term near zero.
+        let mut term = 0.5 * offset * offset;
+        let mut sum = term;
+        for denominator in 3..=18 {
+            term *= offset / f64::from(denominator);
+            sum += term;
+        }
+        sum
+    } else {
+        offset.exp_m1() - offset
+    };
+    0.5 * (log_shape - std::f64::consts::TAU.ln()) - log_gamma_stirling_error(c) - c * remainder
 }
 
 /// Both standardized log-logistic and inverse-Weibull likelihoods are strictly

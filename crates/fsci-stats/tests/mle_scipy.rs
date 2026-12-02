@@ -20,8 +20,8 @@ use fsci_stats::{
 };
 use fsci_stats::{
     Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenExtreme, GenGamma,
-    GenHalfLogistic, GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, NoncentralT,
-    Pearson3, PowerLognorm, SkewNorm, WrapCauchy,
+    GenHalfLogistic, GenNorm, HalfGenNorm, LaplaceAsymmetric, LogGamma, NoncentralChiSquared,
+    NoncentralT, Pearson3, PowerLognorm, SkewNorm, WrapCauchy,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -234,6 +234,20 @@ fn wrapcauchy_probabilities_resolve_concentration_and_tail_limits() {
         assert!(distribution.logcdf(smallest).is_finite());
         assert!((distribution.logcdf(smallest) - expected_log).abs() < 1.0e-12);
         assert_eq!(distribution.cdf(smallest), smallest / (TAU * ratio));
+        // Reflecting a tiny lower-tail angle first would round TAU-x to
+        // TAU, even though concentration near one gives measurable mass.
+        let near_origin = 1.0e-20;
+        assert!(
+            (distribution.cdf(near_origin) + distribution.sf(near_origin) - 1.0).abs()
+                < 2.0e-16
+        );
+        if c == 1.0_f64.next_down() {
+            assert!(distribution.sf(near_origin) < 0.999_99);
+            assert!(
+                (distribution.logsf(near_origin).exp() - distribution.sf(near_origin)).abs()
+                    < 2.0e-16
+            );
+        }
         assert_eq!(distribution.cdf(f64::NEG_INFINITY), 0.0);
         assert_eq!(distribution.sf(f64::INFINITY), 0.0);
         assert_eq!(distribution.logpdf(-0.1), f64::NEG_INFINITY);
@@ -395,6 +409,83 @@ for c in [0.05, 0.5, 0.9, 0.99]:
     }
     assert_eq!((fits, probabilities, quantiles), (24, 80, 72));
     eprintln!("WrapCauchy oracle: {fits} fits, {probabilities} probabilities, {quantiles} quantiles");
+}
+
+#[test]
+fn loggamma_mle_has_no_artificial_shape_limits() {
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            for (target, expected) in [
+                (-1.0e8, 1.000_000_005_772_156_5e-8),
+                (20.0, 485_165_195.909_790_3),
+            ] {
+                let law = LogGamma::try_fit(&[target]).expect("finite fixed-scale shape MLE");
+                assert!((law.c / expected - 1.0).abs() < 1.0e-13);
+                assert!(
+                    (fsci_special::digamma_scalar(law.c) - target).abs() < 1.0e-13 * target.abs()
+                );
+                let data = [target - 0.01, target + 0.01];
+                let fitted = LogGamma::try_fit(&data).unwrap();
+                assert!((fitted.c / expected - 1.0).abs() < 1.0e-13);
+                let nll = likelihood(&fitted, &data);
+                for factor in [0.99, 1.01] {
+                    assert!(nll < likelihood(&LogGamma::new(fitted.c * factor), &data));
+                }
+            }
+            let tiny = LogGamma::try_fit(&[-1.0e300, -1.0e300]).unwrap();
+            assert!((tiny.c / 1.0e-300 - 1.0).abs() < 1.0e-13);
+            assert!(tiny.logpdf(-1.0e300).is_finite());
+            assert!(matches!(
+                LogGamma::try_fit(&[1000.0]),
+                Err(FitError::NonConvergent(_))
+            ));
+        });
+    }
+}
+
+#[test]
+fn loggamma_large_shape_density_avoids_cancellation() {
+    // 90-digit mpmath evaluations at the exact f64 shape and x, independent
+    // of the centered Stirling expression used by the implementation.
+    for (c, x, expected) in [
+        (16.0, 2.772_588_722_239_781, 0.462_148_171_995_608_26),
+        (1.0e6, 13.815_510_557_964_274, 5.988_816_662_444_131),
+        (1.0e8, 18.420_480_743_952_368, 6.291_535_164_649_16),
+        (1.0e8, 18.420_680_743_952_367, 8.291_401_837_938_176),
+        (1.0e8, 18.420_880_743_952_367, 6.291_268_497_912_497_5),
+    ] {
+        assert!((LogGamma::new(c).logpdf(x) - expected).abs() < 1.0e-10);
+    }
+    for c in [0.1, 1.0, 16.0, 1.0e8] {
+        let law = LogGamma::new(c);
+        for x in [f64::NEG_INFINITY, f64::INFINITY, f64::MAX] {
+            assert_eq!(law.logpdf(x), f64::NEG_INFINITY);
+            assert_eq!(law.pdf(x), 0.0);
+        }
+        assert!(law.logpdf(f64::NAN).is_nan());
+    }
+}
+
+#[test]
+fn loggamma_mle_validates_inputs_and_honors_caps() {
+    assert!(matches!(
+        LogGamma::try_fit(&[]),
+        Err(FitError::InsufficientData { .. })
+    ));
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            LogGamma::try_fit(&[0.3, value]),
+            Err(FitError::UnsupportedData(_))
+        ));
+    }
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(2, 2, || {
+            assert!(matches!(
+                LogGamma::try_fit(&[-1.0, 0.0, 1.0]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+        });
+    });
 }
 
 #[test]
@@ -6403,12 +6494,14 @@ shapes = {'nct': [(0.8, 1.3), (1.5, -0.9), (7.0, 2.0)],
           'pearson3': [(-1.5,), (0.5,), (1.0,)],
           'genextreme': [(0.5,), (0.0,), (-3.0,)],
           'powerlognorm': [(0.03, 0.4), (2., 0.7), (25., 1.2)],
+          'loggamma': [(0.3,), (3.,), (20.,)],
           'kappa4': [(-1., 0.2), (0., -0.2), (0.5, 0.3)]}[name]
 for index, shape in enumerate(shapes):
     data = dist.rvs(*shape, size=2000, random_state=np.random.default_rng(20261129 + index))
     starts = ([(1., 0.), (5., 1.), shape] if name == 'nct'
               else [(-1., 0.), (0., 0.), (0.5, 0.), shape] if name == 'kappa4'
               else [(1., 1.), (0.1, 0.5), (10., 1.), shape] if name == 'powerlognorm'
+              else [(0.3,), (2.,), (20.,), shape] if name == 'loggamma'
               else [(-1.,), (0.5,), (1.,), shape])
     fits = [dist.fit(data, *start, floc=0., fscale=1.) for start in starts]
     nll = lambda parameters: -np.sum(dist.logpdf(data, *parameters[:-2], loc=0., scale=1.))
@@ -6443,7 +6536,7 @@ for index, shape in enumerate(shapes):
         assert_eq!(fields.len(), count + 3);
         assert_eq!(
             count,
-            if matches!(family, "pearson3" | "genextreme") {
+            if matches!(family, "pearson3" | "genextreme" | "loggamma") {
                 1
             } else {
                 2
@@ -6509,6 +6602,13 @@ for index, shape in enumerate(shapes):
                         vec![-fitted.c],
                         likelihood(&fitted, &data),
                         likelihood(&GenExtreme::new(-parameters[0]), &data),
+                    )
+                } else if family == "loggamma" {
+                    let fitted = LogGamma::try_fit(&data).expect("log-gamma shape MLE");
+                    (
+                        vec![fitted.c],
+                        likelihood(&fitted, &data),
+                        likelihood(&LogGamma::new(parameters[0]), &data),
                     )
                 } else {
                     let fitted = Pearson3::try_fit(&data).expect("Pearson III MLE");
@@ -6620,6 +6720,11 @@ fn genextreme_mle_matches_live_scipy() {
 #[test]
 fn powerlognorm_mle_matches_live_scipy() {
     remaining_shape_mle_matches_scipy("powerlognorm");
+}
+
+#[test]
+fn loggamma_mle_matches_live_scipy() {
+    remaining_shape_mle_matches_scipy("loggamma");
 }
 
 #[test]

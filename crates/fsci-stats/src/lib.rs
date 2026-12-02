@@ -24434,7 +24434,8 @@ impl ContinuousDistribution for SkewCauchy {
     }
 }
 
-/// parameterization. The shape parameter `c ∈ [0, 1)` controls
+/// Wrapped-Cauchy distribution with fixed location zero and scale one.
+/// The shape parameter `c ∈ [0, 1)` controls
 /// concentration: c=0 is uniform on the circle, c→1 concentrates near 0.
 ///
 ///   pdf(x; c) = (1 − c²) / (2π · (1 + c² − 2c·cos(x)))   for x ∈ [0, 2π]
@@ -32595,12 +32596,11 @@ impl ContinuousDistribution for LogGamma {
     }
 
     fn pdf(&self, x: f64) -> f64 {
-        (self.c * x - x.exp() - ln_gamma(self.c)).exp()
+        self.logpdf(x).exp()
     }
 
     fn logpdf(&self, x: f64) -> f64 {
-        // c·x − e^x − lnΓ(c); finite in both tails where pdf underflows. frankenscipy-p82v7
-        self.c * x - x.exp() - ln_gamma(self.c)
+        mle::loggamma_log_density(self.c, x)
     }
 
     fn cdf(&self, x: f64) -> f64 {
@@ -32666,45 +32666,10 @@ impl ContinuousDistribution for LogGamma {
         fsci_special::pentagamma(self.c) / (kappa2 * kappa2)
     }
 
+    /// Maximum likelihood with location zero and scale one, found from
+    /// psi(c)=mean(data) without arbitrary lower or upper shape cutoffs.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        if data.len() < 2 {
-            return Err(FitError::InsufficientData {
-                required: 2,
-                actual: data.len(),
-            });
-        }
-        for &x in data {
-            if !x.is_finite() {
-                return Err(FitError::UnsupportedData(format!(
-                    "LogGamma data contains non-finite value: {x}"
-                )));
-            }
-        }
-        // Method-of-moments: mean = ψ(c). Solve via bisection on c ∈ (1e-6, 1e6).
-        // digamma is monotone-increasing so a single root exists.
-        let mean: f64 = data.iter().sum::<f64>() / data.len() as f64;
-        let mut lo = 1.0e-6_f64;
-        let mut hi = 1.0e6_f64;
-        let f_lo = fsci_special::digamma_scalar(lo);
-        let f_hi = fsci_special::digamma_scalar(hi);
-        if !(f_lo <= mean && mean <= f_hi) {
-            return Err(FitError::NonConvergent(format!(
-                "LogGamma MoM bracket failed: ψ({lo})={f_lo}, ψ({hi})={f_hi}, target={mean}"
-            )));
-        }
-        for _ in 0..200 {
-            let mid = 0.5 * (lo + hi);
-            let f_mid = fsci_special::digamma_scalar(mid);
-            if (f_mid - mean).abs() < 1.0e-12 || (hi - lo) < lo * 1.0e-12 + 1.0e-15 {
-                return Ok(Self { c: mid });
-            }
-            if f_mid < mean {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(Self { c: 0.5 * (lo + hi) })
+        mle::loggamma_shape_mle(data).map(|c| Self { c })
     }
 }
 
@@ -104924,7 +104889,7 @@ mod tests {
         let recovered = fitted.mean();
         assert!(
             (recovered - m).abs() < 1.0e-6,
-            "MoM mean recovery: sample {m}, fitted {recovered}"
+            "MLE score recovery: sample {m}, fitted {recovered}"
         );
     }
 
@@ -104948,8 +104913,10 @@ mod tests {
     }
 
     #[test]
-    fn loggamma_fit_rejects_too_few_samples() {
-        let err = LogGamma::try_fit(&[1.0]).expect_err("n=1 must be rejected");
+    fn loggamma_fit_accepts_one_observation_and_rejects_empty_samples() {
+        let fitted = LogGamma::try_fit(&[1.0]).expect("fixed-scale likelihood has a shape maximum");
+        assert!((fsci_special::digamma_scalar(fitted.c) - 1.0).abs() < 1.0e-13);
+        let err = LogGamma::try_fit(&[]).expect_err("empty sample must be rejected");
         assert!(matches!(err, FitError::InsufficientData { .. }));
     }
 
