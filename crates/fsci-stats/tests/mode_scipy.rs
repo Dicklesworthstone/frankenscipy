@@ -8,9 +8,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use fsci_stats::{
-    ContinuousDistribution, CrystalBall, GenLogistic, GenNorm, Gompertz, HalfGenNorm,
-    InverseGaussian, LaplaceAsymmetric, LocationScale, LogGamma, Moyal, Pearson3, TruncExpon,
-    TruncNormal, TruncPareto, TruncWeibullMin,
+    Arcsine, ContinuousDistribution, CrystalBall, ExponNorm, FoldedNormal, GenLogistic, GenNorm,
+    Gompertz, HalfGenNorm, InverseGaussian, LaplaceAsymmetric, LocationScale, LogGamma, Moyal,
+    Pearson3, PowerLognorm, PowerNorm, Rice, SkewNorm, Trapezoid, TruncExpon, TruncNormal,
+    TruncPareto, TruncWeibullMin,
 };
 
 struct ModeCase {
@@ -136,6 +137,188 @@ fn closed_form_cases() -> Vec<ModeCase> {
     }
     assert_eq!(cases.len(), 48);
     cases
+}
+
+fn numerical_cases() -> Vec<ModeCase> {
+    let mut cases = Vec::new();
+    for shape in [0.0, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 20.0] {
+        cases.push(case(
+            "foldnorm",
+            vec![shape],
+            FoldedNormal::new(shape),
+            0.0,
+            shape + 4.0,
+        ));
+        cases.push(case(
+            "rice",
+            vec![shape],
+            Rice::new(shape),
+            0.0,
+            shape + 4.0,
+        ));
+    }
+    for a in [-20.0, -5.0, -1.0, -0.1, 0.0, 0.1, 1.0, 5.0, 20.0] {
+        cases.push(case("skewnorm", vec![a], SkewNorm::new(a), -2.0, 2.0));
+    }
+    for k in [0.01, 0.03, 0.1, 0.5, 1.0, 2.0, 10.0, 100.0] {
+        cases.push(case("exponnorm", vec![k], ExponNorm::new(k), 0.0, 8.0));
+    }
+    for c in [0.01, 0.1, 0.5, 0.99, 1.0, 1.01, 2.0, 10.0, 100.0] {
+        cases.push(case("powernorm", vec![c], PowerNorm::new(c), -8.0, 20.0));
+    }
+    for c in [0.2, 1.0, 5.0] {
+        for s in [0.2, 1.0, 2.0] {
+            cases.push(case(
+                "powerlognorm",
+                vec![c, s],
+                PowerLognorm::new(c, s),
+                0.0,
+                20.0,
+            ));
+        }
+    }
+    assert_eq!(cases.len(), 51);
+    cases
+}
+
+#[test]
+fn numerical_modes_maximize_densities_and_preserve_real_nonunique_modes() {
+    // These six families formerly inherited NaN despite having unique modes.
+    for c in numerical_cases() {
+        assert!(
+            c.mode.is_finite(),
+            "{} {:?}: missing mode",
+            c.name,
+            c.shapes
+        );
+        assert!((c.lower..=c.upper).contains(&c.mode));
+        assert!(c.log_density.is_finite());
+        assert!(
+            c.log_density >= c.grid_maximum - 2.0e-12,
+            "{} {:?}: mode {} has log density {}, grid found {}",
+            c.name,
+            c.shapes,
+            c.mode,
+            c.log_density,
+            c.grid_maximum
+        );
+    }
+    // A numerical default must not invent a unique mode for a plateau or
+    // two equally high boundary peaks. These genuinely nonunique cases stay NaN.
+    assert!(Trapezoid::new(0.2, 0.8, 0.0, 1.0).mode().is_nan());
+    assert!(Arcsine.mode().is_nan());
+}
+
+#[test]
+fn numerical_modes_resolve_transition_and_extreme_shape_limits() {
+    for c in [0.0, 0.1, 0.5, 1.0] {
+        assert_eq!(FoldedNormal::new(c).mode(), 0.0);
+    }
+    let c = 1.0_f64.next_up();
+    let mode = FoldedNormal::new(c).mode();
+    let boundary_expansion = (3.0 * (c - 1.0) * (c + 1.0)).sqrt() / (c * c);
+    assert!(mode > 0.0 && (mode / boundary_expansion - 1.0).abs() < 1e-12);
+    for shape in [10.0, 1e8, 1e100, f64::MAX] {
+        assert_eq!(FoldedNormal::new(shape).mode(), shape);
+    }
+    assert_eq!(Rice::new(0.0).mode(), 1.0);
+    for b in [f64::from_bits(1), 1e-100, 1e-10] {
+        assert_eq!(Rice::new(b).mode(), 1.0);
+    }
+    for b in [1e8, 1e100, f64::MAX.sqrt(), f64::MAX] {
+        assert_eq!(Rice::new(b).mode(), b);
+    }
+    for tiny in [f64::from_bits(1), 1e-300, 1e-100, 1e-10] {
+        assert_eq!(ExponNorm::new(tiny).mode(), tiny);
+        let skew_mode = SkewNorm::new(tiny).mode();
+        assert_eq!(skew_mode, tiny * (2.0 / std::f64::consts::PI).sqrt());
+        assert_eq!(SkewNorm::new(-tiny).mode(), -skew_mode);
+    }
+    for shape in [1e100, 1e300, f64::MAX] {
+        let expon_mode = ExponNorm::new(shape).mode();
+        assert!(expon_mode.is_finite() && expon_mode > 0.0 && expon_mode < 40.0);
+        let skew_mode = SkewNorm::new(shape).mode();
+        assert!(skew_mode.is_finite() && skew_mode > 0.0);
+        assert!(shape * skew_mode < 54.0);
+        assert_eq!(SkewNorm::new(-shape).mode(), -skew_mode);
+    }
+    // The second shape rounded the analytic upper bracket inward and
+    // returned NaN before its endpoint was rounded outwards explicitly.
+    for c in [f64::from_bits(1), 1.4999999999999994e-308, 1e-300, 1e-100] {
+        let mode = PowerNorm::new(c).mode();
+        assert!(mode.is_finite() && mode > 0.0);
+        assert!((mode * c.sqrt() - 1.0).abs() < 2e-15);
+    }
+    for c in [1.0_f64.next_down(), 1.0, 1.0_f64.next_up()] {
+        let mode = PowerNorm::new(c).mode();
+        let normal_limit = (1.0 - c) * (2.0 / std::f64::consts::PI).sqrt();
+        assert!((mode - normal_limit).abs() <= 1e-30);
+    }
+    for s in [
+        f64::from_bits(1),
+        1e-100,
+        0.1,
+        1.0,
+        10.0,
+        30.0,
+        31.0,
+        f64::MAX,
+    ] {
+        assert_eq!(PowerLognorm::new(1.0, s).mode(), (-s * s).exp());
+    }
+    for c in [f64::from_bits(1), 0.1, 10.0, f64::MAX] {
+        assert_eq!(PowerLognorm::new(c, 30.0).mode(), 0.0);
+        assert_eq!(PowerLognorm::new(c, 30.0_f64.next_up()).mode(), 0.0);
+    }
+}
+
+#[test]
+fn numerical_modes_satisfy_independent_density_score_equations() {
+    let normal_cdf = |x: f64| 0.5 * fsci_special::erfc_scalar(-x * std::f64::consts::FRAC_1_SQRT_2);
+    let normal_pdf = |x: f64| (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt();
+    for a in [-20.0, -2.0, -0.1, 0.1, 2.0, 20.0] {
+        let mode = SkewNorm::new(a).mode();
+        let score = -mode + a * normal_pdf(a * mode) / normal_cdf(a * mode);
+        assert!(score.abs() < 2e-13, "skewnorm({a}): {score}");
+    }
+    for c in [0.01, 0.1, 0.5, 2.0, 10.0, 100.0] {
+        let mode = PowerNorm::new(c).mode();
+        let score = -mode - (c - 1.0) * normal_pdf(mode) / normal_cdf(-mode);
+        assert!(score.abs() < 2e-12, "powernorm({c}): {score}");
+    }
+    for b in [0.0, 0.01, 0.5, 1.0, 5.0, 20.0, 100.0] {
+        let mode = Rice::new(b).mode();
+        let z = b * mode;
+        let score =
+            1.0 / mode - mode + b * fsci_special::i1e_scalar(z) / fsci_special::i0e_scalar(z);
+        assert!(score.abs() < 2e-12, "rice({b}): {score}");
+    }
+    for c in [1.00001, 1.01, 1.5, 2.0, 5.0] {
+        let mode = FoldedNormal::new(c).mode();
+        assert!(mode > 0.0 && mode <= c);
+        assert!((c * (c * mode).tanh() - mode).abs() < 2e-13);
+    }
+}
+
+#[test]
+fn numerical_modes_transform_and_reject_invalid_public_parameters() {
+    let base = Rice::new(2.0);
+    let expected = 7.0 + 3.0 * base.mode();
+    assert_eq!(LocationScale::new(base, 7.0, 3.0).unwrap().mode(), expected);
+    for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+        assert!(Rice { b: invalid }.mode().is_nan());
+        assert!(FoldedNormal { c: invalid }.mode().is_nan());
+        assert!(ExponNorm { k: invalid }.mode().is_nan());
+        assert!(PowerNorm { c: invalid }.mode().is_nan());
+        assert!(PowerLognorm { c: invalid, s: 1.0 }.mode().is_nan());
+        assert!(PowerLognorm { c: 1.0, s: invalid }.mode().is_nan());
+    }
+    assert!(ExponNorm { k: 0.0 }.mode().is_nan());
+    assert!(PowerNorm { c: 0.0 }.mode().is_nan());
+    assert!(PowerLognorm { c: 0.0, s: 1.0 }.mode().is_nan());
+    assert!(PowerLognorm { c: 1.0, s: 0.0 }.mode().is_nan());
+    assert!(SkewNorm { a: f64::NAN }.mode().is_nan());
+    assert!(SkewNorm { a: f64::INFINITY }.mode().is_nan());
 }
 
 #[test]
@@ -279,13 +462,14 @@ import os
 import sys
 import numpy as np
 import scipy
-from scipy import optimize, stats
+from scipy import optimize, special, stats
 
 print('versions', scipy.__version__, np.__version__)
 if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
     assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
 compared = 0
 families = set()
+expected_cases, expected_families = map(int, sys.stdin.readline().split())
 for line in sys.stdin:
     fields = line.split()
     name = fields[0]
@@ -304,6 +488,16 @@ for line in sys.stdin:
         candidates.append(0.0)
     candidates.append(result.x)
     oracle_mode = max(candidates, key=logpdf)
+    if name == 'foldnorm' and shapes[0] <= 1.0:
+        # This boundary maximum becomes quartically flat at c=1.
+        oracle_mode = 0.0
+    if name == 'exponnorm' and shapes[0] < 0.05:
+        # SciPy's ordinary logpdf subtracts O(1/k^2) terms for small k;
+        # objective rounding displaced its minimizer by 6e-7 at k=.01.
+        # The independent inverse-Mills score retains the mode accurately.
+        k = shapes[0]
+        score = lambda x: np.sqrt(2/np.pi)/special.erfcx((1/k-x)/np.sqrt(2))-1/k
+        oracle_mode = optimize.brentq(score, 0.0, k, xtol=1e-14)
     expected_logpdf = logpdf(mode)
     assert np.isfinite(mode), (name, shapes, mode)
     assert abs(mode - oracle_mode) <= 3e-7 * max(1.0, abs(oracle_mode)), \
@@ -318,12 +512,16 @@ for line in sys.stdin:
     print(name, shapes, 'Rust mode', mode, 'SciPy maximum', oracle_mode)
     compared += 1
     families.add(name)
-assert compared == 48 and len(families) == 14, (compared, families)
-print('compared cases=48; families=14')
+assert compared == expected_cases and len(families) == expected_families, (compared, families)
+print(f'compared cases={compared}; families={len(families)}')
 "#;
 
-#[test]
-fn closed_form_modes_match_live_scipy_density_maxima() {
+fn compare_modes_to_live_scipy(
+    cases: Vec<ModeCase>,
+    expected_cases: usize,
+    expected_families: usize,
+) {
+    assert_eq!(cases.len(), expected_cases);
     let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
     let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
     let available = Command::new(&python)
@@ -337,8 +535,8 @@ fn closed_form_modes_match_live_scipy_density_maxima() {
         eprintln!("SKIP: SciPy oracle unavailable; set FSCI_REQUIRE_SCIPY_ORACLE=1 to require it");
         return;
     }
-    let mut input = String::new();
-    for c in closed_form_cases() {
+    let mut input = format!("{expected_cases} {expected_families}\n");
+    for c in cases {
         use std::fmt::Write as _;
         write!(
             &mut input,
@@ -371,6 +569,18 @@ fn closed_form_modes_match_live_scipy_density_maxima() {
         output.status.success(),
         "SciPy mode oracle failed\n{stdout}\n{stderr}"
     );
-    assert!(stdout.contains("compared cases=48; families=14"));
+    assert!(stdout.contains(&format!(
+        "compared cases={expected_cases}; families={expected_families}"
+    )));
     eprintln!("{stdout}");
+}
+
+#[test]
+fn closed_form_modes_match_live_scipy_density_maxima() {
+    compare_modes_to_live_scipy(closed_form_cases(), 48, 14);
+}
+
+#[test]
+fn numerical_modes_match_live_scipy_density_maxima() {
+    compare_modes_to_live_scipy(numerical_cases(), 51, 6);
 }
