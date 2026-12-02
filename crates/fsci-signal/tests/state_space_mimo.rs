@@ -2,7 +2,10 @@
 //! a live SciPy oracle. Set FSCI_REQUIRE_SCIPY_ORACLE=1 to require the pinned
 //! SciPy 1.17.1 / NumPy 2.4.3 oracle instead of allowing an unavailable oracle.
 
-use fsci_signal::{HARDENED_MAX_DIM, Lti, RuntimeMode, StateSpaceMimo, StateSpaceResponse};
+use fsci_signal::{
+    Dlti, HARDENED_MAX_DIM, Lti, RuntimeMode, StateSpaceMimo, StateSpaceResponse, dimpulse, dlsim,
+    dlsim_with_time, dstep, tf2ss,
+};
 use std::process::Command;
 
 const MODES: [RuntimeMode; 2] = [RuntimeMode::Strict, RuntimeMode::Hardened];
@@ -772,4 +775,248 @@ fn mimo_state_space_matches_live_scipy_for_outputs_and_original_states() {
     }
     assert_eq!(compared, 30);
     eprintln!("MIMO state-space compared cases = 30/30; outputs and original states");
+}
+
+#[test]
+fn transfer_dlsim_preserves_delays_and_controller_initial_states() {
+    let delayed = Dlti::new(vec![1.0], vec![1.0, -0.5], 0.25).unwrap();
+    let impulse = [1.0, 0.0, 0.0, 0.0];
+    assert_vector(
+        &delayed.dlsim(&impulse, None).unwrap(),
+        &[0.0, 1.0, 0.5, 0.25],
+        0.0,
+    );
+    assert_vector(&delayed.impulse(4).unwrap(), &[0.0, 1.0, 0.5, 0.25], 0.0);
+    assert_vector(&delayed.step(4).unwrap(), &[0.0, 1.0, 1.5, 1.75], 0.0);
+    assert_vector(
+        &dimpulse(&delayed, Some(4)).unwrap().1,
+        &[0.0, 1.0, 0.5, 0.25],
+        0.0,
+    );
+    assert_vector(
+        &dstep(&delayed, Some(4)).unwrap().1,
+        &[0.0, 1.0, 1.5, 1.75],
+        0.0,
+    );
+
+    let pure_delay = Dlti::new(vec![2.0], vec![1.0, 0.0, 0.0], 0.1).unwrap();
+    assert_vector(
+        &pure_delay.dlsim(&impulse, None).unwrap(),
+        &[0.0, 0.0, 2.0, 0.0],
+        0.0,
+    );
+
+    // x0 is a physical controller state, not a direct-form filter delay buffer.
+    let system = Dlti::new(vec![1.0, 2.0], vec![1.0, -0.5, 0.06], 0.25).unwrap();
+    let input = [1.0, -1.0, 0.5, 0.0];
+    let x0 = [0.3, -0.2];
+    let expected = [-0.1, 1.762, 1.887, -0.66222];
+    assert_vector(
+        &system.dlsim(&input, Some(&x0)).unwrap(),
+        &expected,
+        2.0e-15,
+    );
+    assert_vector(
+        &dlsim(&system, &input, Some(&x0)).unwrap(),
+        &expected,
+        2.0e-15,
+    );
+    for mode in MODES {
+        let result = system
+            .dlsim_with_time(&input, None, Some(&x0), mode)
+            .unwrap();
+        assert_response(
+            &result,
+            &[0.0, 0.25, 0.5, 0.75],
+            &[
+                vec![0.3, -0.2],
+                vec![1.162, 0.3],
+                vec![-0.437, 1.162],
+                vec![0.21178, -0.437],
+            ],
+            &expected
+                .iter()
+                .map(|&value| vec![value])
+                .collect::<Vec<_>>(),
+            2.0e-15,
+        );
+    }
+}
+
+#[test]
+fn transfer_dlsim_resamples_input_and_exposes_the_full_trajectory() {
+    let system = Dlti::new(vec![1.0], vec![1.0, -1.0], 0.25).unwrap();
+    let times = [0.2, 0.65, 1.05];
+    let input = [1.4, 2.3, 3.1];
+    let expected_t = [0.0, 0.2625, 0.525, 0.7875, 1.05];
+    let expected_x = [vec![0.25], vec![1.25], vec![2.775], vec![4.825], vec![7.4]];
+    for mode in MODES {
+        let result = dlsim_with_time(&system, &input, Some(&times), Some(&[0.25]), mode).unwrap();
+        assert_response(&result, &expected_t, &expected_x, &expected_x, 2.0e-15);
+    }
+    let model = system.to_state_space().unwrap();
+    assert_eq!(model.dt, Some(0.25));
+    assert_eq!(model.a, vec![vec![1.0]]);
+    assert_eq!(model.b, vec![vec![1.0]]);
+    assert_eq!(model.c, vec![vec![1.0]]);
+    assert_eq!(model.d, vec![vec![0.0]]);
+}
+
+#[test]
+fn transfer_state_space_normalizes_coefficients_and_rejects_invalid_models() {
+    let system = Dlti::new(vec![0.0, 2.0], vec![0.0, 2.0, -1.0], 0.1).unwrap();
+    assert_vector(
+        &system.dlsim(&[1.0, 0.0, 0.0], None).unwrap(),
+        &[0.0, 1.0, 0.5],
+        0.0,
+    );
+    assert_eq!(
+        tf2ss(&[2.0], &[1.0]).unwrap(),
+        (vec![vec![0.0]], vec![0.0], vec![0.0], 2.0)
+    );
+    let gain = Dlti::new(vec![2.0], vec![1.0], 0.1).unwrap();
+    let response = gain
+        .dlsim_with_time(&[1.0, -2.0], None, Some(&[3.0]), RuntimeMode::Strict)
+        .unwrap();
+    assert_response(
+        &response,
+        &[0.0, 0.1],
+        &[vec![3.0], vec![0.0]],
+        &[vec![2.0], vec![-4.0]],
+        0.0,
+    );
+    for (num, den) in [
+        (vec![1.0, 2.0, 3.0], vec![1.0, 2.0]),
+        (vec![1.0], vec![0.0, 0.0]),
+        (vec![f64::NAN], vec![1.0]),
+        (vec![1.0], vec![1.0, f64::INFINITY]),
+        (vec![1.0], vec![]),
+        (vec![], vec![1.0]),
+    ] {
+        assert!(tf2ss(&num, &den).is_err());
+    }
+    let improper = Dlti::new(vec![1.0, 2.0, 3.0], vec![1.0, 2.0], 0.1).unwrap();
+    assert!(improper.dlsim(&[1.0], None).is_err());
+    assert!(system.dlsim(&[1.0], Some(&[1.0, 2.0])).is_err());
+    assert!(system.dlsim(&[f64::NAN], None).is_err());
+    assert!(system.dlsim(&[1.0], Some(&[f64::INFINITY])).is_err());
+    for mode in MODES {
+        assert!(
+            system
+                .dlsim_with_time(&[1.0, 2.0], Some(&[0.0, 0.0]), None, mode)
+                .is_err()
+        );
+        assert!(
+            system
+                .dlsim_with_time(&[1.0, 2.0], Some(&[0.0, 0.1, 0.2]), None, mode)
+                .is_err()
+        );
+    }
+    assert!(system.dlsim(&[], None).unwrap().is_empty());
+}
+
+#[test]
+fn transfer_dlsim_matches_live_scipy_for_delays_states_and_timed_inputs() {
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    if !Command::new(&python)
+        .args(["-c", "import scipy.signal; import numpy"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        assert!(!required, "required SciPy oracle unavailable via {python}");
+        eprintln!("SKIP transfer-function simulation oracle; compared cases = 0");
+        return;
+    }
+    let script = r#"
+import os, warnings
+import numpy as np
+import scipy
+from scipy import signal
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+print('versions', scipy.__version__, np.__version__)
+warnings.filterwarnings('ignore', category=signal.BadCoefficients)
+def vector(label, value):
+    value = np.asarray(value, dtype=float).reshape(-1)
+    assert np.isfinite(value).all()
+    print(label, value.size, *(format(v, '.17g') for v in value))
+def matrix(label, value):
+    value = np.asarray(value, dtype=float)
+    assert value.ndim == 2 and np.isfinite(value).all()
+    print(label, *value.shape, *(format(v, '.17g') for v in value.flat))
+models = [([1.], [1.,-.5]), ([2.], [1.,0.,0.]),
+          ([1.,2.], [1.,-.5,.06]), ([.7,-.2,.1], [1.,-.6,.08]),
+          ([0.,2.], [0.,2.,-1.]), ([0.], [1.,-.5]), ([2.], [1.]),
+          ([1e-16,1.], [1.,-.4])]
+rng = np.random.default_rng(73491)
+for order in range(1,6):
+    den = np.poly(rng.uniform(-.8,.8,order))
+    for degree in (0,order):
+        models.append((rng.normal(size=degree+1),den))
+for index, (num,den) in enumerate(models):
+    a,b,c,d = signal.tf2ss(num,den)
+    x0 = np.linspace(-.3,.4,a.shape[0])
+    for timed in (False,True):
+        t = np.array([.15,.45,.9,1.13]) if timed else None
+        u = np.array([1.3,-.2,.7,2.]) if timed else np.sin(np.arange(13)*.37)
+        out_t,y,x = signal.dlsim((a,b,c,d,.2),u,t=t,x0=x0)
+        print('case', index, int(timed))
+        vector('num',num); vector('den',den); vector('u',u)
+        vector('t',[] if t is None else t); vector('x0',x0)
+        vector('expected_t',out_t); matrix('expected_y',y); matrix('expected_x',x)
+assert len(models) == 18
+"#;
+    let output = Command::new(&python)
+        .args(["-c", script])
+        .output()
+        .expect("launch transfer-function oracle");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let versions = lines.next().unwrap();
+    if required {
+        assert_eq!(versions, "versions 1.17.1 2.4.3");
+    }
+    let mut compared = 0;
+    while let Some(header) = lines.next() {
+        assert!(header.starts_with("case "));
+        let num = parse_vector(&mut lines, "num");
+        let den = parse_vector(&mut lines, "den");
+        let input = parse_vector(&mut lines, "u");
+        let times = parse_vector(&mut lines, "t");
+        let x0 = parse_vector(&mut lines, "x0");
+        let expected_t = parse_vector(&mut lines, "expected_t");
+        let expected_y = parse_matrix(&mut lines, "expected_y");
+        let expected_x = parse_matrix(&mut lines, "expected_x");
+        let system = Dlti::new(num, den, 0.2).unwrap();
+        for mode in MODES {
+            let result = system
+                .dlsim_with_time(
+                    &input,
+                    (!times.is_empty()).then_some(times.as_slice()),
+                    Some(&x0),
+                    mode,
+                )
+                .unwrap_or_else(|error| panic!("{header} ({mode:?}): {error}"));
+            assert_response(&result, &expected_t, &expected_x, &expected_y, 2.0e-12);
+            compared += 1;
+        }
+        if times.is_empty() {
+            assert_vector(
+                &system.dlsim(&input, Some(&x0)).unwrap(),
+                &expected_y.iter().map(|row| row[0]).collect::<Vec<_>>(),
+                2.0e-12,
+            );
+        }
+    }
+    assert_eq!(
+        compared, 72,
+        "every declared transfer-function case must be compared in both modes"
+    );
+    eprintln!("transfer-function dlsim compared cases = 72/72; {versions}");
 }

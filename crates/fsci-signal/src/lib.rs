@@ -21424,7 +21424,7 @@ impl Dlti {
         }
         // Unit step input
         let x: Vec<f64> = vec![1.0; n_samples];
-        self.lfilter(&x)
+        self.dlsim(&x, None)
     }
 
     /// Compute the impulse response of the discrete system.
@@ -21435,10 +21435,14 @@ impl Dlti {
         // Unit impulse input
         let mut x = vec![0.0; n_samples];
         x[0] = 1.0;
-        self.lfilter(&x)
+        self.dlsim(&x, None)
     }
 
-    /// Filter a signal using this discrete system (direct form II transposed).
+    /// Apply the coefficients as a direct-form II transposed digital filter.
+    ///
+    /// This uses descending delays (`z^-1`), as [`lfilter`] does. For simulation
+    /// with the descending powers of `z` used by this transfer function, use
+    /// [`Self::dlsim`]; unequal numerator and denominator degrees imply a delay.
     pub fn lfilter(&self, x: &[f64]) -> Result<Vec<f64>, SignalError> {
         lfilter(&self.num, &self.den, x, None)
     }
@@ -21463,16 +21467,69 @@ impl Dlti {
 
     /// Simulate the response of the discrete LTI system to arbitrary input.
     ///
-    /// Matches `scipy.signal.dlsim`. Uses lfilter with optional initial state.
+    /// Matches `scipy.signal.dlsim(system, u, x0=x0)` on the system's sample grid.
+    /// Numerator and denominator coefficients are descending powers of `z`.
+    /// The initial state uses the controller realization returned by [`tf2ss`].
     ///
     /// # Arguments
     /// * `u` - Input signal values
-    /// * `zi` - Initial filter state (None for zero initial conditions)
+    /// * `x0` - Initial controller state (None for zero initial conditions)
     ///
     /// # Returns
     /// Output signal values
-    pub fn dlsim(&self, u: &[f64], zi: Option<&[f64]>) -> Result<Vec<f64>, SignalError> {
-        lfilter(&self.num, &self.den, u, zi)
+    pub fn dlsim(&self, u: &[f64], x0: Option<&[f64]>) -> Result<Vec<f64>, SignalError> {
+        Ok(self
+            .dlsim_with_time(u, None, x0, RuntimeMode::Strict)?
+            .y
+            .into_iter()
+            .map(|row| row[0])
+            .collect())
+    }
+
+    /// Convert to a discrete state-space model in SciPy's controller coordinates.
+    ///
+    /// The sampling period is retained. The resulting model has one input and
+    /// one output and can be simulated with [`StateSpaceMimo::dlsim`].
+    pub fn to_state_space(&self) -> Result<StateSpaceMimo, SignalError> {
+        let (a, b, c, d) = tf2ss(&self.num, &self.den)?;
+        StateSpaceMimo::new_discrete(
+            a,
+            b.into_iter().map(|value| vec![value]).collect(),
+            vec![c],
+            vec![vec![d]],
+            self.dt,
+        )
+    }
+
+    /// Simulate with optional input timestamps and return times, outputs, and states.
+    ///
+    /// With `t`, input samples are linearly interpolated or extrapolated onto
+    /// `floor(t_last / dt) + 1` evenly spaced output times from zero to `t_last`,
+    /// following SciPy's endpoint convention. Without `t`, one output is produced
+    /// per input sample. `x0` is the controller state at output time zero.
+    /// Output rows retain a single channel; state rows use [`tf2ss`] coordinates.
+    /// Hardened mode applies the state-space engine's dimension and sample limits.
+    pub fn dlsim_with_time(
+        &self,
+        u: &[f64],
+        t: Option<&[f64]>,
+        x0: Option<&[f64]>,
+        mode: RuntimeMode,
+    ) -> Result<StateSpaceResponse, SignalError> {
+        if mode == RuntimeMode::Hardened
+            && [u.len(), self.num.len(), self.den.len()]
+                .iter()
+                .any(|&size| size > HARDENED_MAX_DIM)
+        {
+            return Err(SignalError::InvalidInputShape {
+                detail: format!(
+                    "discrete transfer-function dimension exceeds hardened limit {HARDENED_MAX_DIM}"
+                ),
+            });
+        }
+        let system = self.to_state_space()?;
+        let input: Vec<Vec<f64>> = u.iter().map(|&value| vec![value]).collect();
+        system.dlsim(&input, t, x0, mode)
     }
 }
 
@@ -21497,41 +21554,38 @@ pub fn lsim(
 /// # Arguments
 /// * `system` - The DLTI system
 /// * `u` - Input signal values
-/// * `zi` - Initial filter state (None for zero)
-pub fn dlsim(system: &Dlti, u: &[f64], zi: Option<&[f64]>) -> Result<Vec<f64>, SignalError> {
-    system.dlsim(u, zi)
+/// * `x0` - Initial controller state in [`tf2ss`] coordinates (None for zero)
+pub fn dlsim(system: &Dlti, u: &[f64], x0: Option<&[f64]>) -> Result<Vec<f64>, SignalError> {
+    system.dlsim(u, x0)
 }
 
-/// Left-pad numerator to the denominator length so the transfer function is
-/// expressed with matching powers — the state-space convention used by
-/// `scipy.signal.dstep`/`dimpulse` (a strictly-proper system then has `y[0] == 0`).
-fn left_pad_num(num: &[f64], den_len: usize) -> Result<Vec<f64>, SignalError> {
-    if num.len() > den_len {
-        return Err(SignalError::InvalidArgument(
-            "improper system: numerator degree exceeds denominator".to_string(),
-        ));
-    }
-    let mut padded = vec![0.0; den_len - num.len()];
-    padded.extend_from_slice(num);
-    Ok(padded)
+/// Simulate a discrete transfer function with input timestamps and full state output.
+///
+/// See [`Dlti::dlsim_with_time`] for time-grid and initial-state semantics.
+pub fn dlsim_with_time(
+    system: &Dlti,
+    u: &[f64],
+    t: Option<&[f64]>,
+    x0: Option<&[f64]>,
+    mode: RuntimeMode,
+) -> Result<StateSpaceResponse, SignalError> {
+    system.dlsim_with_time(u, t, x0, mode)
 }
 
 /// Step response of a discrete-time LTI system.
 ///
 /// Matches `scipy.signal.dstep(system, n=...)` for the single-input/single-output
 /// case. Returns `(tout, yout)` where `tout[k] = k * dt` and `yout` is the response
-/// to a unit step. `n` defaults to 100. Unlike [`Dlti::step`] (which applies the
-/// raw `lfilter` convention), this uses the state-space alignment scipy applies via
-/// `dlsim`, so a strictly-proper system yields `yout[0] == 0`.
+/// to a unit step. `n` defaults to 100. Like [`Dlti::step`], this uses the
+/// state-space alignment of [`dlsim`], so a strictly-proper system yields
+/// `yout[0] == 0`.
 pub fn dstep(system: &Dlti, n: Option<usize>) -> Result<(Vec<f64>, Vec<f64>), SignalError> {
     let n = n.unwrap_or(100);
     let tout: Vec<f64> = (0..n).map(|k| k as f64 * system.dt).collect();
     if n == 0 {
         return Ok((tout, Vec::new()));
     }
-    let num = left_pad_num(&system.num, system.den.len())?;
-    let u = vec![1.0; n];
-    let yout = lfilter(&num, &system.den, &u, None)?;
+    let yout = system.step(n)?;
     Ok((tout, yout))
 }
 
@@ -21546,10 +21600,7 @@ pub fn dimpulse(system: &Dlti, n: Option<usize>) -> Result<(Vec<f64>, Vec<f64>),
     if n == 0 {
         return Ok((tout, Vec::new()));
     }
-    let num = left_pad_num(&system.num, system.den.len())?;
-    let mut u = vec![0.0; n];
-    u[0] = 1.0;
-    let yout = lfilter(&num, &system.den, &u, None)?;
+    let yout = system.impulse(n)?;
     Ok((tout, yout))
 }
 
@@ -21700,31 +21751,44 @@ pub fn ss2zpk(a: &[Vec<f64>], b: &[f64], c: &[f64], d: f64) -> Result<ZpkCoeffs,
 /// row and a unit subdiagonal, `B = [1, 0, …]`, `C = num_pad[1:] −
 /// num_pad[0]·den_norm[1:]`, and `D = num_pad[0]` (the numerator is left-padded
 /// to the denominator length). Unlike the internal realization, this exactly
-/// reproduces scipy's matrices.
+/// reproduces scipy's matrices. Coefficients pass through [`normalize`] first;
+/// improper transfer functions are rejected rather than truncated. A static
+/// gain uses SciPy's one-state zero realization (`A = B = C = 0`).
 #[allow(clippy::type_complexity)]
 pub fn tf2ss(
     num: &[f64],
     den: &[f64],
 ) -> Result<(Vec<Vec<f64>>, Vec<f64>, Vec<f64>, f64), SignalError> {
-    if den.is_empty() || den[0] == 0.0 {
+    if num.is_empty() {
         return Err(SignalError::InvalidArgument(
-            "denominator leading coefficient cannot be zero".to_string(),
+            "numerator must be non-empty".to_string(),
+        ));
+    }
+    validate_real_values_finite(num, "transfer-function numerator must be finite")?;
+    validate_real_values_finite(den, "transfer-function denominator must be finite")?;
+    let (num, den_norm) = normalize(num, den)?;
+    validate_real_values_finite(
+        &num,
+        "normalized transfer-function numerator must be finite",
+    )?;
+    validate_real_values_finite(
+        &den_norm,
+        "normalized transfer-function denominator must be finite",
+    )?;
+    let den = &den_norm;
+    if num.len() > den.len() {
+        return Err(SignalError::InvalidArgument(
+            "improper transfer function: numerator degree exceeds denominator".to_string(),
         ));
     }
     let n = den.len() - 1; // system order
-    let a0 = den[0];
-    let den_norm: Vec<f64> = den.iter().map(|&x| x / a0).collect();
     // Left-pad the numerator to the denominator length.
     let mut num_pad = vec![0.0_f64; den.len()];
-    let offset = den.len().saturating_sub(num.len());
-    for (i, &c) in num.iter().enumerate() {
-        if offset + i < num_pad.len() {
-            num_pad[offset + i] = c / a0;
-        }
-    }
+    let offset = den.len() - num.len();
+    num_pad[offset..].copy_from_slice(&num);
     let d = num_pad[0];
     if n == 0 {
-        return Ok((Vec::new(), Vec::new(), Vec::new(), d));
+        return Ok((vec![vec![0.0]], vec![0.0], vec![0.0], d));
     }
     // A: first row = -den_norm[1..], unit subdiagonal.
     let mut a = vec![vec![0.0_f64; n]; n];
@@ -21740,6 +21804,11 @@ pub fn tf2ss(
     let c: Vec<f64> = (0..n)
         .map(|i| num_pad[i + 1] - num_pad[0] * den_norm[i + 1])
         .collect();
+    if c.iter().any(|value| !value.is_finite()) {
+        return Err(SignalError::NumericalFailure(
+            "transfer-function state-space conversion exceeded the finite numeric range".into(),
+        ));
+    }
     Ok((a, b, c, d))
 }
 
@@ -35099,7 +35168,7 @@ for whole in [False, True]:
 
     #[test]
     fn dlti_step_response() {
-        // H(z) = 1 / (1 - 0.5*z^-1), step response grows to 2
+        // H(z) = 1 / (z - 0.5), delayed step response grows to 2.
         let sys = Dlti::new(vec![1.0], vec![1.0, -0.5], 0.01).expect("valid");
         let y = sys.step(50).expect("step");
         // Should converge toward 1/(1-0.5) = 2
@@ -35112,12 +35181,12 @@ for whole in [False, True]:
 
     #[test]
     fn dlti_impulse_response_first_sample() {
-        // H(z) = 1 / (1 - 0.5*z^-1), impulse h[0] = 1
+        // H(z) = 1 / (z - 0.5): one sample of delay before geometric decay.
         let sys = Dlti::new(vec![1.0], vec![1.0, -0.5], 0.01).expect("valid");
         let h = sys.impulse(10).expect("impulse");
-        assert!((h[0] - 1.0).abs() < 1e-10, "h[0] = {}", h[0]);
-        // h[n] = 0.5^n for this system
-        assert!((h[1] - 0.5).abs() < 1e-10, "h[1] = {}", h[1]);
+        assert_eq!(h[0], 0.0);
+        assert_eq!(h[1], 1.0);
+        assert_eq!(h[2], 0.5);
     }
 
     #[test]
@@ -35266,7 +35335,7 @@ for whole in [False, True]:
 
     #[test]
     fn dlti_dlsim_matches_lfilter() {
-        // dlsim should match lfilter with no initial state
+        // Equal degrees and zero initial state make both conventions agree.
         let sys = Dlti::new(vec![1.0, 0.5], vec![1.0, -0.3], 0.01).expect("valid");
         let u: Vec<f64> = (0..20).map(|i| (i as f64 * 0.5).sin()).collect();
         let y_dlsim = sys.dlsim(&u, None).expect("dlsim");
