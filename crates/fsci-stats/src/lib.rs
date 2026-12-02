@@ -13650,6 +13650,369 @@ impl DiscreteDistribution for Poisson {
 // Skellam Distribution
 // ══════════════════════════════════════════════════════════════════════
 
+mod skellam_fit {
+    use super::FitError;
+
+    fn log_gamma_stirling_error(a: f64) -> f64 {
+        if a < 16.0 {
+            return crate::ln_gamma(a) - (a - 0.5) * a.ln() + a - 0.5 * std::f64::consts::TAU.ln();
+        }
+        let inverse = a.recip();
+        let squared = inverse * inverse;
+        inverse
+            * (1.0 / 12.0
+                + squared
+                    * (-1.0 / 360.0
+                        + squared
+                            * (1.0 / 1260.0
+                                + squared
+                                    * (-1.0 / 1680.0
+                                        + squared * (1.0 / 1188.0 - squared * 691.0 / 360360.0)))))
+    }
+
+    /// Poisson deviance x*ln(x/mu)+mu-x, retaining small differences near x=mu.
+    fn skellam_poisson_deviance(x: f64, mu: f64) -> f64 {
+        if x == 0.0 {
+            return mu;
+        }
+        let difference = mu - x;
+        if difference.abs() < 0.125 * x {
+            return -x * fsci_special::log1pmx_scalar(difference / x);
+        }
+        let ratio = x / mu;
+        let logarithm = if ratio > 0.0 && ratio.is_finite() {
+            ratio.ln()
+        } else {
+            x.ln() - mu.ln()
+        };
+        x * logarithm + mu - x
+    }
+
+    fn skellam_poisson_log_mass(k: f64, mu: f64) -> f64 {
+        if mu == 0.0 {
+            return if k == 0.0 { 0.0 } else { f64::NEG_INFINITY };
+        }
+        if k == 0.0 {
+            return -mu;
+        }
+        if k < 16.0 {
+            return -mu + k * mu.ln() - crate::ln_gamma(k + 1.0);
+        }
+        -skellam_poisson_deviance(k, mu)
+            - 0.5 * (std::f64::consts::TAU.ln() + k.ln())
+            - log_gamma_stirling_error(k)
+    }
+
+    /// The deviance at mu+delta without rounding the small shift away first.
+    fn skellam_shifted_deviance(mu: f64, delta: f64) -> f64 {
+        let relative = delta / mu;
+        if !relative.is_finite() || relative <= -1.0 {
+            return skellam_poisson_deviance((mu + delta).max(0.0), mu);
+        }
+        delta * relative.ln_1p() + mu * fsci_special::log1pmx_scalar(relative)
+    }
+
+    /// Log mass with a positive convolution below hypot(k,2*sqrt(mu1*mu2))=128,
+    /// and the uniform Bessel expansion above it (DLMF 10.41.3, 10.41.9).
+    /// Centering the exponent as two Poisson deviances avoids cancellation both
+    /// for balanced large rates and for high orders at very unequal rates.
+    pub(crate) fn skellam_log_mass(mu1: f64, mu2: f64, k: i64) -> f64 {
+        if !mu1.is_finite() || !mu2.is_finite() || mu1 < 0.0 || mu2 < 0.0 {
+            return f64::NAN;
+        }
+        let order = k.unsigned_abs() as f64;
+        let (major, minor) = if k >= 0 { (mu1, mu2) } else { (mu2, mu1) };
+        if major == 0.0 || minor == 0.0 {
+            return if minor == 0.0 {
+                skellam_poisson_log_mass(order, major)
+            } else if order == 0.0 {
+                -minor
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let root1 = mu1.sqrt();
+        let root2 = mu2.sqrt();
+        let geometric = root1 * root2;
+        let radius = order.hypot(2.0 * geometric);
+        if radius < 128.0 {
+            // P(K=k)=sum_j Poisson(j+|k|;major)*Poisson(j;minor).
+            // Anchor the positive terms at their mode. The conditional count
+            // is below 64 here, so both tails have a small, fixed work bound.
+            let mode = (geometric * ((2.0 * geometric) / (radius + order))).floor() as usize;
+            let mut sum = 1.0;
+            let mut term = 1.0;
+            for j in (1..=mode).rev() {
+                let j = j as f64;
+                let ratio = (j / geometric) * ((j + order) / geometric);
+                term *= ratio;
+                sum += term;
+                if ratio < 1.0 && term <= f64::EPSILON * sum * (1.0 - ratio) {
+                    break;
+                }
+            }
+            term = 1.0;
+            for j in mode + 1..=mode + 512 {
+                let j = j as f64;
+                let ratio = (geometric / j) * (geometric / (j + order));
+                term *= ratio;
+                sum += term;
+                if term <= f64::EPSILON * sum * (1.0 - ratio) {
+                    return skellam_poisson_log_mass(mode as f64 + order, major)
+                        + skellam_poisson_log_mass(mode as f64, minor)
+                        + sum.ln();
+                }
+            }
+            return f64::NAN;
+        }
+        if !radius.is_finite() {
+            // Here both rates dwarf every signed integer observation. The first
+            // omitted Bessel correction is below 1e-270, but the central mass is
+            // still representable. Do not form mu1+mu2 or 2*sqrt(mu1*mu2).
+            let gap = (mu1 - mu2) / (root1 + root2);
+            let log_ratio = ((mu1 - mu2) / mu2).ln_1p();
+            return -gap * gap + 0.5 * k as f64 * log_ratio
+                - 0.5
+                    * (std::f64::consts::TAU.ln()
+                        + std::f64::consts::LN_2
+                        + 0.5 * mu1.ln()
+                        + 0.5 * mu2.ln());
+        }
+        let mean = mu1 - mu2;
+        let difference = k as f64 - mean;
+        let deviance = if difference.abs() <= 0.25 * mu1 + 0.25 * mu2 {
+            // r-(mu1+mu2)=(k-mean)*(k+mean)/(r+mu1+mu2).
+            // Use shifts from the original rates: computing tilted means first
+            // would create a spurious enormous deviance near equal 1e300 rates.
+            let ratio = (0.25 * k as f64 + 0.25 * mean)
+                / (0.25 * radius + 0.25 * mu1 + 0.25 * mu2);
+            let first = 0.5 * difference * (1.0 + ratio);
+            let second = 0.5 * difference * (ratio - 1.0);
+            skellam_shifted_deviance(mu1, first) + skellam_shifted_deviance(mu2, second)
+        } else {
+            let large = 0.5 * radius + 0.5 * order;
+            let small = geometric * (geometric / large);
+            skellam_poisson_deviance(large, major) + skellam_poisson_deviance(small, minor)
+        };
+
+        // U_j(t)/order^j = P_j(t^2)/radius^j. This form also has the correct
+        // order=0 limit. Six terms at radius>=128 retain roughly 1e-14 relative
+        // mass accuracy; the convolution overlap is covered independently.
+        const POLYNOMIALS: [&[f64]; 6] = [
+            &[-0.20833333333333334, 0.125],
+            &[0.3342013888888889, -0.40104166666666669, 0.0703125],
+            &[-1.0258125964506173, 1.8464626736111112, -0.89121093750000002, 0.0732421875],
+            &[4.6695844234262474, -11.207002616222995, 8.78912353515625,
+                -2.3640869140624998, 0.112152099609375],
+            &[-28.212072558200244, 84.636217674600744, -91.818241543240035,
+                42.534998745388457, -7.3687943594796312, 0.22710800170898438],
+            &[212.5701300392171, -765.25246814118157, 1059.9904525279999,
+                -699.57962737613275, 218.19051174421159, -26.491430486951554,
+                0.57250142097473145],
+        ];
+        let squared = (order / radius).powi(2);
+        let inverse = radius.recip();
+        let mut power = inverse;
+        let mut correction = 0.0;
+        for polynomial in POLYNOMIALS {
+            let value = polynomial.iter().fold(0.0, |sum, &coefficient| {
+                sum * squared + coefficient
+            });
+            correction += power * value;
+            power *= inverse;
+        }
+        -deviance - 0.5 * (std::f64::consts::TAU.ln() + radius.ln()) + correction.ln_1p()
+    }
+
+    /// Fit both Poisson rates by profiling their common nonnegative component.
+    /// At an interior likelihood optimum mu1-mu2 equals the sample mean. The
+    /// endpoints are genuine Poisson/reflected-Poisson laws, not epsilon repairs.
+    pub(crate) fn skellam_mle(data: &[i64]) -> Result<crate::Skellam, FitError> {
+        crate::validate_discrete_fit_data(data)?;
+        if data.len() < 2 {
+            return Err(FitError::InsufficientData {
+                required: 2,
+                actual: data.len(),
+            });
+        }
+        let total: i128 = data.iter().map(|&k| i128::from(k)).sum();
+        let count = data.len() as i128;
+        let mean = (total / count) as f64 + (total % count) as f64 / data.len() as f64;
+        let largest = data.iter().map(|k| k.unsigned_abs()).max().unwrap_or(0) as f64;
+        if largest == 0.0 {
+            return Ok(crate::Skellam { mu1: 0.0, mu2: 0.0 });
+        }
+        let positive_total: i128 = data.iter().filter(|&&k| k > 0).map(|&k| i128::from(k)).sum();
+        let negative_total: i128 = data.iter().filter(|&&k| k < 0).map(|&k| -i128::from(k)).sum();
+        let observed_common = positive_total.min(negative_total) as f64 / data.len() as f64;
+        let mut frequencies = std::collections::BTreeMap::<i64, usize>::new();
+        for &k in data {
+            *frequencies.entry(k).or_default() += 1;
+        }
+        let positive = mean.max(0.0);
+        let negative = (-mean).max(0.0);
+        let likelihood = |common: f64| {
+            let mu1 = positive + common;
+            let mu2 = negative + common;
+            let mut result = 0.0;
+            let mut correction = 0.0;
+            for (&k, &frequency) in &frequencies {
+                let value = skellam_log_mass(mu1, mu2, k);
+                if !value.is_finite() {
+                    return f64::INFINITY;
+                }
+                let term = -(frequency as f64 / data.len() as f64) * value - correction;
+                let next = result + term;
+                correction = (next - result) - term;
+                result = next;
+            }
+            result
+        };
+        let refine = |mut lower: f64, mut upper: f64, logarithmic: bool| {
+            let objective = |coordinate: f64| {
+                likelihood(if logarithmic { coordinate.exp() } else { coordinate })
+            };
+            let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+            let mut left = upper - ratio * (upper - lower);
+            let mut right = lower + ratio * (upper - lower);
+            let mut left_value = objective(left);
+            let mut right_value = objective(right);
+            for _ in 0..160 {
+                if !left_value.is_finite() || !right_value.is_finite() {
+                    return Err(FitError::NonConvergent(
+                        "Skellam profile likelihood is not finite inside a search bracket".into(),
+                    ));
+                }
+                if upper - lower <= 1.0e-11 * (1.0 + (0.5 * (lower + upper)).abs()) {
+                    let (coordinate, value) = if left_value <= right_value {
+                        (left, left_value)
+                    } else {
+                        (right, right_value)
+                    };
+                    let common = if logarithmic { coordinate.exp() } else { coordinate };
+                    return Ok((common, value));
+                }
+                if left_value > right_value {
+                    lower = left;
+                    left = right;
+                    left_value = right_value;
+                    right = lower + ratio * (upper - lower);
+                    right_value = objective(right);
+                } else {
+                    upper = right;
+                    right = left;
+                    right_value = left_value;
+                    left = upper - ratio * (upper - lower);
+                    left_value = objective(left);
+                }
+            }
+            Err(FitError::NonConvergent(
+                "Skellam profile likelihood search exhausted its iteration budget".into(),
+            ))
+        };
+
+        // Below observed_common=min(mean positive part, mean negative part),
+        // the profile score is positive, since each conditional latent count
+        // is at least its observed signed part. For one-sided data the possible
+        // mean log-likelihood gain on [0,epsilon] is <= |mean|*epsilon+epsilon^2
+        // (I_(v+1)(z)/I_v(z) <= z/(2v+2)). Keep that gain below rounding error,
+        // still refining this first interval and comparing the exact endpoint.
+        let lower_common = if observed_common > 0.0 {
+            observed_common
+        } else {
+            f64::EPSILON / (1.0 + largest)
+        };
+        // Amos' bound I_(v+1)(z)/I_v(z) < z/(v+1/2+hypot(v+1/2,z))
+        // makes the common-rate likelihood score negative for all t beyond
+        // (max|k|+1/2)^2. This is a data-derived tail bound, not a fitted-rate cap.
+        let upper_common = (largest + 0.5).powi(2);
+        let boundary_value = likelihood(0.0);
+        let lower_value = likelihood(lower_common);
+        let mut best = (lower_common, lower_value);
+        if observed_common == 0.0 {
+            let first = refine(0.0, lower_common, false)?;
+            if first.1 < best.1 {
+                best = first;
+            }
+        }
+
+        // Zero-heavy data can have several likelihood maxima. Locate separate
+        // basins on a logarithmic common-rate grid, then refine every local
+        // bracket and compare their likelihoods. A single whole-interval golden
+        // search is incorrect. This is a bounded numerical search, not a formal
+        // certificate of global optimality for an arbitrary finite sample.
+        let lower = lower_common.ln();
+        let upper = upper_common.ln();
+        let intervals = ((upper - lower) / 0.125).ceil().max(2.0) as usize;
+        if intervals > 2048 {
+            return Err(FitError::NonConvergent(
+                "Skellam profile likelihood exceeds its bounded search domain".into(),
+            ));
+        }
+        let step = (upper - lower) / intervals as f64;
+        // A maximum may lie inside the first cell even when its right endpoint
+        // is worse than the rigorous lower bound. Refine both edge intervals
+        // explicitly; interior local-minimum detection cannot see these basins.
+        for (left, right) in [(lower, lower + step), (upper - step, upper)] {
+            let candidate = refine(left, right, true)?;
+            if candidate.1 < best.1 {
+                best = candidate;
+            }
+        }
+        let mut previous = (lower, lower_value);
+        let mut current = (lower + step, likelihood((lower + step).exp()));
+        for index in 2..=intervals {
+            let coordinate = lower + index as f64 * step;
+            let next = (coordinate, likelihood(coordinate.exp()));
+            if !previous.1.is_finite() || !current.1.is_finite() || !next.1.is_finite() {
+                return Err(FitError::NonConvergent(
+                    "Skellam profile likelihood is not finite on its search grid".into(),
+                ));
+            }
+            if current.1 < best.1 {
+                best = (current.0.exp(), current.1);
+            }
+            if current.1 <= previous.1
+                && current.1 <= next.1
+                && (current.1 < previous.1 || current.1 < next.1)
+            {
+                let candidate = refine(previous.0, next.0, true)?;
+                if candidate.1 < best.1 {
+                    best = candidate;
+                }
+            }
+            previous = current;
+            current = next;
+        }
+        if current.1 < best.1 {
+            best = (current.0.exp(), current.1);
+        }
+        // Resolve likelihood ties at roundoff in favor of the exact attained
+        // boundary; no positive-rate floor changes the distribution family.
+        let common = if boundary_value.is_finite()
+            && boundary_value <= best.1 + 8.0 * f64::EPSILON * (1.0 + boundary_value.abs())
+        {
+            0.0
+        } else {
+            best.0
+        };
+        let fitted = crate::Skellam {
+            mu1: positive + common,
+            mu2: negative + common,
+        };
+        if !fitted.mu1.is_finite()
+            || !fitted.mu2.is_finite()
+            || (mean != 0.0 && fitted.mu1 == fitted.mu2)
+            || !likelihood(common).is_finite()
+        {
+            return Err(FitError::NonConvergent(
+                "Skellam fitted rates or their mean difference are not representable".into(),
+            ));
+        }
+        Ok(fitted)
+    }
+}
+
 /// Skellam distribution: difference of two independent Poisson random variables.
 ///
 /// Matches `scipy.stats.skellam(mu1, mu2)`.
@@ -13675,34 +14038,7 @@ impl Skellam {
     }
 
     pub fn pmf_signed(&self, k: i64) -> f64 {
-        if self.mu1 == 0.0 && self.mu2 == 0.0 {
-            return if k == 0 { 1.0 } else { 0.0 };
-        }
-        let exp_term = (-(self.mu1 + self.mu2)).exp();
-        let ratio = if self.mu2 == 0.0 {
-            if k >= 0 { f64::INFINITY } else { 0.0 }
-        } else if self.mu1 == 0.0 {
-            if k <= 0 { f64::INFINITY } else { 0.0 }
-        } else {
-            (self.mu1 / self.mu2).powf(k as f64 / 2.0)
-        };
-        if self.mu1 == 0.0 {
-            if k > 0 {
-                return 0.0;
-            }
-            return (-self.mu2).exp() * self.mu2.powi((-k) as i32)
-                / ln_gamma((-k + 1) as f64).exp();
-        }
-        if self.mu2 == 0.0 {
-            if k < 0 {
-                return 0.0;
-            }
-            return (-self.mu1).exp() * self.mu1.powi(k as i32) / ln_gamma((k + 1) as f64).exp();
-        }
-        let bessel_arg = 2.0 * (self.mu1 * self.mu2).sqrt();
-        let bessel_val = fsci_special::bessel::ive_scalar(k.unsigned_abs() as f64, bessel_arg)
-            * bessel_arg.exp();
-        exp_term * ratio * bessel_val
+        skellam_fit::skellam_log_mass(self.mu1, self.mu2, k).exp()
     }
 
     /// Draw `count` random variates from the Skellam distribution.
@@ -13714,19 +14050,44 @@ impl Skellam {
         if count == 0 {
             return Vec::new();
         }
-        let p1 = Poisson::new(self.mu1).rvs(count, rng);
-        let p2 = Poisson::new(self.mu2).rvs(count, rng);
+        let p1 = if self.mu1 == 0.0 {
+            vec![0; count]
+        } else {
+            Poisson::new(self.mu1).rvs(count, rng)
+        };
+        let p2 = if self.mu2 == 0.0 {
+            vec![0; count]
+        } else {
+            Poisson::new(self.mu2).rvs(count, rng)
+        };
         p1.into_iter()
             .zip(p2)
-            .map(|(k1, k2)| k1 as i64 - k2 as i64)
+            .map(|(k1, k2)| {
+                let difference = i128::from(k1) - i128::from(k2);
+                difference.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            })
             .collect()
+    }
+
+    /// Fit both Poisson rates by maximum likelihood.
+    ///
+    /// The fitted rate difference equals the sample mean. A zero rate is an
+    /// attained Poisson boundary, including the all-zero point mass.
+    pub fn fit(data: &[i64]) -> Result<Self, StatsError> {
+        skellam_fit::skellam_mle(data).map_err(StatsError::from)
     }
 
     /// Fit a Skellam distribution to sample data via method of moments.
     ///
     /// Since $E[X] = \mu_1 - \mu_2$ and $\mathrm{Var}(X) = \mu_1 + \mu_2$,
     /// the moment estimators are $\hat{\mu}_1 = (s^2 + \bar{x}) / 2$ and $\hat{\mu}_2 = (s^2 - \bar{x}) / 2$.
-    pub fn fit(data: &[i64]) -> Result<Self, StatsError> {
+    /// This historical estimator can reject samples that have a valid MLE.
+    pub fn fit_moments(data: &[i64]) -> Result<Self, StatsError> {
+        if active_stats_mode() == RuntimeMode::Hardened && data.len() > hardened_max_sample_len() {
+            return Err(StatsError::ResourceExhausted {
+                detail: "Hardened mode fit sample length exceeds HARDENED_MAX_SAMPLE_LEN",
+            });
+        }
         if data.len() < 2 {
             return Err(StatsError::DataTooSmall {
                 required: 2,
@@ -13749,47 +14110,36 @@ impl Skellam {
 
 impl DiscreteDistribution for Skellam {
     fn support(&self) -> (f64, f64) {
-        (f64::NEG_INFINITY, f64::INFINITY)
+        let lower = if self.mu2 == 0.0 { 0.0 } else { f64::NEG_INFINITY };
+        let upper = if self.mu1 == 0.0 { 0.0 } else { f64::INFINITY };
+        (lower, upper)
     }
+
     fn pmf(&self, k: i64) -> f64 {
         self.pmf_signed(k)
     }
+
     fn logpmf(&self, k: i64) -> f64 {
-        // −(μ1+μ2) + (k/2)·ln(μ1/μ2) + ln I_|k|(2√(μ1μ2)), with ln I = log_ive(|k|,z)+z
-        // (I_{−k} = I_k for integer k) — finite for large μ1·μ2 where the pmf's I_k
-        // overflows to NaN. frankenscipy-7m3xk
-        let kf = k as f64;
-        let (mu1, mu2) = (self.mu1, self.mu2);
-        if mu1 == 0.0 && mu2 == 0.0 {
-            return if k == 0 { 0.0 } else { f64::NEG_INFINITY };
-        }
-        if mu1 == 0.0 {
-            // −Poisson(μ2) on k ≤ 0.
-            if k > 0 {
-                return f64::NEG_INFINITY;
-            }
-            return -mu2 - kf * mu2.ln() - ln_gamma(1.0 - kf);
-        }
-        if mu2 == 0.0 {
-            // Poisson(μ1) on k ≥ 0.
-            if k < 0 {
-                return f64::NEG_INFINITY;
-            }
-            return -mu1 + kf * mu1.ln() - ln_gamma(kf + 1.0);
-        }
-        let z = 2.0 * (mu1 * mu2).sqrt();
-        -(mu1 + mu2) + 0.5 * kf * (mu1 / mu2).ln() + fsci_special::log_ive_scalar(kf.abs(), z) + z
+        skellam_fit::skellam_log_mass(self.mu1, self.mu2, k)
     }
 
     fn cdf(&self, k: i64) -> f64 {
+        if self.mu1 == 0.0 && self.mu2 == 0.0 {
+            return if k < 0 { 0.0 } else { 1.0 };
+        }
+        if self.mu2 == 0.0 {
+            return DiscreteDistribution::cdf(&Poisson { mu: self.mu1 }, k);
+        }
+        if self.mu1 == 0.0 {
+            return if k < 0 {
+                DiscreteDistribution::sf(&Poisson { mu: self.mu2 }, -(k + 1))
+            } else {
+                1.0
+            };
+        }
         // scipy.stats.skellam.cdf via the noncentral chi-square (ncx2) identities:
-        //   k ≥ 0: P(X ≤ k) = 1 − ncx2.cdf(2·μ1; df = 2(k+1), nc = 2·μ2)
-        //                   = 1 − chndtr(2·μ1, 2(k+1), 2·μ2);
-        //   k < 0: P(X ≤ k) = chndtr(2·μ2, −2k, 2·μ1)   (SciPy's negative branch).
-        // O(√nc) cheap regularized-gamma terms (chndtr's Poisson mixture) instead of
-        // a per-point Bessel-`ive` window sum. The k ≥ 0 branch was verified vs scipy
-        // to ≤4.4e-16 across μ∈[0,1000], k∈[0,50]. Exact at the degenerate edges:
-        // μ1=0 ⇒ chndtr(0,·,·)=0 ⇒ cdf=1 on k ≥ 0; μ2=0 ⇒ Poisson(μ1) cdf.
+        //   k >= 0: P(X <= k) = 1 - ncx2.cdf(2*mu1; df = 2(k+1), nc = 2*mu2);
+        //   k < 0: P(X <= k) = ncx2.cdf(2*mu2; df = -2k, nc = 2*mu1).
         let kf = k as f64;
         if k < 0 {
             return fsci_special::gamma::chndtr(2.0 * self.mu2, -2.0 * kf, 2.0 * self.mu1)
@@ -13800,9 +14150,20 @@ impl DiscreteDistribution for Skellam {
     }
 
     fn sf(&self, k: i64) -> f64 {
-        // k ≥ 0: sf(k) = chndtr(2·μ1, 2(k+1), 2·μ2) directly — the small upper-tail
-        // probability WITHOUT a 1−cdf cancellation, matching scipy's ncx2-based
-        // skellam.sf to ≤4.7e-16. k < 0: 1 − cdf(k), as SciPy's generic sf.
+        if self.mu1 == 0.0 && self.mu2 == 0.0 {
+            return if k < 0 { 1.0 } else { 0.0 };
+        }
+        if self.mu2 == 0.0 {
+            return DiscreteDistribution::sf(&Poisson { mu: self.mu1 }, k);
+        }
+        if self.mu1 == 0.0 {
+            return if k < 0 {
+                DiscreteDistribution::cdf(&Poisson { mu: self.mu2 }, -(k + 1))
+            } else {
+                0.0
+            };
+        }
+        // Evaluate the small upper tail directly for k >= 0.
         let kf = k as f64;
         if k < 0 {
             return 1.0
@@ -13811,6 +14172,32 @@ impl DiscreteDistribution for Skellam {
         }
         fsci_special::gamma::chndtr(2.0 * self.mu1, 2.0 * (kf + 1.0), 2.0 * self.mu2)
             .clamp(0.0, 1.0)
+    }
+
+    fn ppf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return self.support().0 - 1.0;
+        }
+        if q == 1.0 {
+            return self.support().1;
+        }
+        smallest_integer_where(self.support().0, self.mean(), |k| self.cdf(k) >= q)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return self.support().1;
+        }
+        if q == 1.0 {
+            return self.support().0 - 1.0;
+        }
+        smallest_integer_where(self.support().0, self.mean(), |k| self.sf(k) <= q)
     }
 
     fn mean(&self) -> f64 {
@@ -13838,14 +14225,19 @@ impl DiscreteDistribution for Skellam {
     }
 
     fn mode(&self) -> f64 {
+        if self.mu2 == 0.0 {
+            return self.mu1.floor();
+        }
+        if self.mu1 == 0.0 {
+            return -self.mu2.floor();
+        }
         (self.mu1 - self.mu2).round()
     }
 
     fn entropy(&self) -> f64 {
         // Skellam has no closed-form entropy; scipy evaluates it numerically
-        // over the (bi-infinite) integer support. Sum −Σ p·ln(p) across the same
-        // window the cdf uses (mean ± 12σ ± 40), which captures the support to
-        // machine precision. frankenscipy-3zent
+        // over the (bi-infinite) integer support. Sum -sum p*ln(p) across the
+        // window mean +/- 12 sigma +/- 40, capturing the mass to machine precision.
         let mean = self.mu1 - self.mu2;
         let std = (self.mu1 + self.mu2).sqrt();
         let lo = (mean - 12.0 * std - 40.0).floor() as i64;
@@ -13865,13 +14257,7 @@ impl DiscreteDistribution for Skellam {
     }
 
     fn try_fit(data: &[i64]) -> Result<Self, FitError> {
-        Self::fit(data).map_err(|e| match e {
-            StatsError::DataTooSmall { required, got } => FitError::InsufficientData {
-                required,
-                actual: got,
-            },
-            _ => FitError::UnsupportedData(e.to_string()),
-        })
+        skellam_fit::skellam_mle(data)
     }
 }
 
@@ -77011,10 +77397,11 @@ mod tests {
         mid!(NegHypergeometric::new(50, 20, 5), &[0, 5, 12, 19]);
         mid!(Zipfian::new(1.3, 100), &[1, 5, 50, 100]);
 
-        // Skellam large μ1·μ2: pmf's I_k overflows → NaN; logpmf (log_ive) finite.
+        // Both mass and log mass remain finite at large Skellam rates.
         let sk = Skellam::new(400.0, 400.0);
-        assert!(!(sk.pmf(5) > 0.0 && sk.pmf(5).is_finite()));
+        assert!(sk.pmf(5) > 0.0 && sk.pmf(5).is_finite());
         assert!(sk.logpmf(5).is_finite(), "skellam large-μ logpmf");
+        assert!((sk.pmf(5).ln() - sk.logpmf(5)).abs() < 1.0e-12);
 
         // Deep tail / large support: pmf underflows to 0 but logpmf stays finite.
         let p = Poisson::new(10.0);
