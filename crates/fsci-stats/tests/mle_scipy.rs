@@ -23,6 +23,7 @@ use fsci_stats::{
     GenHalfLogistic, GenNorm, HalfGenNorm, LaplaceAsymmetric, LogGamma, NoncentralChiSquared,
     NoncentralT, Pearson3, PowerLognorm, SkewNorm, WrapCauchy,
 };
+use fsci_stats::{Poisson, Skellam};
 use rand::{SeedableRng, rngs::StdRng};
 
 const ORACLE: &str = r#"
@@ -116,6 +117,395 @@ fn likelihood<D: ContinuousDistribution>(distribution: &D, data: &[f64]) -> f64 
 
 fn discrete_likelihood<D: DiscreteDistribution>(distribution: &D, data: &[i64]) -> f64 {
     -data.iter().map(|&x| distribution.logpmf(x)).sum::<f64>()
+}
+
+
+#[test]
+fn skellam_mle_optimizes_likelihood_and_attains_poisson_boundaries() {
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            let data = [-3, 0, 3];
+            let fitted = Skellam::try_fit(&data).expect("interior two-rate MLE");
+            // Independent conditional-count likelihood score root.
+            assert!((fitted.mu1 - 3.187_464_859_420_631).abs() < 2.0e-6);
+            assert_eq!(fitted.mu1, fitted.mu2);
+            assert_eq!(Skellam::fit(&data).unwrap(), fitted);
+            let former = Skellam::fit_moments(&data).unwrap();
+            assert_eq!(former, Skellam::new(4.5, 4.5));
+            let nll = discrete_likelihood(&fitted, &data);
+            assert!(discrete_likelihood(&former, &data) - nll > 0.08);
+            for delta in [-0.01, 0.01] {
+                let nearby = Skellam::new(fitted.mu1 + delta, fitted.mu2 + delta);
+                assert!(nll < discrete_likelihood(&nearby, &data));
+            }
+
+            for (data, mu1, mu2) in [
+                (vec![3; 4], 3.0, 0.0),
+                (vec![-4; 4], 0.0, 4.0),
+                (vec![0; 4], 0.0, 0.0),
+                (vec![1, 2, 3, 4], 2.5, 0.0),
+                // Even variance > mean need not imply an interior MLE.
+                (vec![0, 0, 3], 1.0, 0.0),
+            ] {
+                let fitted = Skellam::try_fit(&data).expect("attained Poisson boundary");
+                assert_eq!(fitted, Skellam::new(mu1, mu2));
+                assert!(discrete_likelihood(&fitted, &data).is_finite());
+                assert_eq!(Skellam::fit(&data).unwrap(), fitted);
+            }
+            assert!(Skellam::fit_moments(&[3; 4]).is_err());
+            for data in [&[][..], &[1][..]] {
+                assert!(matches!(
+                    Skellam::try_fit(data),
+                    Err(FitError::InsufficientData { .. })
+                ));
+                assert!(matches!(
+                    Skellam::fit(data),
+                    Err(StatsError::DataTooSmall { .. })
+                ));
+            }
+        });
+    }
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(2, 2, || {
+            assert!(matches!(
+                Skellam::try_fit(&[-1, 0, 1]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+            assert!(matches!(
+                Skellam::fit(&[-1, 0, 1]),
+                Err(StatsError::ResourceExhausted { .. })
+            ));
+            assert!(matches!(
+                Skellam::fit_moments(&[-1, 0, 1]),
+                Err(StatsError::ResourceExhausted { .. })
+            ));
+        });
+    });
+}
+
+#[test]
+fn skellam_mle_compares_separate_likelihood_basins() {
+    // The first maximum can lie between the rigorous lower bound and the
+    // very first logarithmic grid point, with neither grid point optimal.
+    let mut near_lower = vec![0; 18];
+    near_lower.extend([-1, 1]);
+    let fitted = Skellam::try_fit(&near_lower).unwrap();
+    assert!((fitted.mu1 - 0.052_627_680_86).abs() < 2.0e-8);
+    assert_eq!(fitted.mu1, fitted.mu2);
+    assert!(
+        discrete_likelihood(&Skellam::new(0.05, 0.05), &near_lower)
+            - discrete_likelihood(&fitted, &near_lower) > 0.002
+    );
+
+    // These zero-heavy samples have two interior likelihood maxima. A single
+    // golden-section search over the whole legal interval chooses the worse
+    // basin, despite converging tightly.
+    for (zeros, order, expected, inferior_common) in [
+        (355, 100, 0.510_418_924_5, 4.358_69),
+        (3844, 1000, 0.428_538_36, 15.829_82),
+    ] {
+        let mut data = vec![0; zeros];
+        data.extend([-order, order]);
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            with_stats_runtime_mode(mode, || {
+                let fitted = Skellam::try_fit(&data).expect("compare all detected likelihood basins");
+                assert!((fitted.mu1 - expected).abs() < 2.0e-5);
+                assert_eq!(fitted.mu1, fitted.mu2);
+                let inferior = Skellam::new(inferior_common, inferior_common);
+                assert!(
+                    discrete_likelihood(&inferior, &data) - discrete_likelihood(&fitted, &data) > 10.0
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn skellam_log_mass_matches_independent_poisson_convolution() {
+    // Independently sum products of the public Poisson masses in log space.
+    // This deliberately crosses the kernel switch and includes high orders
+    // relative to the Bessel argument and a thousand-fold rate imbalance.
+    let mut cases = 0;
+    for radius in [127.9_f64, 128.0, 128.1, 256.0, 1000.0] {
+        for order in [0_i64, 1, 7, 50, radius.floor() as i64 - 1] {
+            let geometric = 0.5 * (radius * radius - (order as f64).powi(2)).sqrt();
+            for ratio in [0.001_f64, 1.0, 1000.0] {
+                let mu1 = geometric * ratio.sqrt();
+                let mu2 = geometric / ratio.sqrt();
+                let first = Poisson::new(mu1);
+                let second = Poisson::new(mu2);
+                let terms: Vec<f64> = (0..=1024)
+                    .map(|j| first.logpmf(j + order) + second.logpmf(j))
+                    .collect();
+                let peak = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let reference = peak + terms.iter().map(|term| (term - peak).exp()).sum::<f64>().ln();
+                let distribution = Skellam::new(mu1, mu2);
+                let actual = distribution.logpmf(order);
+                assert!(
+                    (actual - reference).abs() < 2.0e-10 * reference.abs().max(1.0),
+                    "mu1={mu1} mu2={mu2} k={order}: {actual} vs {reference}"
+                );
+                assert_eq!(distribution.pmf_signed(order), distribution.pmf(order));
+                assert_eq!(distribution.pmf(order), actual.exp());
+                assert_eq!(Skellam::new(mu2, mu1).logpmf(-order), actual);
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 75);
+    let balanced = Skellam::new(1000.0, 1000.0);
+    assert!(balanced.pmf(0).is_finite() && balanced.pmf(0) > 0.0);
+    for (mu1, mu2) in [(1.0e300, 1.0e300), (1.0e308, 1.0e308), (1.15e308, 7.0e307)] {
+        // At these rates every omitted asymptotic correction is subnormal.
+        // Evaluate k=0 independently using the square-root gap, including
+        // the case where the finite radius plus mu1+mu2 would overflow.
+        let mu1: f64 = mu1;
+        let mu2: f64 = mu2;
+        let gap = (mu1 - mu2) / (mu1.sqrt() + mu2.sqrt());
+        let expected = -gap * gap
+            - 0.5
+                * (std::f64::consts::TAU.ln()
+                    + std::f64::consts::LN_2
+                    + 0.5 * mu1.ln()
+                    + 0.5 * mu2.ln());
+        let actual = Skellam::new(mu1, mu2).logpmf(0);
+        assert!(actual.is_finite());
+        assert!((actual - expected).abs() <= 2.0e-14 * expected.abs().max(1.0));
+    }
+    // Near-degenerate rates must not require a finite Bessel product.
+    assert_eq!(Skellam::new(1.0e-300, 1.0e-300).logpmf(0), -2.0e-300);
+}
+
+#[test]
+fn skellam_zero_rates_support_complete_distribution_workflows() {
+    let poisson = Poisson::new(3.0);
+    let positive = Skellam::try_fit(&[3; 4]).unwrap();
+    let negative = Skellam::try_fit(&[-3; 4]).unwrap();
+    let degenerate = Skellam::try_fit(&[0; 4]).unwrap();
+    assert_eq!(positive.support(), (0.0, f64::INFINITY));
+    assert_eq!(negative.support(), (f64::NEG_INFINITY, 0.0));
+    assert_eq!(degenerate.support(), (0.0, 0.0));
+    assert_eq!(positive.mode(), 3.0);
+    assert_eq!(negative.mode(), -3.0);
+    assert_eq!(Skellam::new(2.5, 0.0).mode(), 2.0);
+    assert_eq!(Skellam::new(0.0, 2.5).mode(), -2.0);
+    for k in 0..40 {
+        assert!((positive.logpmf(k) - poisson.logpmf(k)).abs() < 1.0e-12);
+        assert_eq!(negative.logpmf(-k), positive.logpmf(k));
+        assert!((positive.pmf(k) - DiscreteDistribution::pmf(&poisson, k)).abs() < 1.0e-14);
+        assert_eq!(positive.cdf(k), DiscreteDistribution::cdf(&poisson, k));
+        assert_eq!(positive.sf(k), DiscreteDistribution::sf(&poisson, k));
+        if k > 0 {
+            assert_eq!(negative.cdf(-k), DiscreteDistribution::sf(&poisson, k - 1));
+            assert_eq!(negative.sf(-k), DiscreteDistribution::cdf(&poisson, k - 1));
+        }
+    }
+    assert_eq!(positive.pmf(-1), 0.0);
+    assert_eq!(negative.pmf(1), 0.0);
+    assert_eq!(negative.cdf(0), 1.0);
+    assert_eq!(negative.sf(0), 0.0);
+    assert!(negative.logpmf(i64::MIN).is_finite());
+    assert_eq!(negative.pmf_signed(i64::MIN), 0.0);
+    assert_eq!(positive.logpmf(i64::MIN), f64::NEG_INFINITY);
+    for law in [positive, negative, degenerate] {
+        assert_eq!(law.ppf(0.0), law.support().0 - 1.0);
+        assert_eq!(law.ppf(1.0), law.support().1);
+        assert_eq!(law.isf(0.0), law.support().1);
+        assert_eq!(law.isf(1.0), law.support().0 - 1.0);
+        assert!(law.ppf(f64::NAN).is_nan());
+        for q in [1.0e-12, 0.01, 0.5, 0.99, 1.0 - 1.0e-12] {
+            let k = law.ppf(q) as i64;
+            assert!(law.cdf(k) >= q && law.cdf(k - 1) < q);
+            let k = law.isf(q) as i64;
+            assert!(law.sf(k) <= q && law.sf(k - 1) > q);
+        }
+        let mut rng = StdRng::seed_from_u64(20261202);
+        assert!(law.rvs(0, &mut rng).is_empty());
+        let data = DiscreteDistribution::rvs(&law, 256, &mut rng);
+        assert_eq!(data.len(), 256);
+        assert!(data.iter().all(|&k| {
+            (k as f64) >= law.support().0 && (k as f64) <= law.support().1
+        }));
+    }
+    assert_eq!(degenerate.mean(), 0.0);
+    assert_eq!(degenerate.var(), 0.0);
+    assert_eq!(degenerate.entropy(), 0.0);
+    assert_eq!(degenerate.skewness(), 0.0);
+    assert!(degenerate.kurtosis().is_nan());
+    assert_eq!(degenerate.pmf(0), 1.0);
+    assert_eq!(degenerate.logpmf(0), 0.0);
+    assert_eq!(degenerate.pmf(1), 0.0);
+    assert_eq!(degenerate.logpmf(-1), f64::NEG_INFINITY);
+    assert_eq!(degenerate.cdf(-1), 0.0);
+    assert_eq!(degenerate.sf(-1), 1.0);
+    assert_eq!(degenerate.ppf(0.5), 0.0);
+    assert_eq!(degenerate.isf(0.5), 0.0);
+
+    // Large one-sided fits exercise saturating signed output. Check support
+    // and arithmetic safety at the representable integer endpoints.
+    for value in [i64::MAX, i64::MIN] {
+        let law = Skellam::try_fit(&[value; 4]).expect("extreme exact Poisson boundary");
+        assert!(law.mu1 == 0.0 || law.mu2 == 0.0);
+        let mut rng = StdRng::seed_from_u64(20261202);
+        let data = law.rvs(8, &mut rng);
+        assert_eq!(data.len(), 8);
+        assert!(data.iter().all(|&k| {
+            (k as f64) >= law.support().0 && (k as f64) <= law.support().1
+        }));
+    }
+}
+
+#[test]
+fn skellam_mle_and_mass_match_live_scipy() {
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let available = Command::new(&python)
+        .args(["-c", "import scipy, numpy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(!required, "required SciPy oracle is unavailable through {python}");
+        eprintln!("SKIP Skellam oracle: SciPy unavailable through {python}");
+        return;
+    }
+    let script = r#"
+import os
+import numpy as np
+import scipy
+from scipy import optimize, stats
+
+print('versions', scipy.__version__, np.__version__)
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+
+for index, (mu1, mu2) in enumerate([(0.2, 0.8), (3.0, 2.0), (20.0, 5.0),
+                                    (1000.0, 1000.0), (1000.0, 1.0)]):
+    for seed in range(3):
+        data = stats.skellam.rvs(
+            mu1, mu2, size=2000,
+            random_state=np.random.default_rng(20261202 + 3*index + seed))
+        mean = data.mean()
+        positive, negative = max(mean, 0.0), max(-mean, 0.0)
+        scale = max(0.5*(data.var() + abs(mean)), 1.0)
+        upper = (np.max(np.abs(data)) + 0.5)**2
+        def nll(common):
+            if common == 0.0:
+                if positive > 0.0 and np.all(data >= 0):
+                    return -stats.poisson.logpmf(data, positive).sum()
+                if negative > 0.0 and np.all(data <= 0):
+                    return -stats.poisson.logpmf(-data, negative).sum()
+                return np.inf
+            return -stats.skellam.logpmf(data, positive + common, negative + common).sum()
+        fitted = optimize.minimize_scalar(
+            lambda x: nll(scale*np.expm1(x)), method='bounded',
+            bounds=(0.0, np.log1p(upper/scale)),
+            options={'xatol': 1e-12, 'maxiter': 2000})
+        assert fitted.success and np.isfinite(fitted.fun), fitted.message
+        common = scale*np.expm1(fitted.x)
+        if nll(0.0) <= fitted.fun:
+            common = 0.0
+        reference = nll(common)
+        assert np.isfinite(reference)
+        # Independently optimize both free means, without fixing their
+        # difference or using the profile optimizer's answer as a start.
+        unique, counts = np.unique(data, return_counts=True)
+        def full_nll(log_rates):
+            rates = np.exp(log_rates)
+            if not np.all(np.isfinite(rates)) or np.any(rates <= 0.0):
+                return np.inf
+            return -np.dot(counts, stats.skellam.logpmf(unique, *rates))
+        starts = [
+            (max(0.5*(data.var() + mean), 0.01), max(0.5*(data.var() - mean), 0.01)),
+            (positive + 1.0, negative + 1.0),
+        ]
+        independent = [nll(0.0)]
+        for start in starts:
+            free = optimize.minimize(
+                full_nll, np.log(start), method='Nelder-Mead',
+                options={'xatol': 1e-8, 'fatol': 1e-8, 'maxiter': 4000})
+            assert free.success and np.isfinite(free.fun), free.message
+            independent.append(free.fun)
+        assert abs(reference - min(independent)) < 2e-6, (index, seed, reference, independent)
+        print('fit', 3*index + seed, format(positive + common, '.17g'),
+              format(negative + common, '.17g'), format(reference, '.17g'))
+        print(' '.join(str(int(x)) for x in data))
+
+for mu1, mu2 in [(0.2, 0.8), (3.0, 2.0), (64.0, 64.0),
+                 (1000.0, 1000.0), (1000.0, 1.0), (1.0e6, 1.0e3)]:
+    for offset in [-5.0, -1.0, 0.0, 1.0, 5.0]:
+        k = int(np.floor(mu1 - mu2 + offset*np.sqrt(mu1 + mu2)))
+        values = [stats.skellam.pmf(k, mu1, mu2), stats.skellam.logpmf(k, mu1, mu2)]
+        assert np.all(np.isfinite(values))
+        print('mass', mu1, mu2, k, *(format(v, '.17g') for v in values))
+"#;
+    let output = Command::new(&python)
+        .args(["-c", script])
+        .output()
+        .expect("launch Skellam SciPy oracle");
+    assert!(
+        output.status.success(),
+        "Skellam SciPy oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 oracle output");
+    let mut lines = stdout.lines();
+    let versions = lines.next().expect("oracle version header");
+    eprintln!("Skellam oracle {versions}");
+    if required {
+        assert_eq!(versions, "versions 1.17.1 2.4.3");
+    }
+    let mut fits = 0;
+    let mut masses = 0;
+    while let Some(header) = lines.next() {
+        let mut fields = header.split_whitespace();
+        let kind = fields.next().expect("oracle record type");
+        let values: Vec<f64> = fields.map(|x| x.parse().expect("oracle number")).collect();
+        match kind {
+            "fit" => {
+                assert_eq!(values.len(), 4);
+                let data: Vec<i64> = lines
+                    .next()
+                    .expect("oracle sample")
+                    .split_whitespace()
+                    .map(|x| x.parse().expect("integer oracle sample"))
+                    .collect();
+                assert_eq!(data.len(), 2000);
+                let reference = Skellam::new(values[1], values[2]);
+                assert!((discrete_likelihood(&reference, &data) - values[3]).abs() < 2.0e-6);
+                for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                    with_stats_runtime_mode(mode, || {
+                        let fitted = Skellam::try_fit(&data).expect("finite sample MLE");
+                        let nll = discrete_likelihood(&fitted, &data);
+                        assert!((fitted.mu1 - values[1]).abs() < 2.0e-5 * (1.0 + values[1]));
+                        assert!((fitted.mu2 - values[2]).abs() < 2.0e-5 * (1.0 + values[2]));
+                        assert!(nll <= values[3] + 2.0e-6);
+                        eprintln!(
+                            "Skellam case={} mode={mode:?}: ({}, {}) reference=({}, {}) nll={nll} scipy_nll={}",
+                            values[0], fitted.mu1, fitted.mu2, values[1], values[2], values[3]
+                        );
+                    });
+                    fits += 1;
+                }
+            }
+            "mass" => {
+                assert_eq!(values.len(), 5);
+                let law = Skellam::new(values[0], values[1]);
+                let k = values[2] as i64;
+                assert!(
+                    (law.pmf(k) - values[3]).abs() < 2.0e-9 * values[3].abs(),
+                    "{header}: pmf={}", law.pmf(k)
+                );
+                assert!(
+                    (law.logpmf(k) - values[4]).abs() < 2.0e-9 * values[4].abs().max(1.0),
+                    "{header}: logpmf={}", law.logpmf(k)
+                );
+                masses += 1;
+            }
+            _ => panic!("unknown Skellam oracle record: {header}"),
+        }
+    }
+    assert_eq!((fits, masses), (30, 30));
+    eprintln!("Skellam oracle: {fits} fits and {masses} paired mass/log-mass comparisons");
 }
 
 #[test]
