@@ -21,7 +21,7 @@ use fsci_stats::{
 use fsci_stats::{
     Bradford, Cauchy, DoubleGamma, Erlang, ExponNorm, FoldedNormal, GenExtreme, GenGamma,
     GenHalfLogistic, GenNorm, HalfGenNorm, LaplaceAsymmetric, NoncentralChiSquared, NoncentralT,
-    Pearson3, PowerLognorm, SkewNorm,
+    Pearson3, PowerLognorm, SkewNorm, WrapCauchy,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -116,6 +116,282 @@ fn likelihood<D: ContinuousDistribution>(distribution: &D, data: &[f64]) -> f64 
 
 fn discrete_likelihood<D: DiscreteDistribution>(distribution: &D, data: &[i64]) -> f64 {
     -data.iter().map(|&x| distribution.logpmf(x)).sum::<f64>()
+}
+
+#[test]
+fn wrapcauchy_mle_maximizes_likelihood_instead_of_circular_moments() {
+    use std::f64::consts::{PI, TAU};
+
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            let data = [0.0, 0.2, TAU - 0.2];
+            let ratio = 0.1_f64.tan() / 3.0_f64.sqrt();
+            let expected = (1.0 - ratio) / (1.0 + ratio);
+            let fitted = WrapCauchy::try_fit(&data).expect("analytic interior MLE");
+            assert!((fitted.c - expected).abs() < 1.0e-14);
+            let former = WrapCauchy::new(data.iter().map(|x| x.cos()).sum::<f64>() / 3.0);
+            let nll = likelihood(&fitted, &data);
+            assert!(likelihood(&former, &data) - nll > 1.5);
+            for delta in [-0.01, 0.01] {
+                assert!(nll < likelihood(&WrapCauchy::new(fitted.c + delta), &data));
+            }
+            let endpoint = WrapCauchy::try_fit(&[TAU, 0.2, TAU - 0.2])
+                .expect("the upper support endpoint is the same circular origin");
+            assert!((endpoint.c - expected).abs() < 1.0e-14);
+
+            // Fixed location permits a finite concentration MLE for repeated
+            // observations away from zero; zero sample variance is not an error.
+            let data = [0.2; 4];
+            let ratio = 0.1_f64.tan();
+            let expected = (1.0 - ratio) / (1.0 + ratio);
+            let fitted = WrapCauchy::try_fit(&data).expect("constant nonzero sample");
+            assert!((fitted.c - expected).abs() < 1.0e-14);
+            let former = WrapCauchy::new(0.2_f64.cos());
+            assert!(likelihood(&former, &data) - likelihood(&fitted, &data) > 6.0);
+
+            let uniform = WrapCauchy::try_fit(&[PI / 2.0, PI, 1.5 * PI])
+                .expect("attained uniform boundary");
+            assert_eq!(uniform.c, 0.0);
+            assert_eq!(WrapCauchy::try_fit(&[0.0, PI]).unwrap().c, 0.0);
+        });
+    }
+}
+
+#[test]
+fn wrapcauchy_mle_rejects_unattained_maxima_and_invalid_samples() {
+    use std::f64::consts::{PI, TAU};
+
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            for data in [
+                &[0.0, 0.0][..],
+                &[0.0, 0.0, 0.2][..],
+                &[0.0, 0.2][..],
+                &[0.0, PI.next_down()][..],
+                &[0.0, PI.next_up()][..],
+                &[0.0, TAU][..],
+                &[1.0e-100, 2.0e-100][..],
+            ] {
+                assert!(
+                    matches!(WrapCauchy::try_fit(data), Err(FitError::NonConvergent(_))),
+                    "unattained or unrepresentable concentration for {data:?}"
+                );
+            }
+            for value in [-0.1, TAU.next_up(), f64::NAN, f64::INFINITY] {
+                assert!(matches!(
+                    WrapCauchy::try_fit(&[0.2, value]),
+                    Err(FitError::UnsupportedData(_))
+                ));
+            }
+            assert!(matches!(
+                WrapCauchy::try_fit(&[]),
+                Err(FitError::InsufficientData { .. })
+            ));
+        });
+    }
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(2, 2, || {
+            assert!(matches!(
+                WrapCauchy::try_fit(&[0.1, 0.2, 0.3]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+        });
+    });
+}
+
+#[test]
+fn wrapcauchy_probabilities_resolve_concentration_and_tail_limits() {
+    use std::f64::consts::{PI, TAU};
+
+    for c in [0.0, 0.5, 0.99, 1.0 - 1.0e-12, 1.0_f64.next_down()] {
+        let distribution = WrapCauchy::new(c);
+        let ratio = (1.0 - c) / (1.0 + c);
+        let peak = 1.0 / (TAU * ratio);
+        for x in [0.0, TAU] {
+            assert!(distribution.pdf(x).is_finite());
+            assert!((distribution.pdf(x) / peak - 1.0).abs() < 5.0e-15);
+            assert!((distribution.logpdf(x) - peak.ln()).abs() < 2.0e-14);
+        }
+        assert!((distribution.pdf(PI) / (ratio / TAU) - 1.0).abs() < 5.0e-15);
+        assert_eq!(distribution.ppf(0.0), 0.0);
+        assert_eq!(distribution.ppf(0.5), PI);
+        assert_eq!(distribution.ppf(1.0), TAU);
+        assert_eq!(distribution.isf(0.0), TAU);
+        assert_eq!(distribution.isf(0.5), PI);
+        assert_eq!(distribution.isf(1.0), 0.0);
+        for q in [1.0e-100, 1.0e-15, 0.1, 0.25, 0.49, 0.5_f64.next_down()] {
+            let x = distribution.ppf(q);
+            assert!((0.0..PI).contains(&x), "c={c}, q={q}, x={x}");
+            assert!(
+                (distribution.cdf(x) / q - 1.0).abs() < 2.0e-14,
+                "cdf(ppf(q)) for c={c}, q={q}: {}",
+                distribution.cdf(x)
+            );
+            assert!((distribution.logcdf(x) - q.ln()).abs() < 6.0e-14);
+        }
+        let smallest = f64::from_bits(1);
+        let expected_log = smallest.ln() - TAU.ln() - ratio.ln();
+        assert!(distribution.logcdf(smallest).is_finite());
+        assert!((distribution.logcdf(smallest) - expected_log).abs() < 1.0e-12);
+        assert_eq!(distribution.cdf(smallest), smallest / (TAU * ratio));
+        assert_eq!(distribution.cdf(f64::NEG_INFINITY), 0.0);
+        assert_eq!(distribution.sf(f64::INFINITY), 0.0);
+        assert_eq!(distribution.logpdf(-0.1), f64::NEG_INFINITY);
+        assert!(distribution.pdf(f64::NAN).is_nan());
+        assert!(distribution.cdf(f64::NAN).is_nan());
+        assert!(distribution.ppf(f64::NAN).is_nan());
+    }
+
+    let c = 1.0_f64.next_down();
+    let q = 0.5_f64.next_down();
+    let ratio = (1.0 - c) / (1.0 + c);
+    let expected = 2.0 * (ratio / (PI * (0.5 - q)).tan()).atan();
+    assert!((WrapCauchy::new(c).ppf(q) - expected).abs() < 2.0e-15);
+}
+
+#[test]
+fn wrapcauchy_mle_and_probability_functions_match_live_scipy() {
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let available = Command::new(&python)
+        .args(["-c", "import scipy, numpy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(
+            !required,
+            "required SciPy oracle is unavailable through {python}"
+        );
+        eprintln!("SKIP WrapCauchy oracle: SciPy unavailable through {python}");
+        return;
+    }
+    let script = r#"
+import os
+import numpy as np
+import scipy
+from scipy import optimize, stats
+
+print('versions', scipy.__version__, np.__version__)
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+
+def accurate_fit(fun, start, args=(), disp=0):
+    parameters, objective, iterations, calls, warning = optimize.fmin(
+        fun, start, args=args, disp=disp, xtol=1e-12, ftol=1e-10,
+        maxiter=2000, maxfun=8000, full_output=True)
+    assert warning == 0 and np.isfinite(objective), 'oracle optimizer failed'
+    return parameters
+
+for index, c in enumerate([0.2, 0.5, 0.9, 0.99]):
+    for seed in range(3):
+        data = stats.wrapcauchy.rvs(
+            c, size=2000, random_state=np.random.default_rng(20261201 + 3*index + seed))
+        fits = [stats.wrapcauchy.fit(
+            data, start, floc=0.0, fscale=1.0, optimizer=accurate_fit)
+            for start in [0.1, 0.5, 0.9]]
+        fitted = min(fits, key=lambda p: -stats.wrapcauchy.logpdf(data, *p).sum())
+        assert fitted[1:] == (0.0, 1.0)
+        nll = -stats.wrapcauchy.logpdf(data, *fitted).sum()
+        assert np.isfinite(nll)
+        print('fit', 3*index + seed, format(fitted[0], '.17g'), format(nll, '.17g'))
+        print(' '.join(format(x, '.17g') for x in data))
+
+for c in [0.05, 0.5, 0.9, 0.99]:
+    for x in [0.0, np.pi/2, np.pi, 2*np.pi - 0.1, 2*np.pi]:
+        values = [stats.wrapcauchy.pdf(x, c), stats.wrapcauchy.logpdf(x, c),
+                  stats.wrapcauchy.cdf(x, c), stats.wrapcauchy.sf(x, c)]
+        assert np.all(np.isfinite(values))
+        print('prob', c, format(x, '.17g'), *(format(v, '.17g') for v in values))
+    for q in [0.0, 1e-12, 0.1, 0.25, 0.5, 0.75, 0.9, 1 - 1e-12, 1.0]:
+        values = [stats.wrapcauchy.ppf(q, c), stats.wrapcauchy.isf(q, c)]
+        assert np.all(np.isfinite(values))
+        print('quantile', c, format(q, '.17g'), *(format(v, '.17g') for v in values))
+"#;
+    let output = Command::new(&python)
+        .args(["-c", script])
+        .output()
+        .expect("launch WrapCauchy SciPy oracle");
+    assert!(
+        output.status.success(),
+        "WrapCauchy SciPy oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 oracle output");
+    let mut lines = stdout.lines();
+    let versions = lines.next().expect("oracle version header");
+    eprintln!("WrapCauchy oracle {versions}");
+    if required {
+        assert_eq!(versions, "versions 1.17.1 2.4.3");
+    }
+    let mut fits = 0;
+    let mut probabilities = 0;
+    let mut quantiles = 0;
+    while let Some(header) = lines.next() {
+        let mut fields = header.split_whitespace();
+        let kind = fields.next().expect("oracle record type");
+        let values: Vec<f64> = fields.map(|x| x.parse().expect("oracle number")).collect();
+        match kind {
+            "fit" => {
+                assert_eq!(values.len(), 3);
+                let data: Vec<f64> = lines
+                    .next()
+                    .expect("oracle sample")
+                    .split_whitespace()
+                    .map(|x| x.parse().expect("oracle sample value"))
+                    .collect();
+                assert_eq!(data.len(), 2000);
+                let reference = WrapCauchy::new(values[1]);
+                assert!((likelihood(&reference, &data) - values[2]).abs() < 2.0e-6);
+                for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+                    with_stats_runtime_mode(mode, || {
+                        let fitted = WrapCauchy::try_fit(&data).expect("finite sample MLE");
+                        let nll = likelihood(&fitted, &data);
+                        assert!((fitted.c - values[1]).abs() < 2.0e-6);
+                        assert!(nll <= values[2] + 2.0e-6);
+                        eprintln!(
+                            "WrapCauchy case={} mode={mode:?}: c={} scipy_c={} nll={nll} scipy_nll={}",
+                            values[0], fitted.c, values[1], values[2]
+                        );
+                    });
+                    fits += 1;
+                }
+            }
+            "prob" => {
+                assert_eq!(values.len(), 6);
+                let distribution = WrapCauchy::new(values[0]);
+                let x = values[1];
+                for (actual, expected) in [
+                    (distribution.pdf(x), values[2]),
+                    (distribution.logpdf(x), values[3]),
+                    (distribution.cdf(x), values[4]),
+                    (distribution.sf(x), values[5]),
+                ] {
+                    assert!(
+                        (actual - expected).abs() <= 2.0e-11 * expected.abs().max(1.0),
+                        "{header}: got {actual}, expected {expected}"
+                    );
+                    probabilities += 1;
+                }
+            }
+            "quantile" => {
+                assert_eq!(values.len(), 4);
+                let distribution = WrapCauchy::new(values[0]);
+                for (actual, expected) in [
+                    (distribution.ppf(values[1]), values[2]),
+                    (distribution.isf(values[1]), values[3]),
+                ] {
+                    assert!(
+                        (actual - expected).abs() <= 2.0e-12 * expected.abs().max(1.0),
+                        "{header}: got {actual}, expected {expected}"
+                    );
+                    quantiles += 1;
+                }
+            }
+            _ => panic!("unknown WrapCauchy oracle record: {header}"),
+        }
+    }
+    assert_eq!((fits, probabilities, quantiles), (24, 80, 72));
+    eprintln!("WrapCauchy oracle: {fits} fits, {probabilities} probabilities, {quantiles} quantiles");
 }
 
 #[test]

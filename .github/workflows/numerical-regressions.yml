@@ -165,6 +165,7 @@ jobs:
               cargo test --locked -p fsci-stats --lib expnorm_fit -- --nocapture
               cargo test --locked -p fsci-stats --lib discrete_likelihood_fits -- --nocapture
               cargo test --locked -p fsci-stats --lib randint_fitted_extreme_signed_intervals -- --nocapture
+              cargo test --locked -p fsci-stats --lib wrapcauchy -- --nocapture
               cargo test --locked -p fsci-stats --test mle_scipy -- --nocapture
               cargo test --locked -p fsci-stats --test von_mises_concentration -- --nocapture
               ;;

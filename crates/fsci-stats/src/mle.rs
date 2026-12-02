@@ -2535,6 +2535,97 @@ pub(crate) fn von_mises_mle(data: &[f64], on_line: bool) -> Result<crate::VonMis
     Ok(crate::VonMises { kappa, loc })
 }
 
+/// Global concentration MLE for a wrapped Cauchy with location and scale fixed.
+///
+/// With t=(1-c)/(1+c), u=ln(t), and a=ln|tan(x/2)|, the log-density score
+/// with respect to u is tanh(a-u). Its derivative is -sech(a-u)^2, so the
+/// likelihood is concave on u<=0. A bracketed score root is therefore the
+/// global maximum, including the allowed uniform boundary c=0.
+pub(crate) fn wrapcauchy_shape_mle(data: &[f64]) -> Result<f64, FitError> {
+    use std::f64::consts::{LN_2, PI, TAU};
+
+    validate_shape_sample(data, 2, "WrapCauchy")?;
+    if data.iter().any(|&x| !(0.0..=TAU).contains(&x)) {
+        return Err(FitError::UnsupportedData(
+            "WrapCauchy observations must lie in [0, 2*pi]".into(),
+        ));
+    }
+    let log_tangents: Vec<_> = data
+        .iter()
+        .map(|&x| {
+            let angle = if x > PI { TAU - x } else { x };
+            if angle == 0.0 {
+                f64::NEG_INFINITY
+            } else if angle == PI {
+                f64::INFINITY
+            } else if angle < 1.0e-8 {
+                // Halving a subnormal angle can underflow. The relative
+                // correction to tan(angle/2) is below machine precision here.
+                angle.ln() - LN_2
+            } else {
+                let (sine, cosine) = (0.5 * angle).sin_cos();
+                sine.ln() - cosine.ln()
+            }
+        })
+        .collect();
+    let at_origin = log_tangents
+        .iter()
+        .filter(|&&a| a == f64::NEG_INFINITY)
+        .count();
+    if at_origin >= data.len() - at_origin {
+        if at_origin == data.len() - at_origin && log_tangents.iter().all(|a| a.is_infinite()) {
+            // Equal counts at zero and pi make the likelihood constant.
+            return Ok(0.0);
+        }
+        // Handle this structurally: tanh can round to one for observations
+        // near pi, hiding a strictly increasing likelihood behind a zero score.
+        return Err(FitError::NonConvergent(
+            "WrapCauchy likelihood has no maximum with concentration below one".into(),
+        ));
+    }
+
+    let score = |u: f64| {
+        compensated_mean(log_tangents.iter().map(|&a| (a - u).tanh()), data.len())
+    };
+    if score(0.0) >= 0.0 {
+        return Ok(0.0);
+    }
+
+    let largest_shape = 1.0_f64.next_down();
+    let mut lower = ((1.0 - largest_shape) / (1.0 + largest_shape)).ln();
+    let mut upper = 0.0;
+    if score(lower) < 0.0 {
+        return Err(FitError::NonConvergent(
+            "WrapCauchy MLE concentration is too close to one to represent".into(),
+        ));
+    }
+    for _ in 0..128 {
+        let middle = lower + 0.5 * (upper - lower);
+        if middle == lower || middle == upper {
+            break;
+        }
+        let value = score(middle);
+        if value == 0.0 {
+            lower = middle;
+            upper = middle;
+            break;
+        }
+        if value > 0.0 {
+            lower = middle;
+        } else {
+            upper = middle;
+        }
+    }
+    // c=-tanh(u/2) avoids subtracting nearly equal numbers near c=0.
+    let concentration = (-0.5 * (lower + 0.5 * (upper - lower))).tanh();
+    if !(0.0..1.0).contains(&concentration) {
+        return Err(FitError::NonConvergent(
+            "WrapCauchy MLE concentration is outside the representable domain".into(),
+        ));
+    }
+    Ok(concentration)
+}
+
 /// Shape MLE for a standardized skew normal. The score
 /// sum(x * phi(a*x) / Phi(a*x)) decreases strictly when both signs occur.
 /// Solve in a*max|x| coordinates and compare signed score sums in log space,

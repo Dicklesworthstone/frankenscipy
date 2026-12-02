@@ -24437,7 +24437,7 @@ impl ContinuousDistribution for SkewCauchy {
 /// parameterization. The shape parameter `c ∈ [0, 1)` controls
 /// concentration: c=0 is uniform on the circle, c→1 concentrates near 0.
 ///
-///   pdf(x; c) = (1 − c²) / (2π · (1 + c² − 2c·cos(x)))   for x ∈ [0, 2π)
+///   pdf(x; c) = (1 − c²) / (2π · (1 + c² − 2c·cos(x)))   for x ∈ [0, 2π]
 ///   cdf(x; c) = (1/π) · arctan( ((1+c)/(1−c)) · tan(x/2) ) on (0, π);
 ///               1 − cdf(2π − x; c) on (π, 2π)
 ///   mean = π (median by symmetry; circular mean is 0)
@@ -24474,6 +24474,70 @@ impl WrapCauchy {
         assert!((0.0..1.0).contains(&c), "c must be in [0, 1), got {c}");
         Self { c }
     }
+
+    fn concentration_ratio(&self) -> f64 {
+        (1.0 - self.c) / (1.0 + self.c)
+    }
+
+    /// Pi times the lower-half CDF, without subtraction from one.
+    fn lower_tail_angle(&self, x: f64) -> f64 {
+        if x == PI {
+            return std::f64::consts::FRAC_PI_2;
+        }
+        let ratio = self.concentration_ratio();
+        let (sine, cosine) = (0.5 * x).sin_cos();
+        let scaled_sine = if sine == 0.0 && x > 0.0 {
+            // Divide before halving when x is the smallest subnormal.
+            0.5 * (x / ratio)
+        } else {
+            sine / ratio
+        };
+        scaled_sine.atan2(cosine)
+    }
+
+    fn lower_tail_probability(&self, x: f64) -> f64 {
+        let ratio = self.concentration_ratio();
+        if x < 1.0e-10 * ratio {
+            // One division avoids double rounding of subnormal probabilities.
+            // The omitted relative correction is below 1e-20 in this branch.
+            x / ((2.0 * PI) * ratio)
+        } else {
+            self.lower_tail_angle(x) / PI
+        }
+    }
+
+    fn lower_log_probability(&self, x: f64) -> f64 {
+        let ratio = self.concentration_ratio();
+        if x > 0.0 && x < 1.0e-10 * ratio {
+            return x.ln() - (2.0 * PI).ln() - ratio.ln();
+        }
+        let angle = self.lower_tail_angle(x);
+        if angle > 0.0 {
+            angle.ln() - PI.ln()
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    fn lower_quantile(&self, q: f64) -> f64 {
+        if q == 0.5 {
+            return PI;
+        }
+        let ratio = self.concentration_ratio();
+        if self.c == 0.0 || q < 1.0e-10 {
+            // This ordering retains subnormal quantiles whenever representable.
+            return ((2.0 * PI) * ratio) * q;
+        }
+        let (sine, cosine) = if q > 0.25 {
+            // Multiplying q by pi first erases its distance from one half when
+            // c is near one. Evaluate the complementary angle directly.
+            let (sine, cosine) = (PI * (0.5 - q)).sin_cos();
+            (cosine, sine)
+        } else {
+            (PI * q).sin_cos()
+        };
+        2.0 * (ratio * sine).atan2(cosine)
+    }
 }
 
 impl ContinuousDistribution for WrapCauchy {
@@ -24481,36 +24545,129 @@ impl ContinuousDistribution for WrapCauchy {
         true
     }
 
+    fn ppf_isf_is_cheap(&self) -> bool {
+        true
+    }
+
     fn pdf(&self, x: f64) -> f64 {
-        if !(0.0..2.0 * PI).contains(&x) {
+        if x.is_nan() || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
+        if !(0.0..=2.0 * PI).contains(&x) {
             return 0.0;
         }
-        let c = self.c;
-        let denom = 1.0 + c * c - 2.0 * c * x.cos();
-        (1.0 - c * c) / (2.0 * PI * denom)
+        let angle = if x > PI { 2.0 * PI - x } else { x };
+        let (sine, cosine) = (0.5 * angle).sin_cos();
+        let ratio = self.concentration_ratio();
+        // In half-angle form the denominator is a sum of squares, avoiding
+        // cancellation in 1+c*c-2*c*cos(x) at concentrated samples near zero.
+        let denominator = sine.hypot(ratio * cosine);
+        (ratio / denominator) / ((2.0 * PI) * denominator)
+    }
+
+    fn logpdf(&self, x: f64) -> f64 {
+        if x.is_nan() || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
+        if !(0.0..=2.0 * PI).contains(&x) {
+            return f64::NEG_INFINITY;
+        }
+        let angle = if x > PI { 2.0 * PI - x } else { x };
+        let (sine, cosine) = (0.5 * angle).sin_cos();
+        let ratio = self.concentration_ratio();
+        ratio.ln() - (2.0 * PI).ln() - 2.0 * sine.hypot(ratio * cosine).ln()
     }
 
     fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
         if x <= 0.0 {
             return 0.0;
         }
         if x >= 2.0 * PI {
             return 1.0;
         }
-        let c = self.c;
-        let half_x = x / 2.0;
-        // For c=0 the kernel reduces to uniform: F(x) = x/(2π).
-        if c == 0.0 {
+        if self.c == 0.0 {
             return x / (2.0 * PI);
         }
-        // Standard wrapped-Cauchy CDF on the half-circles, joined at π.
-        let ratio = (1.0 + c) / (1.0 - c);
         if x <= PI {
-            (1.0 / PI) * (ratio * half_x.tan()).atan()
+            self.lower_tail_probability(x)
         } else {
-            // Use reflection symmetry around π.
-            let y = 2.0 * PI - x;
-            1.0 - (1.0 / PI) * (ratio * (y / 2.0).tan()).atan()
+            1.0 - self.lower_tail_probability(2.0 * PI - x)
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x >= 2.0 * PI {
+            return 0.0;
+        }
+        if x <= PI {
+            1.0 - self.lower_tail_probability(x)
+        } else {
+            self.lower_tail_probability(2.0 * PI - x)
+        }
+    }
+
+    fn logcdf(&self, x: f64) -> f64 {
+        if x.is_nan() || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x >= 2.0 * PI {
+            return 0.0;
+        }
+        if x <= PI {
+            self.lower_log_probability(x)
+        } else {
+            (-self.sf(x)).ln_1p()
+        }
+    }
+
+    fn logsf(&self, x: f64) -> f64 {
+        if x.is_nan() || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 2.0 * PI {
+            return f64::NEG_INFINITY;
+        }
+        if x <= PI {
+            (-self.cdf(x)).ln_1p()
+        } else {
+            self.lower_log_probability(2.0 * PI - x)
+        }
+    }
+
+    fn ppf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
+        if q <= 0.5 {
+            self.lower_quantile(q)
+        } else {
+            2.0 * PI - self.lower_quantile(1.0 - q)
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if !(0.0..=1.0).contains(&q) || !(0.0..1.0).contains(&self.c) {
+            return f64::NAN;
+        }
+        if q <= 0.5 {
+            2.0 * PI - self.lower_quantile(q)
+        } else {
+            self.lower_quantile(1.0 - q)
         }
     }
 
@@ -24546,23 +24703,13 @@ impl ContinuousDistribution for WrapCauchy {
     fn entropy(&self) -> f64 {
         // h(WrapCauchy(c)) = ln(2π · (1 − c²)) for c ∈ [0, 1). c = 0
         // collapses to the uniform-on-[0, 2π) entropy ln(2π).
-        (2.0 * PI * (1.0 - self.c * self.c)).ln()
+        (2.0 * PI).ln() + (-self.c).ln_1p() + self.c.ln_1p()
     }
 
+    /// Maximum likelihood with location zero and scale one. The uniform
+    /// boundary c=0 is allowed; an unattained maximum at c=1 is an error.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        validate_finite_fit_data(data, 2, "WrapCauchy")?;
-        let upper = 2.0 * PI;
-        let mut cos_sum = 0.0_f64;
-        for &x in data {
-            if !(0.0..upper).contains(&x) {
-                return Err(FitError::UnsupportedData(format!(
-                    "WrapCauchy support is [0, 2π); got {x}"
-                )));
-            }
-            cos_sum += x.cos();
-        }
-        let c = (cos_sum / data.len() as f64).clamp(0.0, 1.0 - f64::EPSILON);
-        Ok(Self { c })
+        mle::wrapcauchy_shape_mle(data).map(|c| Self { c })
     }
 }
 
@@ -106349,8 +106496,10 @@ mod tests {
         ));
 
         let wrapped = WrapCauchy::try_fit(&[0.0, 0.2, 2.0 * PI - 0.2]).expect("WrapCauchy fit");
+        let ratio = 0.1_f64.tan() / 3.0_f64.sqrt();
+        let expected_concentration = (1.0 - ratio) / (1.0 + ratio);
         assert!(
-            wrapped.c > 0.9 && wrapped.c < 1.0,
+            (wrapped.c - expected_concentration).abs() < 1.0e-14,
             "WrapCauchy concentration = {}",
             wrapped.c
         );
