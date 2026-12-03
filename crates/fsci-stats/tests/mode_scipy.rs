@@ -8,10 +8,11 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use fsci_stats::{
-    Arcsine, ContinuousDistribution, CrystalBall, ExponNorm, FoldedNormal, GenLogistic, GenNorm,
-    Gompertz, HalfGenNorm, InverseGaussian, LaplaceAsymmetric, LocationScale, LogGamma, Moyal,
-    Pearson3, PowerLognorm, PowerNorm, Rice, SkewNorm, Trapezoid, TruncExpon, TruncNormal,
-    TruncPareto, TruncWeibullMin,
+    Arcsine, Argus, ContinuousDistribution, CrystalBall, ExponNorm, ExponPow, ExponWeibull,
+    FatigueLife, FoldedCauchy, FoldedNormal, GenLogistic, GenNorm, Gompertz, HalfGenNorm,
+    InverseGaussian, JohnsonSU, Kappa3, LaplaceAsymmetric, LocationScale, LogGamma, Moyal,
+    Pearson3, PowerLognorm, PowerNorm, RecipInvGauss, Rice, SkewCauchy, SkewNorm, Trapezoid,
+    TruncExpon, TruncNormal, TruncPareto, TruncWeibullMin,
 };
 
 struct ModeCase {
@@ -179,6 +180,293 @@ fn numerical_cases() -> Vec<ModeCase> {
     }
     assert_eq!(cases.len(), 51);
     cases
+}
+
+fn additional_mode_cases() -> Vec<ModeCase> {
+    let mut cases = Vec::new();
+    for (a, b) in [
+        (-3.0, 0.7),
+        (-1.0, 2.0),
+        (0.0, 0.2),
+        (1.0, 0.8),
+        (3.0, 0.5),
+        (4.0, 3.0),
+    ] {
+        cases.push(case(
+            "johnsonsu",
+            vec![a, b],
+            JohnsonSU::new(a, b),
+            -20.0,
+            20.0,
+        ));
+    }
+    for c in [0.03, 0.1, 0.5, 1.0, 3.0, 20.0] {
+        cases.push(case(
+            "fatiguelife",
+            vec![c],
+            FatigueLife::new(c),
+            0.0,
+            2.0,
+        ));
+    }
+    for a in [-0.9, -0.5, 0.0, 0.5, 0.9] {
+        cases.push(case(
+            "skewcauchy",
+            vec![a],
+            SkewCauchy::new(a),
+            -4.0,
+            4.0,
+        ));
+    }
+    for mu in [0.1, 0.5, 1.0, 5.0, 20.0] {
+        cases.push(case(
+            "recipinvgauss",
+            vec![mu],
+            RecipInvGauss::new(mu),
+            0.0,
+            2.0 / mu + 2.0,
+        ));
+    }
+    for a in [0.2, 1.0, 2.0, 10.0] {
+        cases.push(case("kappa3", vec![a], Kappa3::new(a), 0.0, 3.0));
+    }
+    for chi in [0.01, 0.1, 0.5, 1.0, 3.0, 10.0] {
+        cases.push(case("argus", vec![chi], Argus::new(chi), 0.0, 1.0));
+    }
+    for b in [0.25, 0.75, 1.0, 1.25, 2.0, 10.0] {
+        cases.push(case("exponpow", vec![b], ExponPow::new(b), 0.0, 2.0));
+    }
+    for (a, c) in [
+        (0.5, 0.5),
+        (0.5, 3.0),
+        (1.0, 1.0),
+        (1.0, 2.0),
+        (2.0, 0.75),
+        (2.0, 1.0),
+        (2.0, 2.0),
+        (0.2, 10.0),
+        (5.0, 0.3),
+        (10.0, 3.0),
+    ] {
+        cases.push(case(
+            "exponweib",
+            vec![a, c],
+            ExponWeibull::new(a, c),
+            0.0,
+            20.0,
+        ));
+    }
+    for c in [0.0, 0.2, 0.5, 0.6, 1.0, 2.0, 10.0] {
+        cases.push(case(
+            "foldcauchy",
+            vec![c],
+            FoldedCauchy::new(c),
+            0.0,
+            c + 3.0,
+        ));
+    }
+    assert_eq!(cases.len(), 55);
+    cases
+}
+
+#[test]
+fn additional_distribution_modes_maximize_their_densities() {
+    // All nine families formerly inherited the unsupported NaN mode default.
+    for c in additional_mode_cases() {
+        assert!(
+            c.mode.is_finite() && (c.lower..=c.upper).contains(&c.mode),
+            "{} {:?}: invalid mode {}",
+            c.name,
+            c.shapes,
+            c.mode
+        );
+        assert!(!c.log_density.is_nan(), "{} {:?}", c.name, c.shapes);
+        assert!(
+            c.log_density >= c.grid_maximum - 2.0e-12,
+            "{} {:?}: mode {} has log density {}, grid found {}",
+            c.name,
+            c.shapes,
+            c.mode,
+            c.log_density,
+            c.grid_maximum
+        );
+    }
+    assert!(Trapezoid::new(0.2, 0.8, 0.0, 1.0).mode().is_nan());
+    assert!(Arcsine.mode().is_nan());
+}
+
+#[test]
+fn additional_modes_satisfy_independent_density_stationarity_equations() {
+    for (a, b) in [(-3.0, 0.7), (-1.0, 2.0), (1.0, 0.8), (3.0, 0.5)] {
+        let x = JohnsonSU::new(a, b).mode();
+        let y = x.asinh();
+        let score = b * (a + b * y) + y.tanh();
+        assert!(score.abs() < 2.0e-13, "johnsonsu({a},{b}): {score}");
+    }
+    for c in [0.03, 0.5, 1.0, 3.0, 20.0] {
+        let x = FatigueLife::new(c).mode();
+        let score = (1.0 - x) * (1.0 + x) - c * c * x * (x + 3.0) / (x + 1.0);
+        assert!(score.abs() < 2.0e-14, "fatiguelife({c}): {score}");
+    }
+    for mu in [0.1, 0.5, 1.0, 5.0, 20.0] {
+        let scaled = mu * RecipInvGauss::new(mu).mode();
+        let score = scaled * scaled + mu * scaled - 1.0;
+        assert!(score.abs() < 2.0e-14, "recipinvgauss({mu}): {score}");
+    }
+    for chi in [0.01, 0.1, 1.0, 3.0, 10.0] {
+        let x = Argus::new(chi).mode();
+        let square = x * x;
+        let score = 1.0 - 2.0 * square + chi * chi * square * (1.0 - square);
+        assert!(score.abs() < 3.0e-13, "argus({chi}): {score}");
+    }
+    for b in [1.01, 1.25, 2.0, 10.0] {
+        let t = ExponPow::new(b).mode().powf(b);
+        let score = b - 1.0 - b * t * t.exp_m1();
+        assert!(score.abs() < 3.0e-13, "exponpow({b}): {score}");
+    }
+    for (a, c) in [(0.5, 3.0), (1.0, 2.0), (2.0, 0.75), (2.0, 2.0), (10.0, 3.0)] {
+        let t = ExponWeibull::new(a, c).mode().powf(c);
+        let score = c - 1.0 - c * t + c * (a - 1.0) * t / t.exp_m1();
+        assert!(score.abs() < 5.0e-13, "exponweib({a},{c}): {score}");
+    }
+    for c in [-10.0, -2.0, -1.0, -0.6, 0.6, 1.0, 2.0, 10.0] {
+        let x = FoldedCauchy::new(c).mode();
+        let left = x - c;
+        let right = x + c;
+        let score = left / (1.0 + left * left).powi(2)
+            + right / (1.0 + right * right).powi(2);
+        assert!(score.abs() < 2.0e-14, "foldcauchy({c}): {score}");
+    }
+}
+
+#[test]
+fn johnson_su_mode_retains_the_tanh_tail_when_shape_products_equal_one() {
+    // With a*b=1 the original score subtracts two values rounded to one.
+    // It falsely vanishes near t=19, although the root is near t=26.4.
+    let a = 2.0_f64.powi(40);
+    let b = 2.0_f64.powi(-40);
+    let mode = JohnsonSU::new(a, b).mode();
+    assert!((mode / -151_214_776_957.738_68 - 1.0).abs() < 2.0e-13);
+    assert_eq!(JohnsonSU::new(-a, b).mode(), -mode);
+
+    // b*b underflows here, but the true mode remains finite.
+    let a = 2.0_f64.powi(1023);
+    let b = 2.0_f64.powi(-1023);
+    let mode = JohnsonSU::new(a, b).mode();
+    assert!(mode.is_finite() && mode < -1.0e306);
+    let t = (-mode).asinh();
+    let log_tail = std::f64::consts::LN_2 - 2.0 * t - (-2.0 * t).exp().ln_1p();
+    assert!((log_tail - (2.0 * b.ln() + t.ln())).abs() < 2.0e-12);
+}
+
+#[test]
+fn exponentiated_weibull_mode_resolves_the_rounded_shape_product_transition() {
+    // The exact products of these binary64 parameters exceed one, although
+    // ordinary multiplication rounds to one. Losing that excess invents a
+    // boundary peak and discards a representable interior mode.
+    for (a, c, expected) in [
+        (0.1, 10.0, 0.019_971_089_339_428_108),
+        (10.0, 0.1, 1.096_921_241_452_532_3e-160),
+    ] {
+        assert_eq!(a * c, 1.0);
+        let distribution = ExponWeibull::new(a, c);
+        assert!((distribution.mode() / expected - 1.0).abs() < 3.0e-13);
+        assert_eq!(distribution.pdf(0.0), 0.0);
+    }
+    let below = ExponWeibull::new(1.5, 2.0 / 3.0);
+    assert_eq!(below.mode(), 0.0);
+    assert_eq!(below.pdf(0.0), f64::INFINITY);
+    let exact = ExponWeibull::new(2.0, 0.5);
+    assert_eq!(exact.mode(), 0.0);
+    assert_eq!(exact.pdf(0.0), 1.0);
+    assert!(
+        (ExponWeibull::new(2.0, 1.0).mode() - std::f64::consts::LN_2).abs() < 2.0e-15
+    );
+}
+
+#[test]
+fn additional_modes_preserve_extreme_shapes_and_boundary_peaks() {
+    for b in [f64::from_bits(1), 1.0e-300, 1.0, f64::MAX] {
+        assert_eq!(JohnsonSU::new(0.0, b).mode(), 0.0);
+    }
+    assert_eq!(JohnsonSU::new(1.0, 1.0e-300).mode(), -1.0e-300);
+    assert!(
+        (JohnsonSU::new(f64::MAX, f64::MAX).mode() + 1.0_f64.sinh()).abs() < 2.0e-15
+    );
+    assert_eq!(JohnsonSU::new(f64::MAX, 1.0).mode(), f64::NEG_INFINITY);
+
+    for c in [f64::from_bits(1), 1.0e-300, 1.0e-100] {
+        assert_eq!(FatigueLife::new(c).mode(), 1.0);
+    }
+    for c in [1.0e10, 1.0e100, 1.0e150] {
+        let scaled = (FatigueLife::new(c).mode() * c) * c;
+        assert!((scaled - 1.0 / 3.0).abs() < 2.0e-15);
+    }
+    assert!(FatigueLife::new(1.0e160).mode() > 0.0);
+    assert_eq!(FatigueLife::new(f64::MAX).mode(), 0.0);
+    assert!((RecipInvGauss::new(1.0e-300).mode() * 1.0e-300 - 1.0).abs() < 2.0e-15);
+    assert!(RecipInvGauss::new(1.0e160).mode() > 0.0);
+    assert_eq!(RecipInvGauss::new(f64::from_bits(1)).mode(), f64::INFINITY);
+    assert_eq!(RecipInvGauss::new(f64::MAX).mode(), 0.0);
+
+    assert_eq!(Argus::new(f64::from_bits(1)).mode(), std::f64::consts::FRAC_1_SQRT_2);
+    assert_eq!(Argus::new(f64::MAX).mode(), 1.0_f64.next_down());
+    assert_eq!(ExponPow::new(f64::MAX).mode(), 1.0);
+    let near_one = ExponPow::new(1.0_f64.next_up()).mode();
+    assert!(near_one > 1.0e-9 && near_one < 1.0e-7);
+    assert!(
+        (ExponWeibull::new(f64::MAX, 1.0).mode() / f64::MAX.ln() - 1.0).abs()
+            < 3.0e-15
+    );
+    assert_eq!(ExponWeibull::new(f64::MAX, f64::MAX).mode(), 1.0);
+
+    for c in [0.0, 0.1, 0.5, 0.577_350_269_189_625_7] {
+        assert_eq!(FoldedCauchy::new(c).mode(), 0.0);
+    }
+    let first_interior = FoldedCauchy::new(0.577_350_269_189_625_8).mode();
+    assert!((first_interior / 1.159_131_928_946_608_7e-8 - 1.0).abs() < 2.0e-14);
+    for c in [1.0e10, 1.0e100, f64::MAX] {
+        assert_eq!(FoldedCauchy::new(c).mode(), c);
+    }
+}
+
+#[test]
+fn additional_modes_transform_and_reject_invalid_public_parameters() {
+    let base = JohnsonSU::new(2.0, 0.5);
+    let expected = 2.5_f64.mul_add(base.mode(), -7.0);
+    assert_eq!(
+        LocationScale::new(base, -7.0, 2.5).unwrap().mode(),
+        expected
+    );
+    let base = FatigueLife::new(3.0);
+    let expected = 1.0e150 * base.mode();
+    assert_eq!(
+        LocationScale::new(base, 0.0, 1.0e150).unwrap().mode(),
+        expected
+    );
+    for invalid in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+        assert!(JohnsonSU { a: 1.0, b: invalid }.mode().is_nan());
+        assert!(FatigueLife { c: invalid }.mode().is_nan());
+        assert!(RecipInvGauss { mu: invalid }.mode().is_nan());
+        assert!(Kappa3 { a: invalid }.mode().is_nan());
+        assert!(Argus { chi: invalid }.mode().is_nan());
+        assert!(ExponPow { b: invalid }.mode().is_nan());
+        assert!(ExponWeibull { a: invalid, c: 1.0 }.mode().is_nan());
+        assert!(ExponWeibull { a: 1.0, c: invalid }.mode().is_nan());
+    }
+    // Negative finite folds are accepted by the existing public constructor
+    // and have the same density as their positive counterparts.
+    for c in [0.0, 0.5, 0.6, 1.0, 10.0, 1.0e100, f64::MAX] {
+        assert_eq!(FoldedCauchy::new(-c).mode(), FoldedCauchy::new(c).mode());
+    }
+    for invalid in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        assert!(FoldedCauchy { c: invalid }.mode().is_nan());
+    }
+    for invalid in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -1.0, 1.0] {
+        assert!(SkewCauchy { a: invalid }.mode().is_nan());
+    }
+    assert!(JohnsonSU { a: f64::NAN, b: 1.0 }.mode().is_nan());
+    assert!(JohnsonSU { a: f64::INFINITY, b: 1.0 }.mode().is_nan());
 }
 
 #[test]
@@ -487,7 +775,19 @@ for line in sys.stdin:
     if lower <= 0 <= upper:
         candidates.append(0.0)
     candidates.append(result.x)
-    oracle_mode = max(candidates, key=logpdf)
+    def candidate_logpdf(x):
+        value = logpdf(x)
+        if np.isnan(value):
+            # SciPy 1.17.1 forms +inf-inf at this endpoint when the two
+            # exponents have opposite signs. For a*c>1 its density limit
+            # is zero, so this boundary cannot beat an interior maximum.
+            # Other oracle NaNs remain errors. A Rust mode of zero still
+            # fails the unmodified expected_logpdf check below.
+            assert name == 'exponweib' and x == 0.0 and shapes[0]*shapes[1] > 1.0, \
+                (name, shapes, x, 'unexpected NaN candidate density')
+            return -np.inf
+        return value
+    oracle_mode = max(candidates, key=candidate_logpdf)
     if name == 'foldnorm' and shapes[0] <= 1.0:
         # This boundary maximum becomes quartically flat at c=1.
         oracle_mode = 0.0
@@ -583,4 +883,9 @@ fn closed_form_modes_match_live_scipy_density_maxima() {
 #[test]
 fn numerical_modes_match_live_scipy_density_maxima() {
     compare_modes_to_live_scipy(numerical_cases(), 51, 6);
+}
+
+#[test]
+fn additional_distribution_modes_match_live_scipy_density_maxima() {
+    compare_modes_to_live_scipy(additional_mode_cases(), 55, 9);
 }

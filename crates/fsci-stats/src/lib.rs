@@ -21092,6 +21092,59 @@ impl JohnsonSU {
 }
 
 impl ContinuousDistribution for JohnsonSU {
+    fn mode(&self) -> f64 {
+        if !self.a.is_finite() || !self.b.is_finite() || self.b <= 0.0 {
+            return f64::NAN;
+        }
+        if self.a == 0.0 {
+            return 0.0;
+        }
+        // In t = |asinh(x)| the density score is
+        // b*(|a|-b*t)-tanh(t), a strictly decreasing function. Work
+        // only up to the largest representable x, returning a signed
+        // infinity if the mathematical mode lies beyond that range.
+        let a = self.a.abs();
+        let b = self.b;
+        let limit = f64::MAX.asinh();
+        let t = if b >= 1.0 {
+            let center = a / b;
+            let upper = center.min(limit);
+            let score = |t: f64| center - t - (t.tanh() / b) / b;
+            if score(upper) > 0.0 {
+                return f64::INFINITY.copysign(-self.a);
+            }
+            distribution_mode_root(0.0, upper, score)
+        } else {
+            let product = a * b;
+            let offset = a.mul_add(b, -1.0);
+            // tanh(2*p)>=p for 0<=p<1/2. This loose bracket
+            // preserves tiny modes without relying on rounded atanh(p)
+            // close to the singular p=1 boundary.
+            let upper = if product < 0.5 {
+                2.0 * product
+            } else {
+                limit
+            };
+            let score = |t: f64| {
+                if t < 1.0 {
+                    product - b * (b * t) - t.tanh()
+                } else if offset == 0.0 {
+                    // At a*b=1 both surviving terms can underflow. Compare
+                    // log(1-tanh(t)) with log(b^2*t) instead.
+                    LN_2 - 2.0 * t - (-2.0 * t).exp().ln_1p() - 2.0 * b.ln() - t.ln()
+                } else {
+                    let tail = (-2.0 * t).exp();
+                    offset + 2.0 * tail / (1.0 + tail) - b * (b * t)
+                }
+            };
+            if score(upper) > 0.0 {
+                return f64::INFINITY.copysign(-self.a);
+            }
+            distribution_mode_root(0.0, upper, score)
+        };
+        t.sinh().copysign(-self.a)
+    }
+
     // ndtri-class ppf (~50ns, break-even ~67-90k): pessimized ~5x@4096; gate parallel@131k.
     fn ppf_isf_par_min(&self) -> usize {
         65536
@@ -22448,6 +22501,27 @@ impl FatigueLife {
 }
 
 impl ContinuousDistribution for FatigueLife {
+    fn mode(&self) -> f64 {
+        if !self.c.is_finite() || self.c <= 0.0 {
+            return f64::NAN;
+        }
+        // The score changes sign exactly once on (0,1):
+        // 1-x^2 = c^2*x*(x+3)/(x+1). For large c, solve in y=c^2*x
+        // so a mode near 1/(3*c^2) is not lost to an absolute tolerance.
+        if self.c <= 1.0 {
+            let square = self.c * self.c;
+            distribution_mode_root(0.0, 1.0, |x| {
+                (1.0 - x) * (1.0 + x) - square * x * (x + 3.0) / (x + 1.0)
+            })
+        } else {
+            let y = distribution_mode_root(0.0, 1.0, |y| {
+                let x = (y / self.c) / self.c;
+                (1.0 - x) * (1.0 + x) - y * (x + 3.0) / (x + 1.0)
+            });
+            (y / self.c) / self.c
+        }
+    }
+
     // ndtri-class ppf (~50ns, break-even ~67-90k): pessimized ~5x@4096; gate parallel@131k.
     fn ppf_isf_par_min(&self) -> usize {
         65536
@@ -24939,6 +25013,15 @@ impl SkewCauchy {
 }
 
 impl ContinuousDistribution for SkewCauchy {
+    fn mode(&self) -> f64 {
+        // Both rescaled Cauchy halves decrease away from their shared peak.
+        if self.a.is_finite() && self.a.abs() < 1.0 {
+            0.0
+        } else {
+            f64::NAN
+        }
+    }
+
     fn cdf_sf_is_cheap(&self) -> bool {
         true
     }
@@ -30899,6 +30982,20 @@ impl RecipInvGauss {
 }
 
 impl ContinuousDistribution for RecipInvGauss {
+    fn mode(&self) -> f64 {
+        if !self.mu.is_finite() || self.mu <= 0.0 {
+            return f64::NAN;
+        }
+        // The positive root of x^2+x=1/mu^2. Rationalization avoids
+        // cancellation for large mu; rescaling avoids squaring 1/mu.
+        if self.mu <= 1.0 {
+            (2.0 / (self.mu.hypot(2.0) + self.mu)) / self.mu
+        } else {
+            let inverse = self.mu.recip();
+            inverse * ((2.0 * inverse) / (1.0_f64.hypot(2.0 * inverse) + 1.0))
+        }
+    }
+
     // erf/ndtr-class cdf (~25-50ns): intermediate cost, pessimized ~3-4x@4096 under the
     // default 2048 gate (break-even ~45-70k). Moderate gate -> parallel only at ~65k+.
     fn cdf_sf_par_min(&self) -> usize {
@@ -33951,6 +34048,15 @@ impl Kappa3 {
 }
 
 impl ContinuousDistribution for Kappa3 {
+    fn mode(&self) -> f64 {
+        // a*(a+x^a)^(-(a+1)/a) decreases strictly for every x>0.
+        if self.a.is_finite() && self.a > 0.0 {
+            0.0
+        } else {
+            f64::NAN
+        }
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -34277,6 +34383,26 @@ fn argus_log_normalizer(chi: f64) -> f64 {
 }
 
 impl ContinuousDistribution for Argus {
+    fn mode(&self) -> f64 {
+        if !self.chi.is_finite() || self.chi <= 0.0 {
+            return f64::NAN;
+        }
+        // With y=x^2 and s=chi^2, the stationary equation is
+        // s*y^2+(2-s)*y-1=0. Use its complementary root when chi>=1.
+        let square = if self.chi < 1.0 {
+            let s = self.chi * self.chi;
+            2.0 / (s.hypot(2.0) + (2.0 - s))
+        } else {
+            let inverse = self.chi.recip();
+            let t = inverse * inverse;
+            let complement = (2.0 * t) / (1.0 + 2.0 * t + 1.0_f64.hypot(2.0 * t));
+            1.0 - complement
+        };
+        // The density is zero at x=1. If rounding reaches that excluded
+        // boundary, retain the nearest representable point inside support.
+        square.sqrt().min(1.0_f64.next_down())
+    }
+
     fn pdf(&self, x: f64) -> f64 {
         self.logpdf(x).exp()
     }
@@ -63193,6 +63319,22 @@ impl ExponPow {
 }
 
 impl ContinuousDistribution for ExponPow {
+    fn mode(&self) -> f64 {
+        if !self.b.is_finite() || self.b <= 0.0 {
+            return f64::NAN;
+        }
+        if self.b <= 1.0 {
+            return 0.0;
+        }
+        // t=x^b gives t*expm1(t)=(b-1)/b. Since expm1(t)>=t,
+        // sqrt(target) bounds the root even just above the b=1 transition.
+        let target = (self.b - 1.0) / self.b;
+        let t = distribution_mode_root(0.0, target.sqrt().next_up(), |t| {
+            target - t * t.exp_m1()
+        });
+        (t.ln() / self.b).exp()
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -63414,6 +63556,66 @@ impl ExponWeibull {
 }
 
 impl ContinuousDistribution for ExponWeibull {
+    fn mode(&self) -> f64 {
+        if !self.a.is_finite() || self.a <= 0.0 || !self.c.is_finite() || self.c <= 0.0 {
+            return f64::NAN;
+        }
+        let excess = self.a.mul_add(self.c, -1.0);
+        if excess <= 0.0 {
+            return 0.0;
+        }
+        // In t=x^c the score divided by c is
+        // 1-1/c-t+(a-1)*R(t), R=t/expm1(t). Since -1/2<R'<0,
+        // this score is strictly decreasing for every positive a.
+        let r_minus_one = |t: f64| {
+            let square = t * t;
+            -0.5 * t
+                + square
+                    * (1.0 / 12.0
+                        - square
+                            * (1.0 / 720.0
+                                - square
+                                    * (1.0 / 30240.0
+                                        - square * (1.0 / 1209600.0 - square / 47900160.0))))
+        };
+        let r = |t: f64| t * (-t).exp() / -(-t).exp_m1();
+        let t = if self.a >= 1.0 {
+            let gap = if excess.is_finite() {
+                (excess / self.c) / self.a
+            } else {
+                1.0
+            };
+            let coefficient = (self.a - 1.0) / self.a;
+            // Divide the score by a so neither shape products nor
+            // exp(t) overflow for very large a.
+            distribution_mode_root(0.0, 2.0 + self.a.ln(), |t| {
+                if t < 0.1 {
+                    gap - t / self.a + coefficient * r_minus_one(t)
+                } else {
+                    (1.0 - t) / self.a - (1.0 / self.c) / self.a + coefficient * r(t)
+                }
+            })
+        } else {
+            let gap = excess / self.c;
+            if gap == 0.0 {
+                // An interior t may lie below the floating-point range
+                // while x=t^(1/c) is representable. Here its first-order
+                // root is exact to much better than a relative f64 ulp.
+                return ((LN_2 + excess.ln() - self.c.ln() - self.a.ln_1p()) / self.c)
+                    .exp();
+            }
+            let upper = (2.0 * gap / (1.0 + self.a)).next_up();
+            distribution_mode_root(0.0, upper, |t| {
+                if t < 0.1 {
+                    gap - t + (self.a - 1.0) * r_minus_one(t)
+                } else {
+                    1.0 - 1.0 / self.c - t + (self.a - 1.0) * r(t)
+                }
+            })
+        };
+        (t.ln() / self.c).exp()
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -63436,11 +63638,11 @@ impl ContinuousDistribution for ExponWeibull {
             return 0.0;
         }
         if x == 0.0 {
-            let ca = self.c * self.a;
-            return if ca < 1.0 {
+            let excess = self.a.mul_add(self.c, -1.0);
+            return if excess < 0.0 {
                 f64::INFINITY
-            } else if ca == 1.0 {
-                self.a * self.c
+            } else if excess == 0.0 {
+                1.0
             } else {
                 0.0
             };
@@ -63686,6 +63888,31 @@ impl FoldedCauchy {
 }
 
 impl ContinuousDistribution for FoldedCauchy {
+    fn mode(&self) -> f64 {
+        if !self.c.is_finite() {
+            return f64::NAN;
+        }
+        // The public constructor and density also accept negative c:
+        // folding Cauchy(c,1) makes the distribution depend only on |c|.
+        let c = self.c.abs();
+        if c <= 1.0 {
+            let square = c * c;
+            // Retain the exact side of the c=1/sqrt(3) transition;
+            // rounded 3*c*c can be one for a strictly interior mode.
+            let excess = square.mul_add(3.0, -1.0) + 3.0 * c.mul_add(c, -square);
+            if excess <= 0.0 {
+                0.0
+            } else {
+                (excess / (1.0 + 2.0 * (c / c.hypot(1.0)))).sqrt()
+            }
+        } else {
+            // x^2=2*c*sqrt(1+c^2)-(1+c^2), scaled before multiplying
+            // so a perfectly representable large mode cannot overflow.
+            let hypotenuse = c.hypot(1.0);
+            hypotenuse * (2.0 * (c / hypotenuse) - 1.0).sqrt()
+        }
+    }
+
     fn cdf_sf_is_cheap(&self) -> bool {
         true
     }
