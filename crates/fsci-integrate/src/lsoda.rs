@@ -693,6 +693,23 @@ impl<'a> Lsoda<'a> {
         self.mxstep = remaining;
     }
 
+    /// Set ODEPACK's method-order ceilings before the first call. Zero selects
+    /// the family maximum; larger requests are capped at the implemented order.
+    pub(crate) fn set_order_limits(&mut self, adams: usize, bdf: usize) {
+        debug_assert!(!self.started);
+        self.mxordn = if adams == 0 {
+            MORD[0]
+        } else {
+            adams.min(MORD[0])
+        };
+        self.mxords = if bdf == 0 { MORD[1] } else { bdf.min(MORD[1]) };
+    }
+
+    /// TCUR (`rwork[12]`): the internal time, which can be beyond an interpolated output.
+    pub(crate) fn tcur(&self) -> f64 {
+        self.tn
+    }
+
     /// NST (`iwork[10]`): accepted steps.
     pub(crate) fn nst(&self) -> usize {
         self.nst

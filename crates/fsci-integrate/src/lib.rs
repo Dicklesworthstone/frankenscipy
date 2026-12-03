@@ -180,6 +180,12 @@ pub struct OdeintOptions<'a> {
     /// Internal steps allowed between consecutive output times. Zero selects
     /// ODEPACK's default of 500 (`mxstep`).
     pub mxstep: usize,
+    /// Maximum Adams order (`mxordn`, default 12). Zero selects 12; values
+    /// above 12 are capped. Lower orders can be useful for nonsmooth models.
+    pub mxordn: usize,
+    /// Maximum BDF order (`mxords`, default 5). Zero selects 5; values above
+    /// 5 are capped. The ceiling also applies after a stiffness-driven switch.
+    pub mxords: usize,
     /// Callable Jacobian in the time-first [`JacFn`] convention. Without one
     /// LSODA estimates derivatives by finite differences. Fixed matrices are
     /// supported by BDF and Radau; LSODA requires a callback.
@@ -199,10 +205,70 @@ impl Default for OdeintOptions<'_> {
             hmax: 0.0,
             tcrit: &[],
             mxstep: 0,
+            mxordn: 12,
+            mxords: 5,
             jac: None,
             bandwidth: None,
         }
     }
+}
+
+/// LSODA diagnostics at each requested output after the initial row.
+///
+/// All vectors have `t.len().saturating_sub(1)` entries. Internal steps can
+/// overshoot an output and supply several rows by interpolation, so counters
+/// and step sizes can repeat. Leading repeated initial times have zero counts,
+/// zero step size, `tcur = tsw = t[0]`, and no method used yet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OdeintDiagnostics {
+    /// Signed size of the last accepted internal step.
+    pub hu: Vec<f64>,
+    /// Internal time reached, not the requested interpolation time.
+    pub tcur: Vec<f64>,
+    /// Time of the last Adams/BDF switch, or the initial time if none.
+    pub tsw: Vec<f64>,
+    /// Cumulative number of accepted internal steps.
+    pub nst: Vec<usize>,
+    /// Cumulative RHS evaluations, including finite-difference Jacobians.
+    pub nfe: Vec<usize>,
+    /// Cumulative Jacobian evaluations (and LU factorizations).
+    pub nje: Vec<usize>,
+    /// Order of the last accepted internal step, or zero before integration.
+    pub nqu: Vec<usize>,
+    /// Method of the last accepted step; `None` before integration.
+    pub mused: Vec<Option<LsodaMethod>>,
+}
+
+impl OdeintDiagnostics {
+    fn record_initial(&mut self, t: f64) {
+        self.hu.push(0.0);
+        self.tcur.push(t);
+        self.tsw.push(t);
+        self.nst.push(0);
+        self.nfe.push(0);
+        self.nje.push(0);
+        self.nqu.push(0);
+        self.mused.push(None);
+    }
+
+    fn record(&mut self, core: &lsoda::Lsoda<'_>) {
+        self.hu.push(core.hu());
+        self.tcur.push(core.tcur());
+        self.tsw.push(core.tsw());
+        self.nst.push(core.nst());
+        self.nfe.push(core.nfe());
+        self.nje.push(core.nje());
+        self.nqu.push(core.nqu());
+        self.mused.push(core.method_used());
+    }
+}
+
+/// Solution rows and the adaptive solver history from [`odeint_full_output`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OdeintFullOutput {
+    /// One state vector for every requested time, including the initial state.
+    pub y: Vec<Vec<f64>>,
+    pub diagnostics: OdeintDiagnostics,
 }
 
 /// Legacy `odeint`-style interface.
@@ -248,6 +314,44 @@ pub fn odeint_with_options<F>(
     y0: &[f64],
     t: &[f64],
     options: &OdeintOptions<'_>,
+) -> Result<Vec<Vec<f64>>, IntegrateValidationError>
+where
+    F: FnMut(&[f64], f64) -> Vec<f64>,
+{
+    odeint_impl(func, y0, t, options, None)
+}
+
+/// Integrate with LSODA's per-output diagnostic history.
+///
+/// This exposes the meaningful successful-run fields of SciPy's
+/// `odeint(..., full_output=True)` dictionary: `hu`, `tcur`, `tsw`, `nst`,
+/// `nfe`, `nje`, `nqu`, and `mused`. The numerical solve and callback sequence
+/// are identical to [`odeint_with_options`]; collecting diagnostics makes no
+/// additional model evaluations. The ordinary entry points allocate no history.
+///
+/// # Errors
+/// The same errors as [`odeint_with_options`]. Failed integrations return an
+/// error, rather than partial rows or uninitialized diagnostic entries.
+pub fn odeint_full_output<F>(
+    func: &mut F,
+    y0: &[f64],
+    t: &[f64],
+    options: &OdeintOptions<'_>,
+) -> Result<OdeintFullOutput, IntegrateValidationError>
+where
+    F: FnMut(&[f64], f64) -> Vec<f64>,
+{
+    let mut diagnostics = OdeintDiagnostics::default();
+    let y = odeint_impl(func, y0, t, options, Some(&mut diagnostics))?;
+    Ok(OdeintFullOutput { y, diagnostics })
+}
+
+fn odeint_impl<F>(
+    func: &mut F,
+    y0: &[f64],
+    t: &[f64],
+    options: &OdeintOptions<'_>,
+    mut diagnostics: Option<&mut OdeintDiagnostics>,
 ) -> Result<Vec<Vec<f64>>, IntegrateValidationError>
 where
     F: FnMut(&[f64], f64) -> Vec<f64>,
@@ -333,6 +437,11 @@ where
     // SciPy copies y0 into every row whose time equals t[0], then calls LSODA for the rest.
     let t0count = t.iter().take_while(|&&ti| ti == t[0]).count();
     let mut rows = vec![y0.to_vec(); t0count];
+    if let Some(history) = diagnostics.as_deref_mut() {
+        for _ in 1..t0count {
+            history.record_initial(t[0]);
+        }
+    }
     if t0count == t.len() {
         return Ok(rows);
     }
@@ -353,6 +462,7 @@ where
             bandwidth: options.bandwidth,
         },
     );
+    core.set_order_limits(options.mxordn, options.mxords);
     // odeint's func(y, t) as ODEPACK's f(t, y).
     let mut rhs = |ti: f64, yi: &[f64]| func(yi, ti);
     let mut y = y0.to_vec();
@@ -397,6 +507,9 @@ where
             while barriers.next_if_eq(&t_reached).is_some() {}
         }
         rows.push(y.clone());
+        if let Some(history) = diagnostics.as_deref_mut() {
+            history.record(&core);
+        }
     }
     Ok(rows)
 }

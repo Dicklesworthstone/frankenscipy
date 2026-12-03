@@ -135,6 +135,9 @@ jobs:
               cargo test --locked -p fsci-conformance --no-default-features --test diff_integrate diff_integrate_tanhsinh -- --nocapture
               ;;
             boundary-value)
+              cargo test --locked -p fsci-integrate --lib odeint -- --nocapture
+              cargo test --locked -p fsci-integrate --test odeint_options -- --nocapture
+              cargo test --locked -p fsci-integrate --test odeint_options_scipy -- --nocapture
               cargo test --locked -p fsci-integrate --lib radau::tests -- --nocapture
               cargo test --locked -p fsci-integrate --test differential_integrate radau_ -- --nocapture
               cargo test --locked -p fsci-integrate --lib try_solve_ivp -- --nocapture

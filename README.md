@@ -217,6 +217,35 @@ fn main() {
 }
 ```
 
+For workflows using `odeint`, the configured interface accepts per-component
+tolerances, step budgets, critical times, Jacobians and bandwidths. Set `mxordn`
+or `mxords` to limit the Adams or BDF order. `odeint_full_output` also returns
+the internal step size and time, cumulative step/RHS/Jacobian counts, method
+order and last method used for every output after the initial row:
+
+```rust
+use fsci_integrate::{odeint_full_output, OdeintOptions};
+
+let output = odeint_full_output(
+    &mut |y, _t| vec![-y[0]],
+    &[1.0],
+    &[0.0, 0.1, 1.0],
+    &OdeintOptions {
+        mxordn: 4,
+        mxords: 2,
+        ..Default::default()
+    },
+).expect("LSODA integration");
+println!("solution: {:?}", output.y);
+println!("RHS evaluations: {:?}", output.diagnostics.nfe);
+println!("method history: {:?}", output.diagnostics.mused);
+```
+
+The diagnostic times (`tcur`) are the solver's internal times, which may pass
+an output time before interpolation. Repeated output times retain the same
+counters. Collecting this history does not evaluate the model again. A failed
+integration returns a typed error, as the ordinary `odeint` interface does.
+
 Carlson elliptic integrals (the entire `RC`/`RF`/`RD`/`RJ`/`RG` family is
 exported as plain scalar functions):
 
