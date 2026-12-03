@@ -22,8 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fsci_conformance::{ArmCounts, CompareLedger};
 use fsci_opt::{
-    FiniteDiffMethod, LeastSquaresJacobian, LeastSquaresMethod, LeastSquaresOptions, LossKind,
-    XScale, least_squares, least_squares_bounded,
+    DiffStep, FiniteDiffMethod, LeastSquaresJacobian, LeastSquaresMethod, LeastSquaresOptions,
+    LossKind, XScale, least_squares, least_squares_bounded,
 };
 use serde::{Deserialize, Serialize};
 
@@ -445,7 +445,7 @@ fn compare_method(method: &str) {
             } else {
                 FiniteDiffMethod::TwoPoint
             },
-            diff_step: case.diff_step,
+            diff_step: case.diff_step.map(DiffStep::Scalar),
             max_nfev: case.max_nfev,
             ..LeastSquaresOptions::default()
         };
@@ -556,5 +556,294 @@ fn compare_method(method: &str) {
     );
     assert_eq!(diffs.len(), cases.len(), "every case must be compared");
     assert!(all_pass, "least_squares({method}) vs scipy failed");
+    ledger.finish(cases.len());
+}
+
+// NIST Statistical Reference Datasets, using the published second starting
+// point and certified residual sum of squares. These benchmark data are fixed;
+// the SciPy solution is computed in the same invocation as the Rust solution.
+// https://www.itl.nist.gov/div898/strd/nls/data/LINKS/DATA/Misra1a.dat
+// https://www.itl.nist.gov/div898/strd/nls/data/LINKS/DATA/MGH09.dat
+// https://www.itl.nist.gov/div898/strd/nls/data/LINKS/DATA/Thurber.dat
+#[derive(Clone, Serialize)]
+struct NistCase {
+    name: &'static str,
+    t: Vec<f64>,
+    y: Vec<f64>,
+    x0: Vec<f64>,
+    certified_rss: f64,
+    method: &'static str,
+    analytic_jac: bool,
+}
+
+fn nist_cases() -> Vec<NistCase> {
+    let problems = [
+        NistCase {
+            name: "Misra1a",
+            t: vec![
+                77.6, 114.9, 141.1, 190.8, 239.9, 289.0, 332.8, 378.4, 434.8, 477.3, 536.8, 593.1,
+                689.1, 760.0,
+            ],
+            y: vec![
+                10.07, 14.73, 17.94, 23.93, 29.61, 35.18, 40.02, 44.82, 50.76, 55.05, 61.01, 66.40,
+                75.47, 81.78,
+            ],
+            x0: vec![250.0, 0.0005],
+            certified_rss: 0.124_551_388_94,
+            method: "trf",
+            analytic_jac: false,
+        },
+        NistCase {
+            name: "MGH09",
+            t: vec![
+                4.0, 2.0, 1.0, 0.5, 0.25, 0.167, 0.125, 0.1, 0.0833, 0.0714, 0.0625,
+            ],
+            y: vec![
+                0.1957, 0.1947, 0.1735, 0.1600, 0.0844, 0.0627, 0.0456, 0.0342, 0.0323, 0.0235,
+                0.0246,
+            ],
+            x0: vec![0.25, 0.39, 0.415, 0.39],
+            certified_rss: 0.000_307_505_603_85,
+            method: "trf",
+            analytic_jac: false,
+        },
+        NistCase {
+            name: "Thurber",
+            t: vec![
+                -3.067, -2.981, -2.921, -2.912, -2.840, -2.797, -2.702, -2.699, -2.633, -2.481,
+                -2.363, -2.322, -1.501, -1.460, -1.274, -1.212, -1.100, -1.046, -0.915, -0.714,
+                -0.566, -0.545, -0.400, -0.309, -0.109, -0.103, 0.010, 0.119, 0.377, 0.790, 0.963,
+                1.006, 1.115, 1.572, 1.841, 2.047, 2.200,
+            ],
+            y: vec![
+                80.574, 84.248, 87.264, 87.195, 89.076, 89.608, 89.868, 90.101, 92.405, 95.854,
+                100.696, 101.060, 401.672, 390.724, 567.534, 635.316, 733.054, 759.087, 894.206,
+                990.785, 1090.109, 1080.914, 1122.643, 1178.351, 1260.531, 1273.514, 1288.339,
+                1327.543, 1353.863, 1414.509, 1425.208, 1421.384, 1442.962, 1464.350, 1468.705,
+                1447.894, 1457.628,
+            ],
+            x0: vec![1300.0, 1500.0, 500.0, 75.0, 1.0, 0.4, 0.05],
+            certified_rss: 5642.708_239_7,
+            method: "trf",
+            analytic_jac: false,
+        },
+    ];
+    let mut cases = Vec::new();
+    for problem in problems {
+        for method in ["trf", "dogbox", "lm"] {
+            for analytic_jac in [false, true] {
+                cases.push(NistCase {
+                    method,
+                    analytic_jac,
+                    ..problem.clone()
+                });
+            }
+        }
+    }
+    cases
+}
+
+fn nist_model(name: &str, p: &[f64], t: f64) -> f64 {
+    match name {
+        "Misra1a" => -p[0] * (-p[1] * t).exp_m1(),
+        "MGH09" => p[0] * (t * t + p[1] * t) / (t * t + p[2] * t + p[3]),
+        "Thurber" => {
+            (p[0] + p[1] * t + p[2] * t * t + p[3] * t * t * t)
+                / (1.0 + p[4] * t + p[5] * t * t + p[6] * t * t * t)
+        }
+        _ => unreachable!("unknown NIST problem"),
+    }
+}
+
+fn nist_jacobian(name: &str, p: &[f64], t: &[f64]) -> Vec<Vec<f64>> {
+    t.iter()
+        .map(|&t| match name {
+            "Misra1a" => vec![-(-p[1] * t).exp_m1(), p[0] * t * (-p[1] * t).exp()],
+            "MGH09" => {
+                let denominator = t * t + p[2] * t + p[3];
+                let y = nist_model(name, p, t);
+                vec![
+                    (t * t + p[1] * t) / denominator,
+                    p[0] * t / denominator,
+                    -y * t / denominator,
+                    -y / denominator,
+                ]
+            }
+            "Thurber" => {
+                let denominator = 1.0 + p[4] * t + p[5] * t * t + p[6] * t * t * t;
+                let y = nist_model(name, p, t);
+                vec![
+                    1.0 / denominator,
+                    t / denominator,
+                    t * t / denominator,
+                    t * t * t / denominator,
+                    -y * t / denominator,
+                    -y * t * t / denominator,
+                    -y * t * t * t / denominator,
+                ]
+            }
+            _ => unreachable!("unknown NIST problem"),
+        })
+        .collect()
+}
+
+#[test]
+fn diff_opt_least_squares_nist() {
+    #[derive(Deserialize)]
+    struct Reference {
+        x: Vec<f64>,
+        cost: f64,
+        status: i32,
+        active_mask: Vec<i8>,
+    }
+    let script = r#"
+import json, os, sys
+import numpy as np
+import scipy
+from scipy.optimize import least_squares
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+print(f'NIST oracle: scipy={scipy.__version__} numpy={np.__version__}', file=sys.stderr)
+out = []
+for case in json.load(sys.stdin):
+    t, y = np.array(case['t']), np.array(case['y'])
+    name = case['name']
+    if name == 'Misra1a':
+        model = lambda p: -p[0]*np.expm1(-p[1]*t)
+        jac = lambda p: np.column_stack((-np.expm1(-p[1]*t), p[0]*t*np.exp(-p[1]*t)))
+    elif name == 'MGH09':
+        model = lambda p: p[0]*(t*t+p[1]*t)/(t*t+p[2]*t+p[3])
+        def jac(p):
+            den = t*t+p[2]*t+p[3]
+            value = model(p)
+            return np.column_stack(((t*t+p[1]*t)/den, p[0]*t/den, -value*t/den, -value/den))
+    else:
+        model = lambda p: (p[0]+p[1]*t+p[2]*t*t+p[3]*t*t*t)/(1+p[4]*t+p[5]*t*t+p[6]*t*t*t)
+        def jac(p):
+            den = 1+p[4]*t+p[5]*t*t+p[6]*t*t*t
+            value = model(p)
+            return np.column_stack((1/den, t/den, t*t/den, t*t*t/den,
+                                    -value*t/den, -value*t*t/den, -value*t*t*t/den))
+    result = least_squares(lambda p: model(p)-y, case['x0'], method=case['method'],
+                           jac=jac if case['analytic_jac'] else '3-point',
+                           x_scale='jac', ftol=1e-13, xtol=1e-13, gtol=1e-13, max_nfev=3000)
+    assert result.success, (name, case['method'], result.message)
+    assert abs(2*result.cost-case['certified_rss']) <= 1e-8*case['certified_rss']
+    out.append(dict(x=result.x.tolist(), cost=float(result.cost), status=int(result.status),
+                    active_mask=result.active_mask.tolist()))
+print(json.dumps(out, allow_nan=False))
+"#;
+    let cases = nist_cases();
+    let mut child = match fsci_conformance::scipy_oracle_command()
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            assert!(
+                std::env::var(REQUIRE_SCIPY_ENV).is_err(),
+                "NIST oracle could not start: {error}"
+            );
+            eprintln!("SKIP NIST oracle: {error}");
+            return;
+        }
+    };
+    let input = serde_json::to_vec(&cases).expect("serialize NIST cases");
+    child
+        .stdin
+        .take()
+        .expect("NIST oracle stdin")
+        .write_all(&input)
+        .expect("write NIST oracle input");
+    let output = child.wait_with_output().expect("wait for NIST oracle");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        // An installed oracle that fails a fit must fail the test. Only a
+        // missing optional SciPy installation permits skipping this suite.
+        let missing = stderr.contains("ModuleNotFoundError");
+        assert!(
+            std::env::var(REQUIRE_SCIPY_ENV).is_err() && missing,
+            "NIST oracle failed: {stderr}"
+        );
+        eprintln!("SKIP NIST oracle: {stderr}");
+        return;
+    }
+    eprint!("{stderr}");
+    let reference: Vec<Reference> =
+        serde_json::from_slice(&output.stdout).expect("parse NIST oracle results");
+    assert_eq!(
+        reference.len(),
+        cases.len(),
+        "every NIST case needs an oracle result"
+    );
+    let mut ledger = CompareLedger::new("least_squares_nist", &["fit"]);
+    for (case, expected) in cases.iter().zip(reference) {
+        let id = format!(
+            "{}/{}/analytic={}",
+            case.name, case.method, case.analytic_jac
+        );
+        let jac = case.analytic_jac.then(|| {
+            let name = case.name;
+            let t = case.t.clone();
+            LeastSquaresJacobian::new(move |p| nist_jacobian(name, p, &t))
+        });
+        let actual = least_squares(
+            |p| {
+                case.t
+                    .iter()
+                    .zip(&case.y)
+                    .map(|(&t, &y)| nist_model(case.name, p, t) - y)
+                    .collect()
+            },
+            &case.x0,
+            LeastSquaresOptions {
+                method: Some(match case.method {
+                    "trf" => LeastSquaresMethod::Trf,
+                    "dogbox" => LeastSquaresMethod::Dogbox,
+                    _ => LeastSquaresMethod::Lm,
+                }),
+                jac,
+                diff_method: FiniteDiffMethod::ThreePoint,
+                x_scale: Some(XScale::Jac),
+                ftol: 1e-13,
+                xtol: 1e-13,
+                gtol: 1e-13,
+                max_nfev: Some(3000),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let (oracle_x, actual_x) = ledger
+            .slices(
+                "fit",
+                &id,
+                Some(expected.x.as_slice()),
+                Some(actual.x.as_slice()),
+            )
+            .expect("finite NIST parameter vectors with matching dimensions");
+        let parameter_error = oracle_x
+            .iter()
+            .zip(actual_x)
+            .map(|(oracle, actual)| (actual - oracle).abs() / oracle.abs().max(1e-6))
+            .fold(0.0_f64, f64::max);
+        let cost_error = (actual.cost - expected.cost).abs() / expected.cost;
+        let certificate_error = (2.0 * actual.cost - case.certified_rss).abs() / case.certified_rss;
+        let passed = actual.success
+            && (1..=4).contains(&actual.status)
+            && actual.active_mask == expected.active_mask
+            && parameter_error <= X_REL_TOL
+            && cost_error <= COST_REL_TOL
+            && certificate_error <= COST_REL_TOL;
+        println!(
+            "{id}: status={}/{}, x_rel={parameter_error:e}, cost_rel={cost_error:e}, certified_rss_rel={certificate_error:e}",
+            actual.status, expected.status
+        );
+        ledger.compared("fit", &id, passed);
+    }
+    assert_eq!(cases.len(), 18);
     ledger.finish(cases.len());
 }

@@ -4,15 +4,221 @@
 //! Every generated case must be compared. Set FSCI_REQUIRE_SCIPY_ORACLE=1 to
 //! require the repository's pinned SciPy 1.17.1 / NumPy 2.4.3 installation.
 
+use std::num::NonZeroUsize;
 use std::process::Command;
 
 use fsci_opt::{
-    FiniteDiffMethod, JacobianSparsity, LeastSquaresJacobian, LeastSquaresLoss, LeastSquaresMethod,
-    LeastSquaresOptions, LossKind, OptError, TrustRegionLsmrOptions, TrustRegionSolver, XScale,
-    least_squares, least_squares_bounded,
+    DiffStep, FiniteDiffMethod, JacobianSparsity, LeastSquaresJacobian, LeastSquaresLoss,
+    LeastSquaresMethod, LeastSquaresOptions, LossKind, OptError, TrustRegionLsmrOptions,
+    TrustRegionSolver, XScale, least_squares, least_squares_bounded,
 };
 use fsci_sparse::{CsrMatrix, DenseLinearOperator, Shape2D};
 use serde::{Deserialize, Serialize};
+
+#[test]
+fn signed_per_parameter_differences_match_scipy() {
+    #[derive(Debug, Serialize)]
+    struct DifferenceCase {
+        method: &'static str,
+        scheme: &'static str,
+        bounded: bool,
+        sparse: bool,
+        workers: usize,
+        step: Vec<f64>,
+        scalar: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct DifferenceReference {
+        x: Vec<f64>,
+        jac: Vec<Vec<f64>>,
+        nfev: usize,
+        njev: Option<usize>,
+    }
+
+    #[derive(Deserialize)]
+    struct DifferenceOracle {
+        scipy: String,
+        numpy: String,
+        rows: Vec<DifferenceReference>,
+    }
+
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let available = Command::new(&python)
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .args(["-c", "import scipy; import numpy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(!required, "required SciPy oracle unavailable via {python}");
+        eprintln!("SKIP signed per-parameter differences: missing SciPy; compared cases = 0");
+        return;
+    }
+
+    let mut cases = Vec::new();
+    for method in ["lm", "trf", "dogbox"] {
+        for scheme in ["2-point", "3-point"] {
+            for bounded in [false, true] {
+                for sparse in [false, true] {
+                    if method == "lm" && (bounded || sparse) {
+                        continue;
+                    }
+                    for workers in [1, 3] {
+                        for scalar in [false, true] {
+                            cases.push(DifferenceCase {
+                                method,
+                                scheme,
+                                bounded,
+                                sparse,
+                                workers,
+                                // The third column requests an automatic step;
+                                // the fourth explicitly requests a sub-ULP one.
+                                step: if scalar {
+                                    vec![-0.125]
+                                } else {
+                                    vec![-0.1, -0.2, 0.0, -1e-300]
+                                },
+                                scalar,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases.len(), 72);
+    let script = r#"
+import json, sys
+import numpy as np
+import scipy
+from scipy.optimize import least_squares
+from scipy.sparse import csr_matrix
+
+def residuals(x):
+    p = x*x + x*x*x
+    return np.array([p[0], p[1], p[2], p[3], p[0]+p[1], p[2]+p[3]])
+
+pattern = csr_matrix([[1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1],
+                      [1,1,0,0], [0,0,1,1]])
+rows = []
+for case in json.loads(sys.argv[1]):
+    step = case['step'][0] if case['scalar'] else np.array(case['step'])
+    bounds = ([2., -3.1, -1., .4], [5., -3., 1., .6]) if case['bounded'] else (-np.inf, np.inf)
+    result = least_squares(residuals, [2., -3., 0., .5], method=case['method'],
+                           jac=case['scheme'], diff_step=step, bounds=bounds,
+                           jac_sparsity=pattern if case['sparse'] else None,
+                           gtol=1e12, max_nfev=1)
+    jac = result.jac.toarray() if hasattr(result.jac, 'toarray') else result.jac
+    rows.append(dict(x=result.x.tolist(), jac=jac.tolist(),
+                     nfev=int(result.nfev),
+                     njev=None if result.njev is None else int(result.njev)))
+print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows), allow_nan=False))
+"#;
+    let output = Command::new(&python)
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .args(["-c", script, &serde_json::to_string(&cases).unwrap()])
+        .output()
+        .expect("launch SciPy signed-step oracle");
+    assert!(
+        output.status.success(),
+        "SciPy signed-step oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle: DifferenceOracle =
+        serde_json::from_slice(&output.stdout).expect("SciPy result JSON");
+    if required {
+        assert_eq!((&*oracle.scipy, &*oracle.numpy), ("1.17.1", "2.4.3"));
+    }
+    assert_eq!(oracle.rows.len(), cases.len());
+    let pattern = JacobianSparsity::from_rows(
+        vec![vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![2, 3]],
+        4,
+    )
+    .unwrap();
+    assert_eq!(
+        pattern.color_count(),
+        2,
+        "the sparse cases must exercise parallel groups"
+    );
+    let mut compared = 0;
+    for (case, reference) in cases.iter().zip(&oracle.rows) {
+        let method = match case.method {
+            "lm" => LeastSquaresMethod::Lm,
+            "trf" => LeastSquaresMethod::Trf,
+            "dogbox" => LeastSquaresMethod::Dogbox,
+            _ => unreachable!(),
+        };
+        let options = LeastSquaresOptions {
+            method: Some(method),
+            diff_method: if case.scheme == "2-point" {
+                FiniteDiffMethod::TwoPoint
+            } else {
+                FiniteDiffMethod::ThreePoint
+            },
+            diff_step: Some(if case.scalar {
+                DiffStep::Scalar(case.step[0])
+            } else {
+                DiffStep::Values(case.step.clone())
+            }),
+            workers: NonZeroUsize::new(case.workers),
+            jac_sparsity: case.sparse.then(|| pattern.clone()),
+            // Observe the initial Jacobian for every method, including LM,
+            // which can otherwise take a trial even with max_nfev=1.
+            gtol: 1e12,
+            max_nfev: Some(1),
+            ..Default::default()
+        };
+        let residuals = |x: &[f64]| {
+            let p: Vec<f64> = x.iter().map(|x| x * x + x * x * x).collect();
+            vec![p[0], p[1], p[2], p[3], p[0] + p[1], p[2] + p[3]]
+        };
+        let initial = [2.0, -3.0, 0.0, 0.5];
+        let result = if case.bounded {
+            least_squares_bounded(
+                residuals,
+                &initial,
+                &[2.0, -3.1, -1.0, 0.4],
+                &[5.0, -3.0, 1.0, 0.6],
+                options,
+            )
+        } else {
+            least_squares(residuals, &initial, options)
+        }
+        .unwrap_or_else(|error| panic!("{case:?}: {error}"));
+        assert_eq!(result.x, reference.x, "{case:?}");
+        assert_eq!(result.nfev, reference.nfev, "{case:?}");
+        // SciPy's LM backend does not report njev for numerical Jacobians.
+        if let Some(njev) = reference.njev {
+            assert_eq!(result.njev, njev, "{case:?}");
+        }
+        assert_eq!(result.jac.is_sparse(), case.sparse, "{case:?}");
+        let jac = result.jac.to_dense().unwrap();
+        assert_eq!(jac.len(), 6);
+        assert_eq!(reference.jac.len(), jac.len());
+        for (row, expected) in jac.iter().zip(&reference.jac) {
+            assert_eq!(row.len(), 4);
+            assert_eq!(expected.len(), row.len());
+            for (&actual, &expected) in row.iter().zip(expected) {
+                assert!(
+                    actual.is_finite()
+                        && (actual - expected).abs() <= 1e-11 * expected.abs().max(1.0),
+                    "{case:?}: Jacobian {actual:e} != SciPy {expected:e}"
+                );
+            }
+        }
+        compared += 1;
+    }
+    assert_eq!(compared, cases.len());
+    eprintln!(
+        "signed per-parameter differences: compared {compared}/{} cases (SciPy {}, NumPy {})",
+        cases.len(),
+        oracle.scipy,
+        oracle.numpy,
+    );
+}
 
 #[test]
 fn bounded_least_squares_descent_preserves_large_residual_units() {

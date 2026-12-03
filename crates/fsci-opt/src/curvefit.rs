@@ -52,6 +52,53 @@ pub enum LeastSquaresMethod {
     Lm,
 }
 
+/// Relative steps for numerical least-squares Jacobians.
+///
+/// A requested step is `relative * sign(x_j) * |x_j|`, with `sign(0) = 1`.
+/// Two-point and complex-step differences retain its sign; three-point
+/// differences use its magnitude. Bounds can reverse or shorten real steps.
+/// Zero entries and requests too small to move the floating-point coordinate
+/// use the automatic step for that coordinate, as in SciPy.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiffStep {
+    /// Broadcast one finite relative step to every parameter.
+    Scalar(f64),
+    /// One finite relative step per parameter, in parameter order.
+    Values(Vec<f64>),
+}
+
+impl DiffStep {
+    fn validate(&self, parameters: usize) -> Result<(), OptError> {
+        let finite = match self {
+            Self::Scalar(value) => value.is_finite(),
+            Self::Values(values) => {
+                if values.len() != parameters {
+                    return Err(OptError::InvalidArgument {
+                        detail: format!(
+                            "diff_step must have one entry per parameter (expected {parameters}, got {})",
+                            values.len()
+                        ),
+                    });
+                }
+                values.iter().all(|value| value.is_finite())
+            }
+        };
+        if !finite {
+            return Err(OptError::InvalidArgument {
+                detail: String::from("diff_step entries must be finite"),
+            });
+        }
+        Ok(())
+    }
+
+    fn for_parameter(&self, column: usize) -> f64 {
+        match self {
+            Self::Scalar(value) => *value,
+            Self::Values(values) => values[column],
+        }
+    }
+}
+
 /// SciPy's `least_squares` termination messages by status.
 fn termination_message(status: i32) -> &'static str {
     match status {
@@ -320,7 +367,7 @@ impl LeastSquaresJacobian {
     /// differentiation, including at an active bound. The complex evaluations
     /// count towards Jacobian work and leave the residual budget untouched.
     /// See [`approx_derivative_complex_step`] for step selection.
-    pub fn complex_step<F>(model: F, rel_step: Option<f64>) -> Self
+    pub fn complex_step<F>(model: F, rel_step: Option<DiffStep>) -> Self
     where
         F: Fn(&[(f64, f64)]) -> Vec<(f64, f64)> + Send + Sync + 'static,
     {
@@ -329,14 +376,13 @@ impl LeastSquaresJacobian {
 
     /// Complex-step Jacobian of a fallible model. The analytic-continuation
     /// requirements and step selection match [`Self::complex_step`].
-    pub fn try_complex_step<F>(model: F, rel_step: Option<f64>) -> Self
+    pub fn try_complex_step<F>(model: F, rel_step: Option<DiffStep>) -> Self
     where
         F: Fn(&[(f64, f64)]) -> Result<Vec<(f64, f64)>, OptError> + Send + Sync + 'static,
     {
         Self {
             callback: Arc::new(move |x| {
-                try_approx_derivative_complex_step(&model, x, rel_step)
-                    .map(LeastSquaresMatrix::Dense)
+                complex_step_jacobian(&model, x, rel_step.as_ref()).map(LeastSquaresMatrix::Dense)
             }),
             matrix_free: false,
         }
@@ -570,12 +616,14 @@ pub struct LeastSquaresOptions {
     /// containing only two representable points uses their secant. Applies to
     /// `Trf`, `Dogbox`, and `Lm`.
     pub diff_method: FiniteDiffMethod,
-    /// Relative finite-difference step for all methods. `None` selects SciPy's
-    /// `ε^(1/2)` (two-point) or `ε^(1/3)` (three-point), scaled by `max(1, |x|)`.
-    /// An explicit step is scaled by `|x|`; a zero coordinate or an unrepresentable
-    /// requested displacement uses the automatic step. Derivatives use the actual
-    /// rounded displacement, not the requested one.
-    pub diff_step: Option<f64>,
+    /// Relative finite-difference steps for all methods, either a broadcast
+    /// scalar or one value per parameter. `None` selects SciPy's `ε^(1/2)`
+    /// (two-point) or `ε^(1/3)` (three-point), scaled by `max(1, |x|)`.
+    /// Signed entries control the two-point direction; three-point differences
+    /// ignore the sign. A zero coordinate, zero step or unrepresentable requested
+    /// displacement uses the automatic step. Derivatives use the actual rounded
+    /// displacement. Invalid lengths and nonfinite entries fail before callbacks.
+    pub diff_step: Option<DiffStep>,
     /// Maximum concurrent residual evaluations for each numerical Jacobian. Set
     /// this to one to run all differences on the caller's thread. Larger limits
     /// split independent columns (or sparse color groups) across scoped threads.
@@ -633,8 +681,6 @@ impl Default for LeastSquaresOptions {
         }
     }
 }
-
-const SQRT_EPS: f64 = 1.490_116_119_384_765_6e-8;
 
 /// Result from `curve_fit`.
 #[derive(Debug, Clone, PartialEq)]
@@ -1254,7 +1300,6 @@ where
             detail: String::from("method 'lm' does not support jac_sparsity"),
         });
     }
-    let diff_step = options.diff_step.unwrap_or(SQRT_EPS);
     if n == 0 {
         return Err(OptError::InvalidArgument {
             detail: String::from("x0 must have at least one element"),
@@ -1265,10 +1310,8 @@ where
             detail: String::from("x0 must not contain NaN or Inf"),
         });
     }
-    if !diff_step.is_finite() || diff_step <= 0.0 {
-        return Err(OptError::InvalidArgument {
-            detail: String::from("diff_step must be finite and > 0"),
-        });
+    if let Some(step) = &options.diff_step {
+        step.validate(n)?;
     }
     for (name, tolerance) in [
         ("gtol", options.gtol),
@@ -1557,13 +1600,14 @@ fn fd_step_scipy(value: f64, method: FiniteDiffMethod, rel_step: Option<f64>) ->
 /// real inputs. Columns cost one model evaluation each.
 ///
 /// As for SciPy's `approx_derivative(method='cs')`, the default step magnitude
-/// is `sqrt(eps) * max(1, |x_j|)`. A supplied positive relative step scales
-/// with `|x_j|` and falls back to the default when adding it would leave the
-/// real coordinate unchanged. The real coordinate itself is never perturbed.
+/// is `sqrt(eps) * max(1, |x_j|)`. A supplied signed relative step, either
+/// scalar or per parameter, scales with `sign(x_j) * |x_j|` and falls back
+/// to the default when adding it would leave the real coordinate unchanged.
+/// The real coordinate itself is never perturbed.
 pub fn approx_derivative_complex_step<F>(
     model: F,
     x: &[f64],
-    rel_step: Option<f64>,
+    rel_step: Option<DiffStep>,
 ) -> Result<Vec<Vec<f64>>, OptError>
 where
     F: Fn(&[(f64, f64)]) -> Vec<(f64, f64)>,
@@ -1576,17 +1620,29 @@ where
 pub fn try_approx_derivative_complex_step<F>(
     model: F,
     x: &[f64],
-    rel_step: Option<f64>,
+    rel_step: Option<DiffStep>,
 ) -> Result<Vec<Vec<f64>>, OptError>
 where
     F: Fn(&[(f64, f64)]) -> Result<Vec<(f64, f64)>, OptError>,
 {
-    if x.is_empty() || rel_step.is_some_and(|step| !step.is_finite() || step <= 0.0) {
+    complex_step_jacobian(&model, x, rel_step.as_ref())
+}
+
+fn complex_step_jacobian<F>(
+    model: &F,
+    x: &[f64],
+    rel_step: Option<&DiffStep>,
+) -> Result<Vec<Vec<f64>>, OptError>
+where
+    F: Fn(&[(f64, f64)]) -> Result<Vec<(f64, f64)>, OptError>,
+{
+    if x.is_empty() {
         return Err(OptError::InvalidArgument {
-            detail: String::from(
-                "complex-step differentiation requires parameters and a finite positive relative step",
-            ),
+            detail: String::from("complex-step differentiation requires at least one parameter"),
         });
+    }
+    if let Some(step) = rel_step {
+        step.validate(x.len())?;
     }
     if x.iter().any(|value| !value.is_finite()) {
         return Err(OptError::NonFiniteInput {
@@ -1596,7 +1652,11 @@ where
     let mut point: Vec<_> = x.iter().map(|&value| (value, 0.0)).collect();
     let mut jacobian = Vec::new();
     for (column, &value) in x.iter().enumerate() {
-        let h = fd_step_scipy(value, FiniteDiffMethod::TwoPoint, rel_step);
+        let h = fd_step_scipy(
+            value,
+            FiniteDiffMethod::TwoPoint,
+            rel_step.map(|step| step.for_parameter(column)),
+        );
         if !h.is_finite() {
             return Err(OptError::InvalidArgument {
                 detail: format!("complex-step perturbation overflows at parameter {column}"),
@@ -1641,14 +1701,17 @@ fn fd_points_scipy(
     lb: &[f64],
     ub: &[f64],
     method: FiniteDiffMethod,
-    rel_step: Option<f64>,
+    rel_step: Option<&DiffStep>,
 ) -> Result<Vec<FiniteDifferenceStencil>, OptError> {
+    if let Some(step) = rel_step {
+        step.validate(x.len())?;
+    }
     let mut points = Vec::with_capacity(x.len());
     for i in 0..x.len() {
         // Even an unbounded problem can only sample finite coordinates.
         let lower_bound = lb[i].max(-f64::MAX);
         let upper_bound = ub[i].min(f64::MAX);
-        let mut h = fd_step_scipy(x[i], method, rel_step);
+        let mut h = fd_step_scipy(x[i], method, rel_step.map(|step| step.for_parameter(i)));
         if !h.is_finite() {
             h = fd_step_scipy(x[i], method, None);
         }
@@ -1816,7 +1879,7 @@ fn fd_jacobian_scipy<F, R>(
     lb: &[f64],
     ub: &[f64],
     method: FiniteDiffMethod,
-    rel_step: Option<f64>,
+    rel_step: Option<&DiffStep>,
     workers: usize,
 ) -> Result<Vec<Vec<f64>>, OptError>
 where
@@ -1869,7 +1932,7 @@ fn fd_jacobian_grouped<F, R>(
     lb: &[f64],
     ub: &[f64],
     method: FiniteDiffMethod,
-    rel_step: Option<f64>,
+    rel_step: Option<&DiffStep>,
     sparsity: &JacobianSparsity,
     workers: usize,
 ) -> Result<LeastSquaresMatrix, OptError>
@@ -1976,7 +2039,7 @@ where
             &vec![f64::NEG_INFINITY; x.len()],
             &vec![f64::INFINITY; x.len()],
             options.diff_method,
-            options.diff_step,
+            options.diff_step.as_ref(),
             options.workers.map_or(1, NonZeroUsize::get),
         )?;
     } else {
@@ -1984,7 +2047,7 @@ where
             residuals,
             x,
             residual,
-            options.diff_step,
+            options.diff_step.as_ref(),
             options.workers,
             jac,
             x_perturbed,
@@ -2126,12 +2189,8 @@ where
         Some(XScale::Jac) => XScale::Jac,
         None => XScale::Fixed(vec![1.0; n]),
     };
-    if let Some(r) = options.diff_step
-        && !(r.is_finite() && r > 0.0)
-    {
-        return Err(OptError::InvalidArgument {
-            detail: String::from("diff_step must be finite and > 0"),
-        });
+    if let Some(step) = &options.diff_step {
+        step.validate(n)?;
     }
     if let TrustRegionSolver::Lsmr(lsmr) = options.tr_solver
         && !lsmr.validate()
@@ -2185,7 +2244,7 @@ where
                 &lb,
                 &ub,
                 options.diff_method,
-                options.diff_step,
+                options.diff_step.as_ref(),
                 pattern,
                 options.workers.map_or(1, NonZeroUsize::get),
             )
@@ -2197,7 +2256,7 @@ where
                 &lb,
                 &ub,
                 options.diff_method,
-                options.diff_step,
+                options.diff_step.as_ref(),
                 options.workers.map_or(1, NonZeroUsize::get),
             )
             .map(LeastSquaresMatrix::Dense)
@@ -3142,10 +3201,22 @@ fn check_jacobian_residual_shape(residual: &[f64], expected: usize) -> Result<()
 /// Unbounded two-point stencils for LM, including their representable displacement.
 /// Compute them before any worker calls the model so a nonfinite point cannot be
 /// mistaken for a zero derivative when the model ignores that coordinate.
-fn lm_difference_points(x: &[f64], rel_step: Option<f64>) -> Result<Vec<(f64, f64)>, OptError> {
+fn lm_difference_points(
+    x: &[f64],
+    rel_step: Option<&DiffStep>,
+) -> Result<Vec<(f64, f64)>, OptError> {
+    if let Some(step) = rel_step {
+        step.validate(x.len())?;
+    }
     x.iter()
-        .map(|&value| {
-            let point = value + fd_step_scipy(value, FiniteDiffMethod::TwoPoint, rel_step);
+        .enumerate()
+        .map(|(column, &value)| {
+            let point = value
+                + fd_step_scipy(
+                    value,
+                    FiniteDiffMethod::TwoPoint,
+                    rel_step.map(|step| step.for_parameter(column)),
+                );
             let displacement = point - value;
             if !point.is_finite() || !displacement.is_finite() || displacement == 0.0 {
                 return Err(OptError::NonFiniteInput {
@@ -3164,7 +3235,7 @@ pub(super) fn finite_diff_jacobian_into<F, R>(
     residuals: &F,
     x: &[f64],
     r0: &[f64],
-    rel_step: Option<f64>,
+    rel_step: Option<&DiffStep>,
     jac: &mut Vec<Vec<f64>>,
     x_perturbed: &mut Vec<f64>,
 ) -> Result<(), OptError>
@@ -3215,7 +3286,7 @@ fn finite_diff_jacobian_parallel_into<F, R>(
     residuals: &F,
     x: &[f64],
     r0: &[f64],
-    rel_step: Option<f64>,
+    rel_step: Option<&DiffStep>,
     workers: Option<NonZeroUsize>,
     jac: &mut Vec<Vec<f64>>,
     x_perturbed: &mut Vec<f64>,
@@ -5513,7 +5584,7 @@ mod tests {
             &residual,
             &point,
             &point,
-            Some(0.75 * f64::EPSILON),
+            Some(&DiffStep::Scalar(0.75 * f64::EPSILON)),
             &mut jac,
             &mut Vec::new(),
         )
@@ -5537,7 +5608,7 @@ mod tests {
             &residual,
             &point,
             &residual(&point),
-            Some(1e-18),
+            Some(&DiffStep::Scalar(1e-18)),
             None,
             &mut jac,
             &mut Vec::new(),
@@ -5681,7 +5752,7 @@ mod tests {
                     &[start],
                     LeastSquaresOptions {
                         method: Some(LeastSquaresMethod::Lm),
-                        diff_step: Some(diff_step),
+                        diff_step: Some(DiffStep::Scalar(diff_step)),
                         ..LeastSquaresOptions::default()
                     },
                 )
@@ -5707,7 +5778,7 @@ mod tests {
                 &[sign * 1e-12],
                 LeastSquaresOptions {
                     method: Some(LeastSquaresMethod::Lm),
-                    diff_step: Some(1e-4),
+                    diff_step: Some(DiffStep::Scalar(1e-4)),
                     ..LeastSquaresOptions::default()
                 },
             )
@@ -6989,7 +7060,7 @@ mod tests {
                 vec![(p[0].0 + 1e-200 * p[1].0, p[0].1 + 1e-200 * p[1].1)]
             },
             &x,
-            Some(1e-10),
+            Some(DiffStep::Scalar(1e-10)),
         )
         .unwrap();
         assert_eq!(jac[0][0], 1.0);
@@ -7044,10 +7115,16 @@ mod tests {
     #[test]
     fn complex_step_reports_invalid_steps_and_model_outputs() {
         let identity = |x: &[(f64, f64)]| x.to_vec();
-        for step in [f64::NAN, -1.0, 0.0, f64::INFINITY] {
-            assert!(approx_derivative_complex_step(identity, &[1.0], Some(step)).is_err());
+        for step in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            assert!(
+                approx_derivative_complex_step(identity, &[1.0], Some(DiffStep::Scalar(step)))
+                    .is_err()
+            );
         }
-        assert!(approx_derivative_complex_step(identity, &[f64::MAX], Some(2.0)).is_err());
+        assert!(
+            approx_derivative_complex_step(identity, &[f64::MAX], Some(DiffStep::Scalar(2.0)))
+                .is_err()
+        );
         assert!(approx_derivative_complex_step(identity, &[f64::NAN], None).is_err());
         let varying = |x: &[(f64, f64)]| {
             if x[0].1 == 0.0 { vec![] } else { vec![x[0]] }
@@ -7065,6 +7142,49 @@ mod tests {
             },
         );
         assert!(matches!(fit, Err(OptError::InvalidArgument { .. })));
+    }
+
+    #[test]
+    fn complex_step_uses_signed_column_steps_and_coordinate_fallbacks() {
+        let point = [2.0, -3.0, -0.0, 4.0];
+        let relative = DiffStep::Values(vec![-0.1, -0.2, 0.0, -1e-300]);
+        let calls = Mutex::new(Vec::new());
+        let jac = approx_derivative_complex_step(
+            |x| {
+                calls.lock().unwrap().push(x.to_vec());
+                x.to_vec()
+            },
+            &point,
+            Some(relative.clone()),
+        )
+        .unwrap();
+        let calls = calls.into_inner().unwrap();
+        let expected = [
+            -0.2,
+            0.6000000000000001,
+            f64::EPSILON.sqrt(),
+            4.0 * f64::EPSILON.sqrt(),
+        ];
+        assert_eq!(calls.len(), point.len());
+        for (column, sample) in calls.iter().enumerate() {
+            for (j, &(real, imaginary)) in sample.iter().enumerate() {
+                assert_eq!(real.to_bits(), point[j].to_bits());
+                assert_eq!(imaginary, if j == column { expected[column] } else { 0.0 });
+                assert_eq!(jac[column][j], if j == column { 1.0 } else { 0.0 });
+            }
+        }
+
+        // The shared factory retains the vector for every evaluation, including
+        // concurrent uses by independent fits, rather than consuming it once.
+        let factory = LeastSquaresJacobian::complex_step(|x| x.to_vec(), Some(relative));
+        assert_eq!(
+            factory.evaluate(&point, 4).unwrap().to_dense().unwrap(),
+            jac
+        );
+        assert_eq!(
+            factory.evaluate(&point, 4).unwrap().to_dense().unwrap(),
+            jac
+        );
     }
 
     #[test]
@@ -7243,7 +7363,7 @@ mod tests {
                     residuals,
                     &[lower],
                     LeastSquaresOptions {
-                        diff_step: Some(0.6 * ulp),
+                        diff_step: Some(DiffStep::Scalar(0.6 * ulp)),
                         ..options
                     },
                 )
@@ -7278,7 +7398,7 @@ mod tests {
                 LeastSquaresOptions {
                     method: Some(method),
                     diff_method: FiniteDiffMethod::ThreePoint,
-                    diff_step: Some(1.0),
+                    diff_step: Some(DiffStep::Scalar(1.0)),
                     jac_sparsity: Some(pattern.clone()),
                     max_nfev: Some(1),
                     ..LeastSquaresOptions::default()
@@ -7306,7 +7426,7 @@ mod tests {
                 &[0.0],
                 &[2.0],
                 FiniteDiffMethod::ThreePoint,
-                Some(1.0),
+                Some(&DiffStep::Scalar(1.0)),
                 1,
             )
             .expect("finite values and derivatives must not overflow intermediate differences");
@@ -7317,7 +7437,7 @@ mod tests {
                 &[0.0],
                 &[2.0],
                 FiniteDiffMethod::ThreePoint,
-                Some(1.0),
+                Some(&DiffStep::Scalar(1.0)),
                 &pattern,
                 1,
             )
@@ -8015,18 +8135,113 @@ mod tests {
     }
 
     #[test]
-    fn least_squares_rejects_non_positive_diff_step() {
-        let residuals = |x: &[f64]| vec![x[0] - 1.0];
-        let err = least_squares(
-            residuals,
-            &[0.0],
-            LeastSquaresOptions {
-                diff_step: Some(0.0),
-                ..LeastSquaresOptions::default()
-            },
-        )
-        .expect_err("should reject zero diff_step");
-        assert!(matches!(err, OptError::InvalidArgument { .. }));
+    fn least_squares_accepts_zero_signed_and_per_parameter_steps() {
+        let target = [0.25, -0.5, 0.75, 1.0];
+        for method in [
+            LeastSquaresMethod::Lm,
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+        ] {
+            for diff_method in [FiniteDiffMethod::TwoPoint, FiniteDiffMethod::ThreePoint] {
+                for step in [
+                    DiffStep::Scalar(0.0),
+                    DiffStep::Scalar(-1e-5),
+                    DiffStep::Values(vec![-1e-6, 2e-4, 0.0, -1e-300]),
+                ] {
+                    for workers in [1, 4] {
+                        let fit = least_squares(
+                            |x| x.iter().zip(&target).map(|(x, t)| x - t).collect(),
+                            &[1.0, -2.0, -0.0, 1.0],
+                            LeastSquaresOptions {
+                                method: Some(method),
+                                diff_method,
+                                diff_step: Some(step.clone()),
+                                workers: NonZeroUsize::new(workers),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                        assert!(fit.success, "{method:?}/{diff_method:?}/{step:?}: {fit:?}");
+                        for (&actual, &expected) in fit.x.iter().zip(&target) {
+                            assert!((actual - expected).abs() < 1e-7, "{fit:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_two_point_steps_keep_models_inside_their_evaluation_domain() {
+        // A positive default perturbation at the initial point crosses x=1,
+        // where this model is undefined. A negative step can differentiate it
+        // and recover the interior optimum x=3/4 without adding an artificial bound.
+        for method in [
+            LeastSquaresMethod::Lm,
+            LeastSquaresMethod::Trf,
+            LeastSquaresMethod::Dogbox,
+        ] {
+            let fit = least_squares(
+                |x| vec![(1.0 - x[0]).sqrt() - 0.5],
+                &[1.0 - 1e-9],
+                LeastSquaresOptions {
+                    method: Some(method),
+                    diff_step: Some(DiffStep::Scalar(-1e-6)),
+                    max_nfev: Some(200),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(fit.success, "{method:?}: {fit:?}");
+            assert!((fit.x[0] - 0.75).abs() < 1e-7, "{method:?}: {fit:?}");
+        }
+    }
+
+    #[test]
+    fn least_squares_validates_all_difference_steps_before_callbacks() {
+        let invalid = [
+            DiffStep::Scalar(f64::NAN),
+            DiffStep::Scalar(f64::INFINITY),
+            DiffStep::Scalar(f64::NEG_INFINITY),
+            DiffStep::Values(vec![]),
+            DiffStep::Values(vec![0.1]),
+            DiffStep::Values(vec![0.1, 0.2, 0.3]),
+            DiffStep::Values(vec![0.0, f64::NAN]),
+            DiffStep::Values(vec![-0.1, f64::INFINITY]),
+        ];
+        for step in invalid {
+            for method in [
+                LeastSquaresMethod::Lm,
+                LeastSquaresMethod::Trf,
+                LeastSquaresMethod::Dogbox,
+            ] {
+                for analytic in [false, true] {
+                    let result = least_squares(
+                        |_| panic!("invalid difference controls must fail before the model"),
+                        &[1.0, 2.0],
+                        LeastSquaresOptions {
+                            method: Some(method),
+                            diff_step: Some(step.clone()),
+                            jac: analytic.then(|| {
+                                LeastSquaresJacobian::new(|_| {
+                                    panic!(
+                                        "invalid difference controls must fail before the Jacobian"
+                                    )
+                                })
+                            }),
+                            ..Default::default()
+                        },
+                    );
+                    assert!(matches!(result, Err(OptError::InvalidArgument { .. })));
+                }
+            }
+            let complex = approx_derivative_complex_step(
+                |_| panic!("invalid complex steps must fail before the model"),
+                &[1.0, 2.0],
+                Some(step),
+            );
+            assert!(matches!(complex, Err(OptError::InvalidArgument { .. })));
+        }
     }
 
     /// A forward-difference step that crosses a domain edge puts a NaN in the Jacobian while the

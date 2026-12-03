@@ -7,9 +7,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use fsci_opt::{
-    CurveFitNanPolicy, CurveFitOptions, CurveFitSigma, JacobianSparsity, LeastSquaresJacobian,
-    LeastSquaresMethod, LeastSquaresOptions, LossKind, OptError, curve_fit, curve_fit_bounded,
-    curve_fit_bounded_many, curve_fit_many,
+    CurveFitNanPolicy, CurveFitOptions, CurveFitSigma, DiffStep, JacobianSparsity,
+    LeastSquaresJacobian, LeastSquaresMethod, LeastSquaresOptions, LossKind, OptError, curve_fit,
+    curve_fit_bounded, curve_fit_bounded_many, curve_fit_many,
 };
 use fsci_sparse::{CsrMatrix, Shape2D};
 use serde::{Deserialize, Serialize};
@@ -1092,7 +1092,7 @@ fn diff_opt_curve_fit_measurement_uncertainty() {
                 xtol: 1e-12,
                 ftol: 1e-12,
                 max_nfev: Some(1000),
-                diff_step: case.diff_step,
+                diff_step: case.diff_step.map(DiffStep::Scalar),
                 ..LeastSquaresOptions::default()
             },
             ..CurveFitOptions::default()

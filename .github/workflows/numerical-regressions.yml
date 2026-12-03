@@ -27,6 +27,7 @@ on:
       - "crates/fsci-conformance/tests/diff_integrate_monte_carlo_qmc_quad.rs"
       - "crates/fsci-conformance/tests/diff_linalg_matrix_functions.rs"
       - "crates/fsci-conformance/tests/diff_opt_curve_fit.rs"
+      - "crates/fsci-conformance/tests/diff_opt_least_squares_trf.rs"
       - "crates/fsci-conformance/tests/diff_opt_nnls_isotonic_lsa.rs"
       - "crates/fsci-conformance/tests/diff_opt_lm_root.rs"
       - "crates/fsci-conformance/tests/diff_opt_approx_fprime_check_grad.rs"
@@ -96,6 +97,7 @@ jobs:
               cargo test --locked -p fsci-opt --lib trf::tests -- --nocapture
               cargo test --locked -p fsci-opt --test weighted_curve_fit -- --nocapture
               cargo test --locked -p fsci-conformance --no-default-features --test diff_opt_curve_fit -- --nocapture
+              cargo test --locked -p fsci-conformance --no-default-features --test diff_opt_least_squares_trf -- --nocapture
               cargo test --locked -p fsci-opt --lib trf_lsmr::tests -- --nocapture
               cargo test --locked -p fsci-opt --lib newton_krylov -- --nocapture
               cargo test --locked -p fsci-opt --lib nk_gmres -- --nocapture

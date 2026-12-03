@@ -45,7 +45,7 @@ pub use chandrupatla::{
     FindRootStatus, find_minimum, find_root,
 };
 pub use curvefit::{
-    CurveFitNanPolicy, CurveFitOptions, CurveFitResult, CurveFitSigma, JacobianSparsity,
+    CurveFitNanPolicy, CurveFitOptions, CurveFitResult, CurveFitSigma, DiffStep, JacobianSparsity,
     LeastSquaresCallback, LeastSquaresIteration, LeastSquaresJacobian, LeastSquaresLoss,
     LeastSquaresMethod, LeastSquaresOptions, LeastSquaresResult, LeastsqResult,
     approx_derivative_complex_step, curve_fit, curve_fit_bounded, curve_fit_bounded_many,
