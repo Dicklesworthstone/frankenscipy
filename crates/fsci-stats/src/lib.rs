@@ -31467,80 +31467,218 @@ impl ContinuousDistribution for RDist {
 ///   cdf(x; n) = 1/n!     · Σ_{k=0}^{⌊x⌋} (−1)^k · C(n, k) · (x − k)^n
 ///
 /// Closed-form moments: mean = n/2, var = n/12, skew = 0, ex_kurt = −6/(5n).
+///
+/// Probabilities use a positive B-spline recurrence rather than the alternating
+/// sums above. Evaluations requiring more than 100 million recurrence cells
+/// return NaN; the exact first-interval formulas do not require the recurrence.
+/// Fitting reports the same work limit as [`FitError::ResourceExhausted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IrwinHall {
     pub n: u32,
 }
 
 impl IrwinHall {
+    const MAX_SPLINE_WORK: u64 = 100_000_000;
+
     #[must_use]
     pub fn new(n: u32) -> Self {
         assert!(n >= 1, "n must be ≥ 1, got {n}");
         Self { n }
     }
+
+    // The array holds f_k(x-j), or F_k(x-j), with a zero sentinel at its end.
+    // Ascending j preserves the old value at j+1. All active coefficients are
+    // nonnegative; entries above the intermediate support are zero/one.
+    fn advance_spline(
+        values: &mut [f64],
+        x: f64,
+        order: u32,
+        cumulative: bool,
+        log_scale: &mut f64,
+    ) {
+        let last = values.len() - 2;
+        let start = last.saturating_sub(order as usize - 1);
+        let order_f = f64::from(order);
+        let denominator = if cumulative { order_f } else { order_f - 1.0 };
+        if cumulative {
+            values[..start].fill(1.0);
+        }
+        let mut largest = if cumulative && start > 0 {
+            1.0_f64
+        } else {
+            0.0_f64
+        };
+        for j in start..=last {
+            let z = x - j as f64;
+            values[j] =
+                (z / denominator) * values[j] + ((order_f - z) / denominator) * values[j + 1];
+            largest = largest.max(values[j]);
+        }
+        // Rescale only in deep tails. At this point no cumulative entry is
+        // saturated at one, so subsequent updates use the same common scale.
+        if largest > 0.0 && largest < 1.0e-100 {
+            for value in &mut values[..=last] {
+                *value /= largest;
+            }
+            *log_scale += largest.ln();
+        }
+    }
+
+    // Returns both the probability/density and its logarithm on the lower half
+    // of the support. The logarithm remains finite after ordinary underflow.
+    fn lower_spline(&self, x: f64, cumulative: bool) -> (f64, f64) {
+        let nf = f64::from(self.n);
+        if x <= 1.0 {
+            let power = if cumulative { nf } else { nf - 1.0 };
+            let log_value = power * x.ln() - ln_gamma(power + 1.0);
+            return (log_value.exp(), log_value);
+        }
+        let last = x.floor() as usize;
+        if u64::from(self.n) * (last as u64 + 1) > Self::MAX_SPLINE_WORK {
+            return (f64::NAN, f64::NAN);
+        }
+        let mut values = vec![0.0; last + 2];
+        if cumulative {
+            values[..last].fill(1.0);
+            values[last] = x - last as f64;
+        } else {
+            // The internal uniform basis is half-open at integer knots; the
+            // public n=1 distribution keeps its closed endpoints separately.
+            values[last] = 1.0;
+        }
+        let mut log_scale = 0.0;
+        for order in 2..=self.n {
+            Self::advance_spline(&mut values, x, order, cumulative, &mut log_scale);
+        }
+        let log_value = values[0].ln() + log_scale;
+        let value = if log_scale == 0.0 {
+            values[0]
+        } else {
+            log_value.exp()
+        };
+        (value, log_value)
+    }
 }
 
 impl ContinuousDistribution for IrwinHall {
     fn pdf(&self, x: f64) -> f64 {
-        // SciPy's pdf(NaN) is NaN. Without this, n = 1 answers 0.0 from the range test and
-        // n > 1 from the final `.max(0.0)` clamp, which turns the NaN sum into 0.0.
-        if x.is_nan() {
+        if self.n == 0 || x.is_nan() {
             return f64::NAN;
         }
-        let nf = self.n as f64;
-        // n=1 collapses to Uniform(0, 1). Handle directly so the
-        // closed boundary at x=0 and x=1 returns 1 (matches scipy's
-        // B-spline-based implementation; the (-1)^k cancellation in
-        // the alternating sum spuriously yields 0 at x=1 otherwise).
+        let nf = f64::from(self.n);
         if self.n == 1 {
             return if (0.0..=1.0).contains(&x) { 1.0 } else { 0.0 };
         }
         if x <= 0.0 || x >= nf {
             return 0.0;
         }
-        // Exploit symmetry around n/2: evaluate the alternating-sign
-        // sum on the lower half where ⌊x⌋ is smaller and there are
-        // fewer cancelling terms. For x > n/2, mirror to n − x and
-        // use pdf(n − x) = pdf(x). [frankenscipy-3f75d]
-        let xeff = if x > nf / 2.0 { nf - x } else { x };
-        // 1 / (n-1)! · Σ (-1)^k · C(n, k) · (x-k)^(n-1) for k = 0..=floor(x).
-        let upper = xeff.floor() as u64;
-        let mut sum = 0.0_f64;
-        for k in 0..=upper {
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let term = fsci_special::comb(self.n as u64, k) * (xeff - k as f64).powf(nf - 1.0);
-            sum += sign * term;
+        self.lower_spline(x.min(nf - x), false).0
+    }
+
+    fn logpdf(&self, x: f64) -> f64 {
+        if self.n == 0 || x.is_nan() {
+            return f64::NAN;
         }
-        // Clamp to ≥ 0: residual fp error can drift slightly negative.
-        (sum / fsci_special::factorial((self.n - 1) as u64)).max(0.0)
+        if self.n == 1 {
+            return if (0.0..=1.0).contains(&x) {
+                0.0
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let nf = f64::from(self.n);
+        if x <= 0.0 || x >= nf {
+            return f64::NEG_INFINITY;
+        }
+        self.lower_spline(x.min(nf - x), false).1
     }
 
     fn cdf(&self, x: f64) -> f64 {
+        if self.n == 0 || x.is_nan() {
+            return f64::NAN;
+        }
         if x <= 0.0 {
             return 0.0;
         }
-        let nf = self.n as f64;
+        let nf = f64::from(self.n);
         if x >= nf {
             return 1.0;
         }
-        // 1 / n! · Σ (-1)^k · C(n, k) · (x-k)^n for k = 0..=floor(x).
-        let upper = x.floor() as u64;
-        let mut sum = 0.0_f64;
-        for k in 0..=upper {
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let term = fsci_special::comb(self.n as u64, k) * (x - k as f64).powf(nf);
-            sum += sign * term;
+        if self.n == 1 {
+            return x;
         }
-        // Clamp to [0, 1]: for large n the alternating-sign sum
-        // accumulates floating-point error and the raw quotient can
-        // drift slightly outside the valid cdf range (e.g.,
-        // IrwinHall(19).cdf(17.1) raw ≈ 1.0000000037).
-        // Resolves [frankenscipy-3f75d] (fuzz finding mtg5c).
-        (sum / fsci_special::factorial(self.n as u64)).clamp(0.0, 1.0)
+        if x <= nf / 2.0 {
+            self.lower_spline(x, true).0
+        } else {
+            1.0 - self.lower_spline(nf - x, true).0
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if self.n == 0 || x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        let nf = f64::from(self.n);
+        if x >= nf {
+            return 0.0;
+        }
+        if self.n == 1 {
+            return 1.0 - x;
+        }
+        if x <= nf / 2.0 {
+            1.0 - self.lower_spline(x, true).0
+        } else {
+            self.lower_spline(nf - x, true).0
+        }
+    }
+
+    fn logcdf(&self, x: f64) -> f64 {
+        if self.n == 0 || x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        let nf = f64::from(self.n);
+        if x >= nf {
+            return 0.0;
+        }
+        if self.n == 1 {
+            return x.ln();
+        }
+        if x <= nf / 2.0 {
+            self.lower_spline(x, true).1
+        } else {
+            (-self.lower_spline(nf - x, true).0).ln_1p()
+        }
+    }
+
+    fn logsf(&self, x: f64) -> f64 {
+        if self.n == 0 || x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        let nf = f64::from(self.n);
+        if x >= nf {
+            return f64::NEG_INFINITY;
+        }
+        if self.n == 1 {
+            return (-x).ln_1p();
+        }
+        if x <= nf / 2.0 {
+            (-self.lower_spline(x, true).0).ln_1p()
+        } else {
+            self.lower_spline(nf - x, true).1
+        }
     }
 
     fn ppf(&self, q: f64) -> f64 {
-        if !(0.0..=1.0).contains(&q) {
+        if self.n == 0 || !(0.0..=1.0).contains(&q) {
             return f64::NAN;
         }
         if q == 0.0 {
@@ -31549,29 +31687,83 @@ impl ContinuousDistribution for IrwinHall {
         if q == 1.0 {
             return self.n as f64;
         }
-        // No closed-form inverse — Illinois over the strictly-monotone cdf on
-        // the full support [0, n]: g(x)=cdf(x)−q, g(0)=−q<0<g(n)=1−q. Earlier 4σ
-        // bracket missed tail q-values where the true x is outside the σ-band.
-        let a = 0.0_f64;
-        let b = self.n as f64;
-        illinois_root_increasing(|x| self.cdf(x) - q, a, b, -q, self.cdf(b) - q)
+        if self.n == 1 {
+            return q;
+        }
+        let nf = f64::from(self.n);
+        if q == 0.5 {
+            return nf / 2.0;
+        }
+        if q > 0.5 {
+            return nf - self.ppf(1.0 - q);
+        }
+        let log_q = q.ln();
+        let log_first_interval = -ln_gamma(nf + 1.0);
+        if log_q <= log_first_interval {
+            // F_n(x)=x^n/n! for x<=1; ordinary absolute root tolerances
+            // cannot resolve quantiles such as n=2, q=1e-300.
+            return ((log_q - log_first_interval) / nf).exp().min(1.0);
+        }
+        let b = nf / 2.0;
+        let at_b = self.logcdf(b) - log_q;
+        if !at_b.is_finite() {
+            return f64::NAN;
+        }
+        illinois_root_increasing(
+            |x| self.logcdf(x) - log_q,
+            1.0,
+            b,
+            log_first_interval - log_q,
+            at_b,
+        )
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if self.n == 0 || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q > 0.5 {
+            self.ppf(1.0 - q)
+        } else {
+            f64::from(self.n) - self.ppf(q)
+        }
+    }
+
+    fn mode(&self) -> f64 {
+        if self.n > 1 {
+            f64::from(self.n) / 2.0
+        } else {
+            f64::NAN
+        }
     }
 
     fn mean(&self) -> f64 {
-        self.n as f64 / 2.0
+        if self.n == 0 {
+            f64::NAN
+        } else {
+            f64::from(self.n) / 2.0
+        }
     }
 
     fn var(&self) -> f64 {
-        self.n as f64 / 12.0
+        if self.n == 0 {
+            f64::NAN
+        } else {
+            f64::from(self.n) / 12.0
+        }
     }
 
     fn skewness(&self) -> f64 {
         // IrwinHall is symmetric around n/2.
-        0.0
+        if self.n == 0 { f64::NAN } else { 0.0 }
     }
 
     fn kurtosis(&self) -> f64 {
-        -6.0 / (5.0 * self.n as f64)
+        if self.n == 0 {
+            f64::NAN
+        } else {
+            -6.0 / (5.0 * f64::from(self.n))
+        }
     }
 
     fn entropy(&self) -> f64 {
@@ -31583,11 +31775,18 @@ impl ContinuousDistribution for IrwinHall {
         // n − 1 and the entropy has no simple closed form; integrate
         // −ln pdf with composite Simpson on the bounded support [0, n].
         match self.n {
+            0 => f64::NAN,
             1 => 0.0,
             2 => 0.5,
             _ => {
                 let nf = self.n as f64;
                 let steps = 8_000usize;
+                let work = u64::from(self.n)
+                    .checked_mul(u64::from(self.n) / 2 + 1)
+                    .and_then(|cells| cells.checked_mul(steps as u64 + 1));
+                if work.is_none_or(|cells| cells > Self::MAX_SPLINE_WORK) {
+                    return f64::NAN;
+                }
                 let h = nf / steps as f64;
                 let mut sum = 0.0_f64;
                 for i in 0..=steps {
@@ -31600,6 +31799,9 @@ impl ContinuousDistribution for IrwinHall {
                         4.0
                     };
                     let p = self.pdf(x);
+                    if !p.is_finite() {
+                        return f64::NAN;
+                    }
                     if p > 0.0 {
                         sum += w * (-p * p.ln());
                     }
@@ -31609,38 +31811,116 @@ impl ContinuousDistribution for IrwinHall {
         }
     }
 
+    /// Maximum-likelihood integer order, with location zero and scale one.
+    /// Constant samples are admissible; ties select the smallest order.
+    /// The finite search is exact, not a variance-matching approximation.
     fn try_fit(data: &[f64]) -> Result<Self, FitError> {
-        // IrwinHall(n) is the sum of n iid Uniform(0,1) variates.
-        // Closed-form MOM identity: Var(X) = n / 12, so we estimate
-        // n by rounding 12·Var to the nearest positive integer.
-        // We also require every observation to lie in [0, n_est] for
-        // the fitted distribution to be consistent with the data.
-        validate_finite_fit_data(data, 2, "IrwinHall")?;
-        let var = sample_variance(data);
-        if !var.is_finite() || var <= 0.0 {
-            return Err(FitError::NonConvergent(
-                "IrwinHall fit needs positive sample variance".to_owned(),
+        if active_stats_mode() == RuntimeMode::Hardened && data.len() > hardened_max_sample_len() {
+            return Err(FitError::ResourceExhausted {
+                detail: "Hardened mode fit sample length exceeds HARDENED_MAX_SAMPLE_LEN",
+            });
+        }
+        validate_finite_fit_data(data, 1, "IrwinHall")?;
+        if data.iter().any(|&x| x < 0.0) {
+            return Err(FitError::UnsupportedData(
+                "IrwinHall observations must be nonnegative".into(),
             ));
         }
-        let n_est_raw = (12.0 * var).round();
-        let n_est = if !n_est_raw.is_finite() || n_est_raw < 1.0 {
-            return Err(FitError::NonConvergent(
-                "IrwinHall MOM did not yield a positive integer n".to_owned(),
-            ));
-        } else if n_est_raw > u32::MAX as f64 {
-            return Err(FitError::NonConvergent(
-                "IrwinHall MOM yielded n exceeding u32 range".to_owned(),
-            ));
-        } else {
-            n_est_raw as u32
-        };
-        let nf = f64::from(n_est);
-        if data.iter().any(|&x| x < 0.0 || x > nf) {
-            return Err(FitError::UnsupportedData(format!(
-                "IrwinHall(n={n_est}) fit requires every sample in [0, {nf}]"
-            )));
+        let maximum = data.iter().copied().fold(0.0_f64, f64::max);
+        if maximum <= 1.0 {
+            // Convolution with a unit uniform cannot increase the supremum
+            // of a density. f_1=1 attains the global maximum on these data.
+            return Ok(Self { n: 1 });
         }
-        Ok(Self { n: n_est })
+        if maximum >= f64::from(u32::MAX) || data.contains(&0.0) {
+            return Err(FitError::UnsupportedData(
+                "no representable IrwinHall order gives every observation positive density".into(),
+            ));
+        }
+        let lower = maximum.floor() as u32 + 1;
+        // f_n is increasing up to n/2. For n >= 2*maximum, every x_i is
+        // on that half, so f_{n+1}(x_i)=integral_0^1 f_n(x_i-t) dt <= f_n(x_i).
+        // The likelihood can never improve after this cutoff. If the cutoff
+        // exceeds u32, search only the orders representable by this family.
+        let upper = (2.0 * maximum).ceil().min(f64::from(u32::MAX)) as u32;
+        let mut work = 0_u64;
+        for &x in data {
+            let cells = u64::from(upper) * (x.floor() as u64 + 1);
+            work = work.checked_add(cells).ok_or(FitError::ResourceExhausted {
+                detail: "IrwinHall fit exceeds its spline recurrence work budget",
+            })?;
+            if work > Self::MAX_SPLINE_WORK {
+                return Err(FitError::ResourceExhausted {
+                    detail: "IrwinHall fit exceeds its spline recurrence work budget",
+                });
+            }
+        }
+        let mut log_factorials = vec![0.0; upper as usize];
+        for k in 2..upper as usize {
+            log_factorials[k] = log_factorials[k - 1] + (k as f64).ln();
+        }
+        let mut log_likelihoods = vec![0.0; (upper - lower + 1) as usize];
+        for &x in data {
+            if x <= 1.0 {
+                let log_x = x.ln();
+                for order in lower..=upper {
+                    log_likelihoods[(order - lower) as usize] +=
+                        f64::from(order - 1) * log_x - log_factorials[(order - 1) as usize];
+                }
+                continue;
+            }
+            let last = x.floor() as usize;
+            let mut values = vec![0.0; last + 2];
+            values[last] = 1.0;
+            let mut log_scale = 0.0;
+            // One recurrence per observation supplies all candidate orders;
+            // restarting it per candidate would add another factor of n.
+            for order in 2..=upper {
+                Self::advance_spline(&mut values, x, order, false, &mut log_scale);
+                if order >= lower {
+                    let log_density = if values[0] > 0.0 && !values[0].is_subnormal() {
+                        values[0].ln() + log_scale
+                    } else {
+                        // A point close to the right endpoint can underflow
+                        // while other basis entries are large. Reflection
+                        // recovers its finite log density on the lower half.
+                        let reflected = x.min(f64::from(order) - x);
+                        if reflected > 1.0 {
+                            let cells = u64::from(order) * (reflected.floor() as u64 + 1);
+                            work = work.checked_add(cells).ok_or(FitError::ResourceExhausted {
+                                detail: "IrwinHall fit exceeds its spline recurrence work budget",
+                            })?;
+                            if work > Self::MAX_SPLINE_WORK {
+                                return Err(FitError::ResourceExhausted {
+                                    detail: "IrwinHall fit exceeds its spline recurrence work budget",
+                                });
+                            }
+                        }
+                        Self { n: order }.logpdf(x)
+                    };
+                    if !log_density.is_finite() {
+                        return Err(FitError::NonConvergent(
+                            "IrwinHall likelihood evaluation was not finite".into(),
+                        ));
+                    }
+                    log_likelihoods[(order - lower) as usize] += log_density;
+                }
+            }
+        }
+        let mut best = lower;
+        let mut best_likelihood = f64::NEG_INFINITY;
+        for (index, &log_likelihood) in log_likelihoods.iter().enumerate() {
+            if log_likelihood > best_likelihood {
+                best = lower + index as u32;
+                best_likelihood = log_likelihood;
+            }
+        }
+        if !best_likelihood.is_finite() {
+            return Err(FitError::NonConvergent(
+                "IrwinHall has no finite maximum likelihood on these observations".into(),
+            ));
+        }
+        Ok(Self { n: best })
     }
 }
 
@@ -107913,21 +108193,15 @@ mod tests {
     // ──────────────────────────────────────────────────────────────────
 
     #[test]
-    fn try_fit_irwin_hall_recovers_n_via_variance_match() {
-        // Var(IrwinHall(n)) = n / 12, so a deciles draw should yield
-        // 12·Var ≈ n exactly for the closed-form MOM estimator.
+    fn try_fit_irwin_hall_recovers_n_via_likelihood() {
+        // Quantile samples span the actual density, including both tails.
         for n_true in [2_u32, 5, 8, 12, 20] {
             let dist = IrwinHall::new(n_true);
             let samples: Vec<f64> = (1..=200)
                 .map(|k| dist.ppf((k as f64 - 0.5) / 200.0))
                 .collect();
             let fitted = IrwinHall::try_fit(&samples).expect("fit");
-            assert!(
-                fitted.n.abs_diff(n_true) <= 1,
-                "IrwinHall recovered n={} from n_true={}",
-                fitted.n,
-                n_true
-            );
+            assert_eq!(fitted.n, n_true);
         }
     }
 
@@ -107939,15 +108213,13 @@ mod tests {
             IrwinHall::try_fit(&bad),
             Err(FitError::UnsupportedData(_))
         ));
-        // Empty / singleton samples are rejected too.
+        // An empty sample is invalid; a singleton has a well-defined MLE.
         assert!(matches!(
             IrwinHall::try_fit(&[]),
             Err(FitError::InsufficientData { .. })
         ));
-        assert!(matches!(
-            IrwinHall::try_fit(&[1.0]),
-            Err(FitError::InsufficientData { .. })
-        ));
+        assert_eq!(IrwinHall::try_fit(&[1.0]).unwrap().n, 1);
+        assert_eq!(IrwinHall::try_fit(&[2.0]).unwrap().n, 4);
     }
 
     #[test]

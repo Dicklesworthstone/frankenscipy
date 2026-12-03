@@ -23,7 +23,7 @@ use fsci_stats::{
     GenHalfLogistic, GenNorm, HalfGenNorm, LaplaceAsymmetric, LogGamma, NoncentralChiSquared,
     NoncentralT, Pearson3, PowerLognorm, SkewNorm, WrapCauchy,
 };
-use fsci_stats::{Poisson, Skellam};
+use fsci_stats::{IrwinHall, Poisson, Skellam};
 use rand::{SeedableRng, rngs::StdRng};
 
 const ORACLE: &str = r#"
@@ -119,6 +119,358 @@ fn discrete_likelihood<D: DiscreteDistribution>(distribution: &D, data: &[i64]) 
     -data.iter().map(|&x| distribution.logpmf(x)).sum::<f64>()
 }
 
+#[test]
+fn irwin_hall_mle_selects_the_integer_likelihood_maximum() {
+    // Independent exact-rational polynomial likelihood comparisons over all
+    // integers through twice the proved search cutoff establish these optima.
+    let cases: &[(&[f64], u32)] = &[
+        (&[0.2, 0.2], 1),
+        (&[0.0, 1.0], 1),
+        (&[1.0, 1.0], 1), // n=1 and n=2 tie; prefer the smaller order.
+        (&[2.0], 4),
+        (&[2.0, 2.0], 4),
+        (&[2.4, 2.5, 2.6], 5),
+        (&[0.1, 3.9], 5),
+        (&[5.2, 5.4, 5.6], 11),
+        (&[0.0001, 0.0002, 2.0], 3),
+        (&[1.0e-200, 2.0], 3),
+    ];
+    for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+        with_stats_runtime_mode(mode, || {
+            for &(data, expected) in cases {
+                let fitted = IrwinHall::try_fit(data).expect("finite integer MLE");
+                assert_eq!(fitted.n, expected, "data={data:?}");
+                assert!(likelihood(&fitted, data).is_finite());
+            }
+            let narrow = [2.4, 2.5, 2.6];
+            let fitted = IrwinHall::try_fit(&narrow).unwrap();
+            assert!((likelihood(&fitted, &narrow) - 1.558_584_587_590_943).abs() < 1e-13);
+            // The former rounded-variance fit chose n=4 for this sample;
+            // n=1 has likelihood one at both observations and is optimal.
+            let data = [0.1, 0.9];
+            assert_eq!(IrwinHall::try_fit(&data).unwrap().n, 1);
+            assert!(likelihood(&IrwinHall::new(4), &data) > 1.0);
+        });
+    }
+}
+
+#[test]
+fn irwin_hall_spline_probabilities_preserve_centers_and_deep_tails() {
+    // Exact rational cardinal-spline evaluations, rounded once to f64.
+    for (n, expected) in [
+        (32, 0.243_153_390_709_991_45),
+        (64, 0.172_341_714_952_029_82),
+        (128, 0.122_007_396_669_287_59),
+        (256, 0.086_322_912_619_291_95),
+    ] {
+        let distribution = IrwinHall::new(n);
+        let center = f64::from(n) / 2.0;
+        assert!((distribution.pdf(center) / expected - 1.0).abs() < 3e-14);
+        assert!((distribution.cdf(center) - 0.5).abs() < 2e-14);
+        assert!((distribution.sf(center) - 0.5).abs() < 2e-14);
+        assert_eq!(distribution.mode(), center);
+    }
+    let distribution = IrwinHall::new(64);
+    let expected_pdf = 5.468_564_638_115_794e-107;
+    let expected_tail = 4.272_316_123_527_964e-109;
+    assert!((distribution.pdf(0.5) / expected_pdf - 1.0).abs() < 2e-13);
+    assert!((distribution.cdf(0.5) / expected_tail - 1.0).abs() < 2e-13);
+    assert_eq!(distribution.cdf(63.5), 1.0);
+    assert!((distribution.sf(63.5) / expected_tail - 1.0).abs() < 2e-13);
+    assert!((distribution.logsf(0.5) / -expected_tail - 1.0).abs() < 2e-13);
+
+    // Here even the recurrence's ordinary probabilities underflow. The first
+    // term of the exact alternating formula dominates to <1e-100 relative
+    // error, giving an independent log-space reference beyond the first knot.
+    let distribution = IrwinHall::new(512);
+    let log_factorial: f64 = (2..=512).map(|k| f64::from(k).ln()).sum();
+    let log_cdf = 512.0 * 2.5_f64.ln() - log_factorial;
+    let log_pdf = 511.0 * 2.5_f64.ln() - (log_factorial - 512.0_f64.ln());
+    assert_eq!(distribution.pdf(2.5), 0.0);
+    assert_eq!(distribution.cdf(2.5), 0.0);
+    assert!((distribution.logcdf(2.5) - log_cdf).abs() < 2e-11);
+    assert!((distribution.logpdf(2.5) - log_pdf).abs() < 2e-11);
+    assert!((distribution.logsf(509.5) - log_cdf).abs() < 2e-11);
+
+    for n in [2, 3, 32, 128] {
+        let distribution = IrwinHall::new(n);
+        let mut previous = 0.0;
+        for j in 0..=64 {
+            let x = f64::from(n) * f64::from(j) / 64.0;
+            let cdf = distribution.cdf(x);
+            assert!(cdf >= previous && cdf <= 1.0);
+            assert!(distribution.pdf(x) >= 0.0);
+            assert!((cdf + distribution.sf(x) - 1.0).abs() < 3e-14);
+            previous = cdf;
+        }
+    }
+}
+
+#[test]
+fn irwin_hall_quantiles_and_endpoint_conventions_are_stable() {
+    let uniform = IrwinHall::new(1);
+    for x in [0.0, 1.0] {
+        assert_eq!(uniform.pdf(x), 1.0);
+        assert_eq!(uniform.logpdf(x), 0.0);
+    }
+    assert_eq!(uniform.logsf(1e-100), -1e-100);
+    assert!(uniform.mode().is_nan());
+    for n in [2, 3, 64] {
+        let distribution = IrwinHall::new(n);
+        for x in [0.0, f64::from(n)] {
+            assert_eq!(distribution.pdf(x), 0.0);
+            assert_eq!(distribution.logpdf(x), f64::NEG_INFINITY);
+        }
+        assert_eq!(distribution.ppf(0.0), 0.0);
+        assert_eq!(distribution.ppf(1.0), f64::from(n));
+        assert_eq!(distribution.isf(0.0), f64::from(n));
+        assert_eq!(distribution.isf(1.0), 0.0);
+        assert_eq!(distribution.cdf(f64::NEG_INFINITY), 0.0);
+        assert_eq!(distribution.sf(f64::INFINITY), 0.0);
+        assert!(distribution.cdf(f64::NAN).is_nan());
+        assert!(distribution.logsf(f64::NAN).is_nan());
+        assert!(distribution.ppf(-0.1).is_nan());
+        assert!(distribution.isf(1.1).is_nan());
+    }
+    let triangular = IrwinHall::new(2);
+    assert_eq!(triangular.pdf(1.0), 1.0);
+    assert_eq!(IrwinHall::new(3).pdf(1.0), 0.5);
+    assert_eq!(IrwinHall::new(3).pdf(2.0), 0.5);
+    assert!((triangular.logsf(1e-100) / -5e-201 - 1.0).abs() < 1e-13);
+    for q in [1e-300_f64, 1e-100, 1e-30, 0.1] {
+        let x = triangular.ppf(q);
+        assert!((x / (2.0 * q).sqrt() - 1.0).abs() < 1e-13);
+        assert!((triangular.logcdf(x) - q.ln()).abs() < 2e-12);
+    }
+    for (n, q) in [(32, 1e-30_f64), (128, 1e-100), (128, 0.2)] {
+        let distribution = IrwinHall::new(n);
+        let x = distribution.ppf(q);
+        assert!((distribution.logcdf(x) - q.ln()).abs() < 1e-9);
+    }
+    // 1-q rounds to one: isf must nevertheless use the small q directly.
+    let q = 1e-20;
+    let tail = triangular.isf(q);
+    assert!(tail < 2.0);
+    assert_eq!(tail, 2.0 - (2.0 * q).sqrt());
+}
+
+#[test]
+fn irwin_hall_fit_and_evaluation_fail_closed_on_invalid_or_excessive_work() {
+    assert!(matches!(
+        IrwinHall::try_fit(&[]),
+        Err(FitError::InsufficientData { .. })
+    ));
+    for data in [
+        &[-1.0, 2.0][..],
+        &[0.0, 2.0],
+        &[f64::NAN],
+        &[f64::INFINITY],
+        &[f64::MAX],
+    ] {
+        assert!(
+            matches!(IrwinHall::try_fit(data), Err(FitError::UnsupportedData(_))),
+            "{data:?}"
+        );
+    }
+    assert!(matches!(
+        IrwinHall::try_fit(&[1e6, 1e6]),
+        Err(FitError::ResourceExhausted { .. })
+    ));
+    with_stats_runtime_mode(RuntimeMode::Hardened, || {
+        with_hardened_stats_caps(1, 1, || {
+            assert!(matches!(
+                IrwinHall::try_fit(&[0.2, 0.2]),
+                Err(FitError::ResourceExhausted { .. })
+            ));
+        });
+    });
+    let invalid = IrwinHall { n: 0 };
+    for value in [
+        invalid.pdf(0.5),
+        invalid.logpdf(0.5),
+        invalid.cdf(0.5),
+        invalid.sf(0.5),
+        invalid.logcdf(0.5),
+        invalid.logsf(0.5),
+        invalid.ppf(0.5),
+        invalid.isf(0.5),
+        invalid.mean(),
+        invalid.var(),
+        invalid.entropy(),
+    ] {
+        assert!(value.is_nan());
+    }
+    let huge = IrwinHall::new(u32::MAX);
+    assert!(huge.pdf(1e6).is_nan());
+    assert!(huge.cdf(1e6).is_nan());
+    assert!(huge.ppf(0.25).is_nan());
+    assert!(huge.entropy().is_nan());
+    // Cheap exact first-interval logs remain available beyond the work cap.
+    assert!(huge.logpdf(0.5).is_finite());
+    assert!(huge.logcdf(0.5).is_finite());
+    assert!(IrwinHall::new(160).entropy().is_nan());
+    assert!(IrwinHall::new(256).entropy().is_nan());
+}
+
+#[test]
+fn irwin_hall_matches_live_scipy() {
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let available = Command::new(&python)
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .args(["-c", "import numpy; import scipy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(
+            !required,
+            "required SciPy oracle is unavailable via {python}"
+        );
+        eprintln!("SKIP IrwinHall: SciPy oracle unavailable; compared cases = 0");
+        return;
+    }
+    let script = r#"
+import os
+import numpy as np
+import scipy
+from scipy import stats, special
+print('versions', scipy.__version__, np.__version__)
+if os.environ.get('FSCI_REQUIRE_SCIPY_ORACLE') == '1':
+    assert (scipy.__version__, np.__version__) == ('1.17.1', '2.4.3')
+for n in [1, 2, 3, 32, 64, 128, 256]:
+    for x in sorted(set([-0.5, 0., 0.5, 1., n/2, n-1., n-0.5, float(n), n+0.5])):
+        pdf = stats.irwinhall.pdf(x, n)
+        cdf = stats.irwinhall.cdf(x, n)
+        sf = stats.irwinhall.sf(x, n)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            lp = np.log(pdf)
+            lc = np.log(cdf) if cdf <= 0.5 else np.log1p(-sf)
+            ls = np.log(sf) if sf <= 0.5 else np.log1p(-cdf)
+        y = min(x, n-x)
+        # SciPy's generic log wrappers underflow with the ordinary probability.
+        # The exact first-interval polynomial supplies independent finite logs.
+        if 0 < y <= 1:
+            lp = (n-1)*np.log(y) - special.gammaln(n)
+        if 0 < x <= 1:
+            lc = n*np.log(x) - special.gammaln(n+1)
+        if 0 < n-x <= 1:
+            ls = n*np.log(n-x) - special.gammaln(n+1)
+        print('value', n, *(format(v, '.17g') for v in [x, pdf, cdf, sf, lp, lc, ls]))
+for n in [2, 3, 32, 128, 256]:
+    for q in [1e-8, 0.2, 0.5, 0.8, 1-1e-8]:
+        print('quantile', n, *(format(v, '.17g') for v in
+              [q, stats.irwinhall.ppf(q, n), stats.irwinhall.isf(q, n)]))
+samples = [[0.2, 0.2], [0., 1.], [1., 1.], [2.], [2., 2.], [2.4, 2.5, 2.6],
+           [0.1, 0.9], [0.1, 3.9], [5.2, 5.4, 5.6], [0.0001, 0.0002, 2.]]
+for n in [3, 12, 40]:
+    samples.append(stats.irwinhall.rvs(n, size=2000,
+                   random_state=np.random.default_rng(20261203+n)))
+for index, values in enumerate(samples):
+    data = np.asarray(values)
+    # Search twice as far as the production cutoff. Integer-shape exhaustive
+    # likelihood is the appropriate oracle; rv_continuous.fit treats n as real.
+    ceiling = max(1, int(np.ceil(4*max(data))))
+    scores = np.array([np.sum(stats.irwinhall.logpdf(data, n))
+                       for n in range(1, ceiling+1)])
+    best = int(np.argmax(scores))
+    assert np.isfinite(scores[best])
+    print('fit', index, best+1, format(scores[best], '.17g'))
+    print('data', ' '.join(format(x, '.17g') for x in data))
+"#;
+    let output = Command::new(&python)
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .args(["-c", script])
+        .output()
+        .expect("run IrwinHall SciPy oracle");
+    assert!(
+        output.status.success(),
+        "SciPy IrwinHall oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let versions = lines.next().expect("oracle versions");
+    assert!(versions.starts_with("versions "));
+    eprintln!("IrwinHall {versions}");
+    let (mut values, mut quantiles, mut fits) = (0, 0, 0);
+    while let Some(line) = lines.next() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        match fields[0] {
+            "value" => {
+                assert_eq!(fields.len(), 9);
+                let n: u32 = fields[1].parse().unwrap();
+                let x: f64 = fields[2].parse().unwrap();
+                let distribution = IrwinHall::new(n);
+                let actual = [
+                    distribution.pdf(x),
+                    distribution.cdf(x),
+                    distribution.sf(x),
+                    distribution.logpdf(x),
+                    distribution.logcdf(x),
+                    distribution.logsf(x),
+                ];
+                for (method, (&got, reference)) in actual.iter().zip(&fields[3..]).enumerate() {
+                    let expected: f64 = reference.parse().unwrap();
+                    if expected.is_finite() {
+                        let tolerance = 2e-11 * expected.abs().max(f64::MIN_POSITIVE);
+                        assert!(
+                            (got - expected).abs() <= tolerance,
+                            "n={n} x={x} method={method}: Rust={got} SciPy={expected}"
+                        );
+                    } else {
+                        assert_eq!(got, expected, "n={n} x={x} method={method}");
+                    }
+                }
+                values += 1;
+            }
+            "quantile" => {
+                assert_eq!(fields.len(), 5);
+                let n: u32 = fields[1].parse().unwrap();
+                let q: f64 = fields[2].parse().unwrap();
+                let distribution = IrwinHall::new(n);
+                for (actual, reference) in [distribution.ppf(q), distribution.isf(q)]
+                    .into_iter()
+                    .zip(&fields[3..])
+                {
+                    let expected: f64 = reference.parse().unwrap();
+                    assert!(
+                        (actual - expected).abs() <= 2e-11 * expected.abs().max(1.0),
+                        "n={n} q={q}: Rust={actual} SciPy={expected}"
+                    );
+                }
+                quantiles += 1;
+            }
+            "fit" => {
+                assert_eq!(fields.len(), 4);
+                let expected_n: u32 = fields[2].parse().unwrap();
+                let expected_ll: f64 = fields[3].parse().unwrap();
+                let data_line = lines.next().expect("oracle fit observations");
+                let data: Vec<f64> = data_line
+                    .strip_prefix("data ")
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                let fitted = IrwinHall::try_fit(&data).expect("integer MLE");
+                assert_eq!(fitted.n, expected_n, "oracle case {}", fields[1]);
+                let actual_ll = -likelihood(&fitted, &data);
+                assert!(
+                    (actual_ll - expected_ll).abs() <= 2e-11 * expected_ll.abs().max(1.0),
+                    "case {} n={expected_n}: Rust LL={actual_ll}, SciPy LL={expected_ll}",
+                    fields[1]
+                );
+                fits += 1;
+            }
+            _ => panic!("unrecognized IrwinHall oracle row: {line}"),
+        }
+    }
+    assert_eq!((values, quantiles, fits), (57, 25, 13));
+    eprintln!(
+        "IrwinHall compared: {values} probability cases, {quantiles} quantile cases, {fits} integer fits"
+    );
+}
 
 #[test]
 fn skellam_mle_optimizes_likelihood_and_attains_poisson_boundaries() {
