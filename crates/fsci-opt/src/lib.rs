@@ -2026,8 +2026,101 @@ pub enum DeStrategy {
     /// best/1/bin: mutant = best + F*(r1 - r2).
     #[default]
     Best1Bin,
+    /// best/1 with exponential (contiguous, wrapping) crossover.
+    Best1Exp,
     /// rand/1/bin: mutant = r0 + F*(r1 - r2).
     Rand1Bin,
+    /// rand/1 with exponential crossover.
+    Rand1Exp,
+    /// rand-to-best/1/bin: r0 + F*(best - r0) + F*(r1 - r2).
+    RandToBest1Bin,
+    /// rand-to-best/1 with exponential crossover.
+    RandToBest1Exp,
+    /// current-to-best/1/bin: current + F*(best - current + r0 - r1).
+    CurrentToBest1Bin,
+    /// current-to-best/1 with exponential crossover.
+    CurrentToBest1Exp,
+    /// best/2/bin: best + F*(r0 + r1 - r2 - r3).
+    Best2Bin,
+    /// best/2 with exponential crossover.
+    Best2Exp,
+    /// rand/2/bin: r0 + F*(r1 + r2 - r3 - r4).
+    Rand2Bin,
+    /// rand/2 with exponential crossover.
+    Rand2Exp,
+}
+
+impl DeStrategy {
+    fn sample_count(self) -> usize {
+        match self {
+            // Draw the same three donors for the existing one-difference
+            // strategies so seeded runs retain their established trajectories.
+            Self::Best1Bin
+            | Self::Best1Exp
+            | Self::Rand1Bin
+            | Self::Rand1Exp
+            | Self::RandToBest1Bin
+            | Self::RandToBest1Exp => 3,
+            Self::CurrentToBest1Bin | Self::CurrentToBest1Exp => 2,
+            Self::Best2Bin | Self::Best2Exp => 4,
+            Self::Rand2Bin | Self::Rand2Exp => 5,
+        }
+    }
+
+    fn exponential(self) -> bool {
+        matches!(
+            self,
+            Self::Best1Exp
+                | Self::Rand1Exp
+                | Self::RandToBest1Exp
+                | Self::CurrentToBest1Exp
+                | Self::Best2Exp
+                | Self::Rand2Exp
+        )
+    }
+
+    fn mutant(self, current: f64, best: f64, donors: &[f64; 5], factor: f64) -> f64 {
+        let base = match self {
+            Self::Best1Bin | Self::Best1Exp | Self::Best2Bin | Self::Best2Exp => best,
+            Self::CurrentToBest1Bin | Self::CurrentToBest1Exp => current,
+            _ => donors[0],
+        };
+        if factor == 0.0 {
+            // In particular, do not form 0 * (MAX - -MAX).
+            return base;
+        }
+        let difference = |current: f64, best: f64, d: &[f64; 5]| match self {
+            Self::Best1Bin | Self::Best1Exp | Self::Rand1Bin | Self::Rand1Exp => d[1] - d[2],
+            Self::RandToBest1Bin | Self::RandToBest1Exp => best - d[0] + d[1] - d[2],
+            Self::CurrentToBest1Bin | Self::CurrentToBest1Exp => best - current + d[0] - d[1],
+            Self::Best2Bin | Self::Best2Exp => d[0] + d[1] - d[2] - d[3],
+            Self::Rand2Bin | Self::Rand2Exp => d[1] + d[2] - d[3] - d[4],
+        };
+        let value = if matches!(self, Self::RandToBest1Bin | Self::RandToBest1Exp) {
+            // SciPy adds the attraction and difference terms separately.
+            base + factor * (best - base) + factor * (donors[1] - donors[2])
+        } else {
+            base + factor * difference(current, best, donors)
+        };
+        if value.is_finite() {
+            return value;
+        }
+        // Wide finite bounds can overflow an intermediate difference or sum
+        // even when the final mutant is representable. Normalize only this
+        // exceptional case, keeping the original base when the differences
+        // cancel. A genuinely out-of-range result is clipped by the caller.
+        let scale = donors
+            .iter()
+            .fold(current.abs().max(best.abs()), |s, x| s.max(x.abs()));
+        let scaled = donors.map(|value| value / scale);
+        let increment = factor * difference(current / scale, best / scale, &scaled);
+        let restored = base + increment * scale;
+        if restored.is_finite() {
+            restored
+        } else {
+            (base / scale + increment) * scale
+        }
+    }
 }
 
 /// Options for `differential_evolution`.
@@ -2037,7 +2130,9 @@ pub struct DifferentialEvolutionOptions {
     pub strategy: DeStrategy,
     /// Maximum number of generations.
     pub maxiter: usize,
-    /// Population size multiplier (popsize * ndim = actual population).
+    /// Population size multiplier for the number of non-fixed variables.
+    /// Generated populations have at least five members (six for Rand2).
+    /// Ignored when `initial_population` is supplied.
     pub popsize: usize,
     /// Relative convergence tolerance on the population's objective values:
     /// `std(fitness) <= atol + tol * abs(mean(fitness))`.
@@ -2045,12 +2140,30 @@ pub struct DifferentialEvolutionOptions {
     /// Absolute convergence tolerance on the same spread (default zero).
     /// Infeasible members or nonfinite objective values prevent convergence.
     pub atol: f64,
-    /// Mutation factor (scaling of difference vectors), typically in [0.5, 2].
+    /// Mutation factor in [0, 2), scaling the difference vectors. Used when
+    /// `mutation_dither` is absent.
     pub mutation: f64,
+    /// Optional generation-wise mutation dithering. Draw one factor uniformly
+    /// from [min, max) for each generation, shared by every candidate. Endpoints
+    /// must be finite and in [0, 2); their order is immaterial. Equal endpoints
+    /// select a constant factor. Overrides `mutation`.
+    pub mutation_dither: Option<(f64, f64)>,
     /// Crossover probability, typically in [0.5, 1.0].
     pub recombination: f64,
     /// Random seed for reproducibility.
     pub seed: Option<u64>,
+    /// Initial population in physical parameter units. Each finite row must
+    /// have one entry per bound; values are clipped to the search bounds before use.
+    /// At least five rows are required (six for Rand2's five distinct donors).
+    /// Its row count overrides `popsize`. `None` uses uniform random sampling.
+    /// Integer coordinates retain their continuous search positions and are
+    /// rounded only for objective/constraint evaluations.
+    pub initial_population: Option<Vec<Vec<f64>>>,
+    /// Initial guess in physical units, replacing the first population member
+    /// after initialization, including a supplied population. Must be finite,
+    /// have one entry per bound and lie within the bounds. This is a warm start,
+    /// not a guarantee that the guess is the best or satisfies other constraints.
+    pub x0: Option<Vec<f64>>,
     /// Integer decision variables. An empty vector means all variables are real;
     /// otherwise it must contain one flag per bound. Both the objective and
     /// constraint callback receive integer values at flagged coordinates.
@@ -2068,8 +2181,11 @@ impl Default for DifferentialEvolutionOptions {
             tol: 1e-8,
             atol: 0.0,
             mutation: 0.8,
+            mutation_dither: None,
             recombination: 0.7,
             seed: None,
+            initial_population: None,
+            x0: None,
             integrality: Vec::new(),
         }
     }
@@ -2084,6 +2200,10 @@ impl Default for DifferentialEvolutionOptions {
 /// Equal bounds fix a variable exactly. Integer variables retain a continuous
 /// search coordinate internally, so rounding an accepted trial does not collapse
 /// the mutation population onto the integer lattice.
+/// All twelve SciPy mutation/crossover strategies are available, with optional
+/// generation-wise dithering and supplied initial populations. `maxiter = 0`
+/// evaluates the initial population and returns its best member with
+/// `MaxIterations`, `success = false` and `nit = 0`. No polishing is performed.
 ///
 /// # Arguments
 /// * `func` — Objective function to minimize.
@@ -2210,33 +2330,12 @@ where
             ),
         });
     }
-    if opts.popsize == 0 {
+    if opts.initial_population.is_none() && opts.popsize == 0 {
         return Err(OptError::InvalidArgument {
             detail: "popsize must be at least 1".to_string(),
         });
     }
-    if opts.maxiter == 0 {
-        return Err(OptError::InvalidArgument {
-            detail: "maxiter must be greater than zero".to_string(),
-        });
-    }
-    let pop_count = opts
-        .popsize
-        .checked_mul(ndim)
-        .ok_or_else(|| OptError::InvalidArgument {
-            detail: format!(
-                "population size overflow: popsize {} * ndim {ndim} exceeds usize",
-                opts.popsize
-            ),
-        })?;
-    if pop_count < 4 {
-        return Err(OptError::InvalidArgument {
-            detail: format!(
-                "population size must be at least 4, got {pop_count} (popsize={} * ndim={ndim})",
-                opts.popsize
-            ),
-        });
-    }
+
     if !opts.tol.is_finite() || opts.tol < 0.0 {
         return Err(OptError::InvalidArgument {
             detail: format!("tol must be a finite non-negative value, got {}", opts.tol),
@@ -2250,14 +2349,21 @@ where
             ),
         });
     }
-    if !opts.mutation.is_finite() || opts.mutation < 0.0 {
-        return Err(OptError::InvalidArgument {
-            detail: format!(
-                "mutation must be a finite non-negative value, got {}",
-                opts.mutation
-            ),
-        });
-    }
+    let valid_mutation = |factor: f64| factor.is_finite() && (0.0..2.0).contains(&factor);
+    let mutation_range = match opts.mutation_dither {
+        Some((a, b)) if valid_mutation(a) && valid_mutation(b) => Some((a.min(b), a.max(b))),
+        Some(_) => {
+            return Err(OptError::InvalidArgument {
+                detail: String::from("mutation_dither endpoints must be finite and in [0, 2)"),
+            });
+        }
+        None if valid_mutation(opts.mutation) => None,
+        None => {
+            return Err(OptError::InvalidArgument {
+                detail: String::from("mutation must be finite and in [0, 2)"),
+            });
+        }
+    };
     if !opts.recombination.is_finite() || !(0.0..=1.0).contains(&opts.recombination) {
         return Err(OptError::InvalidArgument {
             detail: format!(
@@ -2310,31 +2416,105 @@ where
             };
         }
     }
+    let minimum_population = (opts.strategy.sample_count() + 1).max(5);
+    let pop_count = if let Some(population) = &opts.initial_population {
+        if population.len() < minimum_population {
+            return Err(OptError::InvalidArgument {
+                detail: format!(
+                    "initial_population needs at least {minimum_population} members for {:?}",
+                    opts.strategy
+                ),
+            });
+        }
+        for (index, row) in population.iter().enumerate() {
+            if row.len() != ndim || row.iter().any(|value| !value.is_finite()) {
+                return Err(OptError::InvalidArgument {
+                    detail: format!(
+                        "initial_population row {index} must contain {ndim} finite coordinates"
+                    ),
+                });
+            }
+        }
+        population.len()
+    } else {
+        let free_variables = search_bounds
+            .iter()
+            .filter(|(lo, hi)| lo != hi)
+            .count()
+            .max(1);
+        opts.popsize
+            .checked_mul(free_variables)
+            .ok_or_else(|| OptError::InvalidArgument {
+                detail: format!(
+                    "population size overflow: popsize {} * free variables {free_variables}",
+                    opts.popsize
+                ),
+            })?
+            .max(minimum_population)
+    };
+    if let Some(x0) = &opts.x0 {
+        if x0.len() != ndim {
+            return Err(OptError::InvalidArgument {
+                detail: format!("x0 must contain {ndim} coordinates"),
+            });
+        }
+        for (i, (&value, &(lower, upper))) in x0.iter().zip(bounds).enumerate() {
+            if !value.is_finite() || value < lower || value > upper {
+                return Err(OptError::InvalidBounds {
+                    detail: format!(
+                        "x0 coordinate {i} must be finite and within [{lower}, {upper}]"
+                    ),
+                });
+            }
+        }
+    }
     let mut rng: rand::rngs::StdRng = match opts.seed {
         Some(s) => rand::rngs::StdRng::seed_from_u64(s),
         None => rand::rngs::StdRng::from_rng(&mut rand::rng()),
     };
 
-    // Initialize population uniformly within bounds.
-    let mut population: Vec<Vec<f64>> = (0..pop_count)
-        .map(|_| {
-            search_bounds
-                .iter()
-                .map(|&(lo, hi)| {
-                    if lo == hi {
-                        lo
-                    } else if (hi - lo).is_finite() {
-                        rng.random_range(lo..hi)
-                    } else {
-                        // Opposite-sign finite bounds can have an overflowing
-                        // width even though every convex combination is finite.
-                        let weight: f64 = rng.random();
-                        (1.0 - weight) * lo + weight * hi
-                    }
-                })
-                .collect()
-        })
-        .collect();
+    // A supplied population keeps its order and size; x0 replaces row zero
+    // before any constraint or objective callback is evaluated.
+    let mut population: Vec<Vec<f64>> = if let Some(population) = opts.initial_population {
+        population
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .zip(&search_bounds)
+                    .map(|(value, &(lower, upper))| value.clamp(lower, upper))
+                    .collect()
+            })
+            .collect()
+    } else {
+        (0..pop_count)
+            .map(|_| {
+                search_bounds
+                    .iter()
+                    .map(|&(lo, hi)| {
+                        if lo == hi {
+                            lo
+                        } else if (hi - lo).is_finite() {
+                            rng.random_range(lo..hi)
+                        } else {
+                            // Opposite-sign finite bounds can have an overflowing
+                            // width even though every convex combination is finite.
+                            let weight: f64 = rng.random();
+                            (1.0 - weight) * lo + weight * hi
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    if let Some(x0) = opts.x0 {
+        // Integer bounds containing one feasible integer are fixed search
+        // coordinates even when the caller's original interval has width.
+        population[0] = x0
+            .into_iter()
+            .zip(&search_bounds)
+            .map(|(value, &(lower, upper))| value.clamp(lower, upper))
+            .collect();
+    }
 
     let has_integers = integer_bounds.iter().any(Option::is_some);
     let mut evaluation_point = vec![0.0; ndim];
@@ -2377,35 +2557,37 @@ where
     let mut trial = vec![0.0; ndim];
 
     for g in 0..opts.maxiter {
-        generation = g;
+        generation = g + 1;
+        // Dithering is a generation-level decision, never one draw per donor
+        // or candidate. Equal endpoints need no random draw.
+        let mutation = match mutation_range {
+            Some((lower, upper)) if lower < upper => rng.random_range(lower..upper),
+            Some((value, _)) => value,
+            None => opts.mutation,
+        };
 
         for i in 0..pop_count {
-            // Select three distinct random indices != i.
-            let (r0, r1, r2) = select_three(&mut rng, pop_count, i);
+            let samples = select_de_samples(&mut rng, pop_count, i, opts.strategy.sample_count());
 
             // Mutation.
-            let base = match opts.strategy {
-                DeStrategy::Best1Bin => &population[best_idx],
-                DeStrategy::Rand1Bin => &population[r0],
-            };
             for j in 0..ndim {
-                mutant[j] = if opts.mutation == 0.0 {
-                    base[j]
-                } else {
-                    base[j] + opts.mutation * (population[r1][j] - population[r2][j])
-                };
+                mutant[j] = opts.strategy.mutant(
+                    population[i][j],
+                    population[best_idx][j],
+                    &samples.map(|index| population[index][j]),
+                    mutation,
+                );
             }
 
-            // Binomial crossover.
-            let j_rand = rng.random_range(0..ndim);
-            for j in 0..ndim {
-                trial[j] = if j == j_rand || rng.random_range(0.0..1.0) < opts.recombination {
-                    // Clip to bounds.
-                    mutant[j].clamp(search_bounds[j].0, search_bounds[j].1)
-                } else {
-                    population[i][j]
-                };
-            }
+            de_crossover(
+                &mut rng,
+                opts.strategy,
+                &population[i],
+                &mutant,
+                opts.recombination,
+                &search_bounds,
+                &mut trial,
+            );
 
             // Selection.
             let scored_trial = evaluate_point(&trial)?;
@@ -2460,7 +2642,7 @@ where
         nfev,
         njev: 0,
         nhev: 0,
-        nit: generation + 1,
+        nit: generation,
         jac: None,
         hess_inv: None,
         maxcv: None,
@@ -2730,19 +2912,16 @@ fn prepare_de_constraints<'a>(
     Ok(prepared)
 }
 
-/// Select three distinct random indices from [0, n), all different from `exclude`.
-///
-/// Requires `n >= 4` (3 picks + 1 excluded). If n < 4, picks are allowed to
-/// overlap with `exclude` to avoid an infinite loop.
-fn select_three(rng: &mut impl Rng, n: usize, exclude: usize) -> (usize, usize, usize) {
-    let mut indices = [0; 3];
+/// Select the required distinct donors, all different from the current member.
+/// Validation guarantees enough donors even for rand/2's five-vector stencil.
+fn select_de_samples(rng: &mut impl Rng, n: usize, exclude: usize, count: usize) -> [usize; 5] {
+    debug_assert!(count <= 5 && count < n && exclude < n);
+    let mut indices = [0; 5];
     let mut len = 0;
-    let strict = n >= 4; // Can we guarantee 3 distinct indices != exclude?
     let mut attempts = 0;
-    while len < indices.len() {
+    while len < count {
         let idx = rng.random_range(0..n);
-        let skip_exclude = strict && idx == exclude;
-        if !skip_exclude && !indices[..len].contains(&idx) {
+        if idx != exclude && !indices[..len].contains(&idx) {
             indices[len] = idx;
             len += 1;
         }
@@ -2750,10 +2929,10 @@ fn select_three(rng: &mut impl Rng, n: usize, exclude: usize) -> (usize, usize, 
         if attempts > 1000 {
             // Fallback: fill remaining with sequential indices
             for k in 0..n {
-                if len >= indices.len() {
+                if len >= count {
                     break;
                 }
-                if !indices[..len].contains(&k) {
+                if k != exclude && !indices[..len].contains(&k) {
                     indices[len] = k;
                     len += 1;
                 }
@@ -2761,7 +2940,40 @@ fn select_three(rng: &mut impl Rng, n: usize, exclude: usize) -> (usize, usize, 
             break;
         }
     }
-    (indices[0], indices[1], indices[2])
+    indices
+}
+
+fn de_crossover(
+    rng: &mut impl Rng,
+    strategy: DeStrategy,
+    current: &[f64],
+    mutant: &[f64],
+    recombination: f64,
+    bounds: &[(f64, f64)],
+    trial: &mut [f64],
+) {
+    let dimensions = current.len();
+    let start = rng.random_range(0..dimensions);
+    if strategy.exponential() {
+        trial.copy_from_slice(current);
+        // A mandatory first coordinate starts one contiguous block. Stop at
+        // the first failed coin flip, wrapping once around the coordinate axes.
+        for offset in 0..dimensions {
+            if offset != 0 && rng.random_range(0.0..1.0) >= recombination {
+                break;
+            }
+            let column = (start + offset) % dimensions;
+            trial[column] = mutant[column].clamp(bounds[column].0, bounds[column].1);
+        }
+    } else {
+        for column in 0..dimensions {
+            trial[column] = if column == start || rng.random_range(0.0..1.0) < recombination {
+                mutant[column].clamp(bounds[column].0, bounds[column].1)
+            } else {
+                current[column]
+            };
+        }
+    }
 }
 
 /// Options for `basinhopping`.
@@ -9838,6 +10050,398 @@ mod tests {
 
     // ── Differential Evolution tests ───────────────────────────────
 
+    fn all_de_strategies() -> [crate::DeStrategy; 12] {
+        use crate::DeStrategy::*;
+        [
+            Best1Bin,
+            Best1Exp,
+            Rand1Bin,
+            Rand1Exp,
+            RandToBest1Bin,
+            RandToBest1Exp,
+            CurrentToBest1Bin,
+            CurrentToBest1Exp,
+            Best2Bin,
+            Best2Exp,
+            Rand2Bin,
+            Rand2Exp,
+        ]
+    }
+
+    #[test]
+    fn de_mutation_strategies_match_their_distinct_stencils() {
+        use crate::DeStrategy::*;
+        let donors = [1.0, 3.0, 7.0, 11.0, 17.0];
+        for (binomial, exponential, expected, zero_factor) in [
+            (Best1Bin, Best1Exp, 6.0, 8.0),
+            (Rand1Bin, Rand1Exp, -1.0, 1.0),
+            (RandToBest1Bin, RandToBest1Exp, 2.5, 1.0),
+            (CurrentToBest1Bin, CurrentToBest1Exp, 4.0, 2.0),
+            (Best2Bin, Best2Exp, 1.0, 8.0),
+            (Rand2Bin, Rand2Exp, -8.0, 1.0),
+        ] {
+            for strategy in [binomial, exponential] {
+                assert_eq!(
+                    strategy.mutant(2.0, 8.0, &donors, 0.5),
+                    expected,
+                    "{strategy:?}"
+                );
+                assert_eq!(
+                    strategy.mutant(2.0, 8.0, &donors, 0.0),
+                    zero_factor,
+                    "{strategy:?}"
+                );
+            }
+        }
+        // Intermediate sums overflow, but this best/2 mutant is finite.
+        let huge = 0.75 * f64::MAX;
+        let donors = [huge, huge, huge, huge, -huge];
+        assert_eq!(Best2Bin.mutant(0.0, 0.25, &donors, 0.5), 0.25);
+        assert_eq!(Rand2Bin.mutant(0.0, 0.25, &donors, 0.0), huge);
+    }
+
+    #[test]
+    fn de_donor_sampling_excludes_the_candidate_and_has_no_duplicates() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(57);
+        for count in 2..=5 {
+            let members = (count + 1).max(5);
+            for candidate in 0..members {
+                for _ in 0..30 {
+                    let donors = crate::select_de_samples(&mut rng, members, candidate, count);
+                    for (index, &donor) in donors[..count].iter().enumerate() {
+                        assert!(donor < members && donor != candidate);
+                        assert!(!donors[..index].contains(&donor));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn de_exponential_crossover_is_one_wrapping_block_and_always_mutates() {
+        use crate::DeStrategy;
+        use rand::SeedableRng;
+        let current = [0.0; 9];
+        let mutant = [1.0; 9];
+        let bounds = [(-2.0, 2.0); 9];
+        for strategy in [DeStrategy::Best1Bin, DeStrategy::Best1Exp] {
+            for seed in 0..50 {
+                for recombination in [0.0, 0.5, 1.0] {
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+                    let mut trial = [0.0; 9];
+                    crate::de_crossover(
+                        &mut rng,
+                        strategy,
+                        &current,
+                        &mutant,
+                        recombination,
+                        &bounds,
+                        &mut trial,
+                    );
+                    let changed = trial.iter().filter(|&&value| value == 1.0).count();
+                    assert!(changed >= 1);
+                    if recombination == 0.0 {
+                        assert_eq!(changed, 1);
+                    }
+                    if recombination == 1.0 {
+                        assert_eq!(changed, trial.len());
+                    }
+                    if strategy.exponential() {
+                        let transitions = (0..trial.len())
+                            .filter(|&i| trial[i] != trial[(i + 1) % trial.len()])
+                            .count();
+                        assert!(transitions <= 2, "not one contiguous block: {trial:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn de_supplied_population_is_clipped_and_warm_start_replaces_row_zero() {
+        let observed = std::cell::RefCell::new(Vec::new());
+        let population = vec![
+            vec![0.0, 9.0],
+            vec![-4.0, -9.0],
+            vec![4.0, 7.0],
+            vec![0.4, 2.0],
+            vec![0.8, 2.0],
+            vec![-0.8, 2.0],
+        ];
+        let result = differential_evolution(
+            |x| {
+                observed.borrow_mut().push(x.to_vec());
+                (x[0] - 0.25).powi(2)
+            },
+            &[(-1.0, 1.0), (2.0, 2.0)],
+            DifferentialEvolutionOptions {
+                initial_population: Some(population),
+                x0: Some(vec![0.25, 2.0]),
+                popsize: usize::MAX,
+                maxiter: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *observed.borrow(),
+            vec![
+                vec![0.25, 2.0],
+                vec![-1.0, 2.0],
+                vec![1.0, 2.0],
+                vec![0.4, 2.0],
+                vec![0.8, 2.0],
+                vec![-0.8, 2.0],
+            ]
+        );
+        assert_eq!(result.x, vec![0.25, 2.0]);
+        assert_eq!(result.fun, Some(0.0));
+        assert_eq!(result.nfev, 6);
+        assert_eq!(result.nit, 0);
+        assert!(!result.success);
+        assert_eq!(result.status, ConvergenceStatus::MaxIterations);
+    }
+
+    #[test]
+    fn de_validates_population_warm_start_and_mutation_before_callbacks() {
+        let invalid_options = [
+            DifferentialEvolutionOptions {
+                initial_population: Some(vec![vec![0.0; 2]; 4]),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                initial_population: Some(vec![vec![0.0]; 6]),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                initial_population: Some(vec![vec![f64::NAN, 0.0]; 6]),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                initial_population: Some(vec![vec![0.0; 2]; 5]),
+                strategy: crate::DeStrategy::Rand2Exp,
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                x0: Some(vec![0.0]),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                x0: Some(vec![0.0, 2.0]),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                x0: Some(vec![0.0, f64::NAN]),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                mutation: 2.0,
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                mutation: -0.01,
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                mutation_dither: Some((0.5, 2.0)),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                mutation_dither: Some((f64::NAN, 0.8)),
+                ..Default::default()
+            },
+            DifferentialEvolutionOptions {
+                mutation_dither: Some((-0.01, 0.8)),
+                ..Default::default()
+            },
+        ];
+        for options in invalid_options {
+            let error = differential_evolution(
+                |_| panic!("invalid options reached objective"),
+                &[(-1.0, 1.0); 2],
+                options,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                OptError::InvalidArgument { .. } | OptError::InvalidBounds { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn de_dithering_draws_one_mutation_factor_per_generation() {
+        // Increasing evaluation costs reject every trial, leaving the known
+        // initial population unchanged. Infer the factor from trial coordinates
+        // and every admissible donor difference, independently of RNG internals.
+        let points = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+        let observed = std::cell::RefCell::new(Vec::new());
+        let result = differential_evolution(
+            |x| {
+                let mut calls = observed.borrow_mut();
+                calls.push(x[0]);
+                calls.len() as f64
+            },
+            &[(-100.0, 100.0)],
+            DifferentialEvolutionOptions {
+                initial_population: Some(points.iter().map(|&x| vec![x]).collect()),
+                mutation_dither: Some((0.6, 0.7)),
+                maxiter: 3,
+                tol: 0.0,
+                seed: Some(42),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.nit, 3);
+        assert_eq!(result.nfev, 24);
+        let observed = observed.borrow();
+        assert_eq!(&observed[..points.len()], &points);
+        let mut factors = Vec::new();
+        for trials in observed[points.len()..].chunks_exact(points.len()) {
+            let mut common: Option<Vec<f64>> = None;
+            for (candidate, &trial) in trials.iter().enumerate() {
+                let mut possible = Vec::new();
+                for a in 0..points.len() {
+                    for b in 0..points.len() {
+                        if a == b || a == candidate || b == candidate {
+                            continue;
+                        }
+                        let factor = (trial - points[0]) / (points[a] - points[b]);
+                        if (0.6..0.7).contains(&factor) {
+                            possible.push(factor);
+                        }
+                    }
+                }
+                if let Some(common) = &mut common {
+                    common.retain(|a| possible.iter().any(|b| (a - b).abs() < 1e-12));
+                } else {
+                    common = Some(possible);
+                }
+            }
+            let common = common.unwrap();
+            assert!(
+                !common.is_empty(),
+                "a generation used different factors: {trials:?}"
+            );
+            factors.push(common[0]);
+        }
+        assert_eq!(factors.len(), 3);
+        assert!(
+            factors
+                .windows(2)
+                .any(|pair| (pair[0] - pair[1]).abs() > 1e-6),
+            "dithering never changed the generation's factor: {factors:?}"
+        );
+    }
+
+    #[test]
+    fn de_dither_ranges_are_order_independent_and_equal_endpoints_are_constant() {
+        let solve = |mutation, mutation_dither| {
+            differential_evolution(
+                |x| (x[0] - 0.75).powi(2) + (x[1] + 0.2).powi(2),
+                &[(-2.0, 2.0); 2],
+                DifferentialEvolutionOptions {
+                    strategy: crate::DeStrategy::RandToBest1Exp,
+                    mutation,
+                    mutation_dither,
+                    maxiter: 40,
+                    seed: Some(81),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        for (left, right) in [
+            (solve(0.6, None), solve(0.8, Some((0.6, 0.6)))),
+            (solve(0.8, Some((0.5, 1.2))), solve(0.8, Some((1.2, 0.5)))),
+        ] {
+            assert_eq!(left.x, right.x);
+            assert_eq!(left.fun, right.fun);
+            assert_eq!(left.nfev, right.nfev);
+            assert_eq!(left.nit, right.nit);
+        }
+    }
+
+    #[test]
+    fn de_all_strategies_solve_multimodal_ackley_reproducibly() {
+        let grid = [-4.5, -3.0, -1.5, -0.4, 0.4, 1.5, 3.0, 4.5];
+        let population: Vec<Vec<f64>> = grid
+            .iter()
+            .flat_map(|&x| grid.iter().map(move |&y| vec![x, y]))
+            .collect();
+        let ackley = |x: &[f64]| {
+            let square_mean = 0.5 * (x[0] * x[0] + x[1] * x[1]);
+            let cosine_mean =
+                0.5 * ((std::f64::consts::TAU * x[0]).cos() + (std::f64::consts::TAU * x[1]).cos());
+            20.0 + std::f64::consts::E
+                - 20.0 * (-0.2 * square_mean.sqrt()).exp()
+                - cosine_mean.exp()
+        };
+        for strategy in all_de_strategies() {
+            let options = DifferentialEvolutionOptions {
+                strategy,
+                initial_population: Some(population.clone()),
+                mutation_dither: Some((0.5, 1.0)),
+                maxiter: 1000,
+                tol: 1e-9,
+                atol: 1e-12,
+                seed: Some(731),
+                ..Default::default()
+            };
+            let first = differential_evolution(ackley, &[(-5.0, 5.0); 2], options.clone()).unwrap();
+            let second = differential_evolution(ackley, &[(-5.0, 5.0); 2], options).unwrap();
+            assert!(first.success, "{strategy:?}: {first:?}");
+            assert!(first.fun.unwrap().abs() < 1e-6, "{strategy:?}: {first:?}");
+            assert!(first.x.iter().all(|value| value.abs() < 1e-6));
+            assert_eq!(first.x, second.x, "{strategy:?}");
+            assert_eq!(first.fun, second.fun, "{strategy:?}");
+            assert_eq!(first.nfev, second.nfev, "{strategy:?}");
+            assert_eq!(first.nit, second.nit, "{strategy:?}");
+        }
+    }
+
+    #[test]
+    fn de_all_strategies_keep_extreme_finite_bounds_and_integer_singletons() {
+        let huge = 0.75 * f64::MAX;
+        let population = vec![
+            vec![-huge, 1.3],
+            vec![huge, 2.7],
+            vec![-huge, 2.2],
+            vec![huge, 1.7],
+            vec![0.0, 1.4],
+            vec![huge, 2.5],
+        ];
+        for strategy in all_de_strategies() {
+            let calls = std::cell::Cell::new(0);
+            let result = differential_evolution(
+                |x| {
+                    assert!(x[0].is_finite() && (-huge..=huge).contains(&x[0]));
+                    assert_eq!(x[1], 2.0);
+                    calls.set(calls.get() + 1);
+                    1.0
+                },
+                &[(-huge, huge), (1.2, 2.8)],
+                DifferentialEvolutionOptions {
+                    strategy,
+                    initial_population: Some(population.clone()),
+                    x0: Some(vec![0.0, 1.3]),
+                    integrality: vec![false, true],
+                    mutation: 1.9,
+                    maxiter: 1,
+                    seed: Some(19),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(result.success, "{strategy:?}: {result:?}");
+            assert_eq!(calls.get(), 12);
+            assert_eq!(result.nfev, calls.get());
+            assert_eq!(result.x[1], 2.0);
+        }
+    }
+
     #[test]
     fn de_small_objective_scale_does_not_cause_false_convergence() {
         // Multiplying an objective by an exact power of two changes neither
@@ -10246,27 +10850,69 @@ mod tests {
     }
 
     #[test]
-    fn de_rejects_population_too_small() {
-        let sphere = |x: &[f64]| -> f64 { x.iter().map(|xi| xi * xi).sum() };
-        let bounds = vec![(-1.0, 1.0)];
-        let opts = DifferentialEvolutionOptions {
-            popsize: 3,
-            ..Default::default()
-        };
-        let err = differential_evolution(sphere, &bounds, opts).unwrap_err();
-        assert!(matches!(err, crate::OptError::InvalidArgument { .. }));
+    fn de_generated_population_uses_scipy_minimum_size() {
+        // A small multiplier requests the minimum population, as in SciPy;
+        // rand/2 additionally needs five distinct donors besides the candidate.
+        for strategy in all_de_strategies() {
+            let result = differential_evolution(
+                |x| x[0] * x[0],
+                &[(-1.0, 1.0)],
+                DifferentialEvolutionOptions {
+                    strategy,
+                    popsize: 3,
+                    maxiter: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let expected = match strategy {
+                crate::DeStrategy::Rand2Bin | crate::DeStrategy::Rand2Exp => 6,
+                _ => 5,
+            };
+            assert_eq!(result.nfev, expected, "{strategy:?}");
+            assert_eq!(result.nit, 0);
+            assert!(!result.success);
+        }
     }
 
     #[test]
-    fn de_rejects_zero_iteration_budget() {
+    fn de_population_size_counts_only_free_variables() {
+        for (bounds, expected) in [
+            (vec![(-1.0, 1.0), (2.0, 2.0), (-3.0, 3.0)], 14),
+            (vec![(1.0, 1.0), (2.0, 2.0), (3.0, 3.0)], 7),
+        ] {
+            let result = differential_evolution(
+                |x| x.iter().map(|value| value * value).sum(),
+                &bounds,
+                DifferentialEvolutionOptions {
+                    popsize: 7,
+                    maxiter: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.nfev, expected);
+            assert_eq!(result.nit, 0);
+            assert!(!result.success);
+            for (&value, &(lower, upper)) in result.x.iter().zip(&bounds) {
+                assert!((lower..=upper).contains(&value));
+            }
+        }
+    }
+
+    #[test]
+    fn de_zero_iteration_budget_evaluates_only_the_initial_population() {
         let sphere = |x: &[f64]| -> f64 { x.iter().map(|xi| xi * xi).sum() };
         let bounds = vec![(-1.0, 1.0)];
         let opts = DifferentialEvolutionOptions {
             maxiter: 0,
             ..Default::default()
         };
-        let err = differential_evolution(sphere, &bounds, opts).unwrap_err();
-        assert!(matches!(err, crate::OptError::InvalidArgument { .. }));
+        let result = differential_evolution(sphere, &bounds, opts).unwrap();
+        assert_eq!(result.nfev, 15);
+        assert_eq!(result.nit, 0);
+        assert!(!result.success);
+        assert_eq!(result.status, ConvergenceStatus::MaxIterations);
     }
 
     #[test]

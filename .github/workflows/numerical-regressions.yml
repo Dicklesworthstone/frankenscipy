@@ -105,6 +105,9 @@ jobs:
               cargo test --locked -p fsci-opt --test linear_least_squares_scipy -- --nocapture
               ;;
             global-optimization)
+              cargo test --locked -p fsci-opt --lib tests::de_ -- --nocapture
+              cargo test --locked -p fsci-opt --lib differential_evolution_rosen_5d_seed_is_bit_identical -- --nocapture
+              cargo test --locked -p fsci-opt --test differential_evolution_constraints -- --nocapture
               cargo test --locked -p fsci-opt --lib milp -- --nocapture
               cargo test --locked -p fsci-opt --lib shgo -- --nocapture
               cargo test --locked -p fsci-opt --test milp_scipy -- --nocapture

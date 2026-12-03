@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fsci_opt::{
-    Constraint, ConvergenceStatus, DifferentialEvolutionOptions, LinearConstraint,
+    Constraint, ConvergenceStatus, DeStrategy, DifferentialEvolutionOptions, LinearConstraint,
     NonlinearConstraint, OptError, differential_evolution, differential_evolution_constrained,
     differential_evolution_with_constraints,
 };
@@ -150,7 +150,8 @@ fn converted_native_object_is_evaluated_once_per_candidate() {
     )
     .unwrap();
     assert!(result.success);
-    assert_eq!(result.nfev, 20);
+    // Both coordinates are fixed: the population uses max(1, free variables).
+    assert_eq!(result.nfev, 10);
     assert_eq!(objective_calls.get(), result.nfev);
     assert_eq!(NATIVE_CALLS.with(Cell::get), result.nfev);
 }
@@ -459,4 +460,304 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
         "Structured DE: 4 live SciPy comparisons, including an infeasible negative control; SciPy {}, NumPy {}",
         oracle.scipy, oracle.numpy
     );
+}
+
+fn de_feature_oracle(script: &str) -> Option<serde_json::Value> {
+    let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").as_deref() == Ok("1");
+    let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".into());
+    let available = Command::new(&python)
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .args(["-c", "import scipy; import numpy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(!required, "required SciPy oracle unavailable via {python}");
+        eprintln!("SKIP differential-evolution feature oracle: missing SciPy; compared cases = 0");
+        return None;
+    }
+    let output = Command::new(&python)
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .args(["-c", script])
+        .output()
+        .expect("launch differential-evolution feature oracle");
+    assert!(
+        output.status.success(),
+        "SciPy oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("SciPy oracle JSON");
+    if required {
+        assert_eq!(oracle["scipy"].as_str(), Some("1.17.1"));
+        assert_eq!(oracle["numpy"].as_str(), Some("2.4.3"));
+    }
+    Some(oracle)
+}
+
+#[test]
+fn initial_population_warm_start_and_fixed_bounds_match_live_scipy() {
+    #[derive(Deserialize)]
+    struct Reference {
+        x: Vec<f64>,
+        fun: f64,
+        nfev: usize,
+        nit: usize,
+        success: bool,
+        calls: Vec<Vec<f64>>,
+    }
+
+    let script = r#"
+import json
+import numpy as np
+import scipy
+from scipy.optimize import differential_evolution
+
+population = [[-3., 5.], [.5, -4.], [.8, 8.], [.1, .7], [1.2, .4], [-.3, -.1]]
+integers = [[-2.2, 3.], [.6, -4.], [1.5, 4.], [2.7, .7], [4.2, .4], [3.5, -.1]]
+cases = [
+    ([(0., 1.), (-2., 2.)], population, None, 1, None),
+    ([(0., 1.), (-2., 2.)], population, [.25, -.5], 999, None),
+    ([(1., 1.), (2., 2.)], 'random', None, 5, None),
+    ([(-1., 1.), (2., 2.)], 'random', [.25, 2.], 7, None),
+    ([(0., 4.), (-2., 2.)], integers, [2.25, -.5], 1, [True, False]),
+]
+rows = []
+for bounds, init, x0, popsize, integrality in cases:
+    calls = []
+    def objective(x):
+        calls.append(x.tolist())
+        return (x[0]-.25)**2 + (x[1]+.5)**2 + .125
+    result = differential_evolution(objective, bounds, init=init, x0=x0,
+        integrality=integrality, popsize=popsize, maxiter=0, seed=42, polish=False)
+    rows.append(dict(x=result.x.tolist(), fun=float(result.fun), nfev=int(result.nfev),
+                     nit=int(result.nit), success=bool(result.success), calls=calls))
+print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows), allow_nan=False))
+"#;
+    let Some(oracle) = de_feature_oracle(script) else {
+        return;
+    };
+    let rows: Vec<Reference> = serde_json::from_value(oracle["rows"].clone()).unwrap();
+    assert_eq!(rows.len(), 5);
+    let population = vec![
+        vec![-3.0, 5.0],
+        vec![0.5, -4.0],
+        vec![0.8, 8.0],
+        vec![0.1, 0.7],
+        vec![1.2, 0.4],
+        vec![-0.3, -0.1],
+    ];
+    let integers = vec![
+        vec![-2.2, 3.0],
+        vec![0.6, -4.0],
+        vec![1.5, 4.0],
+        vec![2.7, 0.7],
+        vec![4.2, 0.4],
+        vec![3.5, -0.1],
+    ];
+    let mut compared = 0;
+    for (case, reference) in rows.iter().enumerate() {
+        let (bounds, initial_population, x0, popsize, integrality) = match case {
+            0 => (
+                [(0.0, 1.0), (-2.0, 2.0)],
+                Some(population.clone()),
+                None,
+                1,
+                Vec::new(),
+            ),
+            1 => (
+                [(0.0, 1.0), (-2.0, 2.0)],
+                Some(population.clone()),
+                Some(vec![0.25, -0.5]),
+                999,
+                Vec::new(),
+            ),
+            2 => ([(1.0, 1.0), (2.0, 2.0)], None, None, 5, Vec::new()),
+            3 => (
+                [(-1.0, 1.0), (2.0, 2.0)],
+                None,
+                Some(vec![0.25, 2.0]),
+                7,
+                Vec::new(),
+            ),
+            4 => (
+                [(0.0, 4.0), (-2.0, 2.0)],
+                Some(integers.clone()),
+                Some(vec![2.25, -0.5]),
+                1,
+                vec![true, false],
+            ),
+            _ => unreachable!(),
+        };
+        let observed = std::cell::RefCell::new(Vec::new());
+        let result = differential_evolution(
+            |x| {
+                observed.borrow_mut().push(x.to_vec());
+                (x[0] - 0.25).powi(2) + (x[1] + 0.5).powi(2) + 0.125
+            },
+            &bounds,
+            DifferentialEvolutionOptions {
+                initial_population,
+                x0,
+                popsize,
+                integrality,
+                maxiter: 0,
+                seed: Some(42),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("initialization case {case}: {error}"));
+        assert_eq!(result.nfev, reference.nfev, "case {case}");
+        assert_eq!(result.nit, reference.nit, "case {case}");
+        assert_eq!(result.nit, 0);
+        assert_eq!(result.success, reference.success, "case {case}");
+        assert!(!result.success, "initialization alone is not convergence");
+        assert_eq!(result.status, ConvergenceStatus::MaxIterations);
+        assert_eq!(result.x.len(), reference.x.len());
+        for (actual, expected) in result.x.iter().zip(&reference.x) {
+            assert!((actual - expected).abs() < 1e-12, "case {case}: {result:?}");
+        }
+        assert!((result.fun.unwrap() - reference.fun).abs() < 1e-12);
+        let observed = observed.borrow();
+        assert_eq!(observed.len(), result.nfev);
+        assert_eq!(reference.calls.len(), reference.nfev);
+        for point in observed.iter() {
+            for (&value, &(lower, upper)) in point.iter().zip(&bounds) {
+                assert!(value.is_finite() && (lower..=upper).contains(&value));
+            }
+            if case == 4 {
+                assert_eq!(point[0].fract(), 0.0);
+            }
+        }
+        // Random generators differ. Case 3 compares its supplied warm start,
+        // fixed coordinate, population size and best result instead of RNG bits.
+        let count = if case == 3 { 1 } else { observed.len() };
+        for (actual, expected) in observed.iter().zip(&reference.calls).take(count) {
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12, "case {case}");
+            }
+        }
+        compared += 1;
+    }
+    assert_eq!(compared, rows.len());
+    eprintln!("DE initialization: compared {compared}/5 live SciPy cases");
+}
+
+#[test]
+fn all_mutation_strategies_with_dithering_match_live_scipy_ackley() {
+    #[derive(Deserialize)]
+    struct Reference {
+        strategy: String,
+        x: Vec<f64>,
+        fun: f64,
+        success: bool,
+        nit: usize,
+        nfev: usize,
+    }
+
+    let script = r#"
+import json
+import numpy as np
+import scipy
+from scipy.optimize import differential_evolution
+
+grid = [-4.5, -3., -1.5, -.4, .4, 1.5, 3., 4.5]
+population = np.array([[x, y] for x in grid for y in grid])
+def ackley(x):
+    square_mean = .5*(x[0]*x[0] + x[1]*x[1])
+    cosine_mean = .5*(np.cos(2*np.pi*x[0]) + np.cos(2*np.pi*x[1]))
+    return 20. + np.e - 20.*np.exp(-.2*np.sqrt(square_mean)) - np.exp(cosine_mean)
+rows = []
+for family in ['best1', 'rand1', 'randtobest1', 'currenttobest1', 'best2', 'rand2']:
+    for crossover in ['bin', 'exp']:
+        strategy = family + crossover
+        result = differential_evolution(ackley, [(-5., 5.)]*2, strategy=strategy,
+            init=population, mutation=(.5, 1.), recombination=.7,
+            maxiter=1000, tol=1e-9, atol=1e-12, seed=731, polish=False)
+        rows.append(dict(strategy=strategy, x=result.x.tolist(), fun=float(result.fun),
+                         success=bool(result.success), nit=int(result.nit), nfev=int(result.nfev)))
+print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows), allow_nan=False))
+"#;
+    let Some(oracle) = de_feature_oracle(script) else {
+        return;
+    };
+    let rows: Vec<Reference> = serde_json::from_value(oracle["rows"].clone()).unwrap();
+    assert_eq!(rows.len(), 12);
+    let strategies = [
+        DeStrategy::Best1Bin,
+        DeStrategy::Best1Exp,
+        DeStrategy::Rand1Bin,
+        DeStrategy::Rand1Exp,
+        DeStrategy::RandToBest1Bin,
+        DeStrategy::RandToBest1Exp,
+        DeStrategy::CurrentToBest1Bin,
+        DeStrategy::CurrentToBest1Exp,
+        DeStrategy::Best2Bin,
+        DeStrategy::Best2Exp,
+        DeStrategy::Rand2Bin,
+        DeStrategy::Rand2Exp,
+    ];
+    let names = [
+        "best1bin",
+        "best1exp",
+        "rand1bin",
+        "rand1exp",
+        "randtobest1bin",
+        "randtobest1exp",
+        "currenttobest1bin",
+        "currenttobest1exp",
+        "best2bin",
+        "best2exp",
+        "rand2bin",
+        "rand2exp",
+    ];
+    let grid = [-4.5, -3.0, -1.5, -0.4, 0.4, 1.5, 3.0, 4.5];
+    let population: Vec<Vec<f64>> = grid
+        .iter()
+        .flat_map(|&x| grid.iter().map(move |&y| vec![x, y]))
+        .collect();
+    let ackley = |x: &[f64]| {
+        let square_mean = 0.5 * (x[0] * x[0] + x[1] * x[1]);
+        let cosine_mean =
+            0.5 * ((std::f64::consts::TAU * x[0]).cos() + (std::f64::consts::TAU * x[1]).cos());
+        20.0 + std::f64::consts::E - 20.0 * (-0.2 * square_mean.sqrt()).exp() - cosine_mean.exp()
+    };
+    let mut compared = 0;
+    for ((strategy, name), reference) in strategies.into_iter().zip(names).zip(&rows) {
+        assert_eq!(reference.strategy, name);
+        assert!(
+            reference.success && reference.fun.abs() < 1e-6,
+            "SciPy {name} did not solve Ackley"
+        );
+        assert!(reference.nit > 0 && reference.nfev > population.len());
+        let result = differential_evolution(
+            ackley,
+            &[(-5.0, 5.0); 2],
+            DifferentialEvolutionOptions {
+                strategy,
+                initial_population: Some(population.clone()),
+                mutation_dither: Some((0.5, 1.0)),
+                maxiter: 1000,
+                tol: 1e-9,
+                atol: 1e-12,
+                seed: Some(731),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(result.success, "{name}: {result:?}");
+        assert!(result.nit > 0 && result.nfev > population.len());
+        assert!(result.fun.unwrap().abs() < 1e-6, "{name}: {result:?}");
+        assert_eq!(result.x.len(), reference.x.len());
+        for (actual, expected) in result.x.iter().zip(&reference.x) {
+            assert!(actual.abs() < 1e-6 && expected.abs() < 1e-6, "{name}");
+            assert!((actual - expected).abs() < 2e-6, "{name}");
+        }
+        assert!((result.fun.unwrap() - reference.fun).abs() < 1e-6, "{name}");
+        compared += 1;
+    }
+    assert_eq!(compared, rows.len());
+    eprintln!("DE strategies and dithering: compared {compared}/12 live SciPy Ackley cases");
 }

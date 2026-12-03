@@ -1072,6 +1072,47 @@ unless its lower bound is also zero; use the absolute gap for that case.
 An unbounded continuous relaxation triggers a mixed-integer feasibility search
 before an unbounded result is reported.
 
+##### Differential evolution with a supplied population
+
+`differential_evolution` supports the `Best1`, `Rand1`, `RandToBest1`,
+`CurrentToBest1`, `Best2` and `Rand2` strategy families, each with `Bin`
+(binomial) or `Exp` (contiguous, wrapping) crossover. `mutation_dither` draws
+one mutation factor per generation and shares it across that generation's
+candidates; the example uses factors in `[0.5, 1.0)`.
+
+```rust
+use fsci_opt::{differential_evolution, DeStrategy, DifferentialEvolutionOptions};
+
+let population = vec![
+    vec![-4.0, -3.0], vec![-2.0, 3.0], vec![0.0, -4.0],
+    vec![2.0, 1.0], vec![4.0, 4.0], vec![1.0, -2.0],
+];
+let result = differential_evolution(
+    |x| (x[0] - 0.75).powi(2) + (x[1] + 0.2).powi(2),
+    &[(-5.0, 5.0); 2],
+    DifferentialEvolutionOptions {
+        strategy: DeStrategy::RandToBest1Exp,
+        mutation_dither: Some((0.5, 1.0)),
+        initial_population: Some(population),
+        x0: Some(vec![1.0, -0.5]),
+        seed: Some(42),
+        maxiter: 500,
+        atol: 1e-12,
+        ..Default::default()
+    },
+).expect("valid differential-evolution inputs");
+println!("x = {:?}, success = {}, status = {:?}",
+    result.x, result.success, result.status);
+```
+
+Supplied rows are in parameter units, clipped to the bounds, and override
+`popsize`; provide at least five finite rows, or six for either `Rand2`
+strategy. The bounded warm start `x0` replaces the first row before evaluation.
+Without a supplied population, initialization is uniform random. No local
+polishing is performed. Inspect `success` and `status` when the budget ends;
+`maxiter = 0` evaluates only the initial population and returns its best member
+with `nit = 0`, `success = false` and `MaxIterations`.
+
 ##### Simplicial global optimization
 
 `shgo_with_options` selects local starts from the minima of a Freudenthal
