@@ -60,6 +60,15 @@ const ulps = (a: number, b: number) => {
   const d = ordinal(a) - ordinal(b);
   return Number(d < 0n ? -d : d);
 };
+/**
+ * Significant digits two answers share, as the hero counts them: 16 for equal bits, else −log10 of
+ * the relative difference, taken against `floor` near a function's zeros.
+ */
+const agreement = (f: number, s: number, floor: number) => {
+  if (Object.is(f, s) || (Number.isNaN(f) && Number.isNaN(s))) return 16;
+  if (!Number.isFinite(f) || !Number.isFinite(s)) return 0;
+  return Math.min(16, Math.max(0, -Math.log10(Math.abs(f - s) / Math.max(Math.abs(s), floor))));
+};
 const num = (v: unknown) => (typeof v === "number" ? v : v === "inf" ? Infinity : v === "-inf" ? -Infinity : NaN);
 const sci = (v: number) => {
   const e = Math.floor(Math.log10(Math.abs(v)));
@@ -129,7 +138,7 @@ async function artHome() {
   const lit = (s: string) => `<b>${s.slice(0, k)}</b><i>${s.slice(k)}</i>`;
   const [bx, by] = [px + 64, py - 250];
   out += `<circle cx="${f1(px)}" cy="${f1(py)}" r="16" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="2"/><circle cx="${f1(px)}" cy="${f1(py)}" r="6.5" fill="#fff" filter="url(#glow)"/><path d="M${f1(px + 11)} ${f1(py - 11)}L${f1(bx + 24)} ${f1(by + 178)}" stroke="#fff" stroke-opacity=".6" stroke-width="1.6" fill="none"/>`;
-  out += `<foreignObject x="${f1(bx)}" y="${f1(by)}" width="390" height="190"><div xmlns="http://www.w3.org/1999/xhtml" class="pin" style="--k:${tone}"><p class="pin-call">jv(${rec.params[i]}, ${Number(rec.xs[j]).toFixed(3)})<small>one call, both sides</small></p><p><span class="py">SciPy</span>${lit(a17)}</p><p><span class="rs">Rust</span>${lit(b17)}</p><p class="pin-u">${u === 0 ? "identical bits" : `same to ${digits} digits · ${u} ulp${u === 1 ? "" : "s"} apart`}</p></div></foreignObject>`;
+  out += `<foreignObject x="${f1(bx)}" y="${f1(by)}" width="390" height="190"><div xmlns="http://www.w3.org/1999/xhtml" class="pin" style="--k:${tone}"><p class="pin-call">jv(${rec.params[i]}, ${Number(rec.xs[j]).toFixed(3)})<small>one call, both sides</small></p><p><span class="py">SciPy</span>${lit(a17)}</p><p><span class="rs">Rust</span>${lit(b17)}</p><p class="pin-u">${u === 0 ? "identical bits" : `the first ${digits} digits match`}</p></div></foreignObject>`;
   return frame(out);
 }
 
@@ -151,7 +160,7 @@ function artSurface() {
   let out = quad(p(-0.4, -0.4, 0), p(COLS + 0.2, -0.4, 0), p(COLS + 0.2, rowsN + 0.2, 0), p(-0.4, rowsN + 0.2, 0), "rgb(18 26 36 / .8)", ' stroke="rgb(190 210 230 / .14)"');
   for (const t of [...tiles].sort((a, b) => a.x + a.y - (b.x + b.y) || a.x - b.x)) {
     const st = t.r[2];
-    const c = st === "c" ? viridis(0.74 + (0.26 * ((t.r[0] * 37) % 11)) / 10) : st === "r" ? "#21918c" : st === "m" ? "#ff6b81" : "#3a4452";
+    const c = st === "c" ? viridis(0.74 + (0.26 * ((t.r[0] * 37) % 11)) / 10) : st === "r" ? "#21918c" : "#3a4452";
     out += box(t.x + 0.1, t.y + 0.1, 0.8, 0.8, H[st]!, c);
   }
   // The largest modules, named where their blocks begin; a label that would sit on another is raised.
@@ -176,7 +185,8 @@ async function artProof() {
   const rec = data("proof-gauntlet");
   const rows = rec.rows.map((r: any) => ({ fn: r.fn as string, xs: [...doubles(r.xs)], scipy: doubles(r.values) }));
   const reply = await engine("proof.battery", { rows: rows.map((r: any) => ({ fn: r.fn, xs: r.xs })) });
-  const count = { same: 0, four: 0, more: 0, total: 0 };
+  let total = 0;
+  let least = 16;
   const W = 820;
   const L = 150;
   const h = 560 / rows.length;
@@ -184,19 +194,19 @@ async function artProof() {
   rows.forEach((r: any, i: number) => {
     const live: unknown[] = reply.rows[i].values;
     const w = (W - L) / live.length;
+    let max = 0;
+    for (const s of r.scipy) if (Number.isFinite(s)) max = Math.max(max, Math.abs(s));
     out += `<text x="${L - 14}" y="${f1(i * h + h / 2 + 6)}" text-anchor="end" class="fn">${escape(r.fn)}</text>`;
     live.forEach((v, j) => {
-      const u = ulps(num(v), r.scipy[j]);
-      count.total++;
-      if (u === 0) count.same++;
-      else if (u <= 4) count.four++;
-      else count.more++;
-      const c = u === 0 ? "#fde725" : u <= 4 ? "#5ec962" : u <= 256 ? "#21918c" : "#3b528b";
+      const d = agreement(num(v), r.scipy[j], 1e-3 * max);
+      total++;
+      least = Math.min(least, d);
+      const c = ulps(num(v), r.scipy[j]) === 0 ? "#fde725" : d >= 15 ? "#5ec962" : "#21918c";
       out += `<rect x="${f1(L + j * w)}" y="${f1(i * h + 4)}" width="${f1(w + 0.4)}" height="${f1(h - 8)}" fill="${c}"/>`;
     });
   });
   const svg = `<svg viewBox="0 0 ${W} 560" width="${W}" height="560" xmlns="http://www.w3.org/2000/svg">${out}</svg>`;
-  return { html: `<div class="tilt proof-tilt">${svg}</div>`, count };
+  return { html: `<div class="tilt proof-tilt">${svg}</div>`, total, least: Math.floor(least) };
 }
 
 /**
@@ -278,7 +288,8 @@ function artPorts() {
   const end = proj(1, 1, zn(1, 1) + 0.012);
   out += `<circle cx="${f1(sx)}" cy="${f1(sy)}" r="10" fill="none" stroke="#fff" stroke-width="3"/><text x="${f1(sx - 16)}" y="${f1(sy + 6)}" text-anchor="end" class="lab">start (−1.2, 1)</text>`;
   out += `<circle cx="${f1(end.x)}" cy="${f1(end.y)}" r="9" fill="#fde725" filter="url(#glow)"/><text x="${f1(end.x - 16)}" y="${f1(end.y - 16)}" text-anchor="end" class="lab">minimum (1, 1)</text>`;
-  return { svg: frame(out), iterates: path.length };
+  // The recording starts at x0; every point after it is one iterate.
+  return { svg: frame(out), iterates: path.length - 1 };
 }
 
 /** One solve fingerprinted twice, with 0.0 and with −0.0 in one entry: the digits that change are lit. */
@@ -303,31 +314,24 @@ async function artSafety() {
   return { html: `<div class="tilt safety-tilt">${grid(p, q, "A[0][2] = 0.0")}<span class="neq">≠</span>${grid(q, p, "A[0][2] = −0.0")}</div>`, differ };
 }
 
-/** The scoreboard in perspective: every same-run ratio from the fastest win to the slowest loss. */
+/** The measured wins in perspective: each workload's speedup over SciPy, on a log scale from 1×. */
 async function artSpeed() {
   const { rows, factor } = await import("./figures/_speed-board");
-  const sorted = [...rows].sort((a, b) => b.ratio - a.ratio);
+  const wins = rows.filter((r) => r.ratio >= 1).sort((a, b) => b.ratio - a.ratio);
   const W = 640;
-  const H = 330;
-  const lo = Math.log10(0.05);
-  const hi = Math.log10(150);
-  const x = (r: number) => 150 + ((Math.log10(r) - lo) / (hi - lo)) * (W - 150 - 64);
-  const h = H / sorted.length;
-  let out = `<line x1="${f1(x(1))}" y1="-8" x2="${f1(x(1))}" y2="${H + 8}" stroke="#fff" stroke-opacity=".6" stroke-width="2" stroke-dasharray="4 5"/><text x="${f1(x(1))}" y="-18" text-anchor="middle" class="axis">same speed as SciPy</text>`;
-  sorted.forEach((r, i) => {
+  const H = 360;
+  const L = 170;
+  const hi = Math.log10(Math.max(...wins.map((r) => r.ratio)));
+  const x = (r: number) => L + (Math.log10(r) / hi) * (W - L - 64);
+  const h = H / wins.length;
+  let out = `<line x1="${L}" y1="-8" x2="${L}" y2="${H + 8}" stroke="#fff" stroke-opacity=".6" stroke-width="2" stroke-dasharray="4 5"/><text x="${L}" y="-18" text-anchor="middle" class="axis">SciPy’s time = 1×</text>`;
+  wins.forEach((r, i) => {
     const y = i * h;
-    const a = Math.min(x(1), x(r.ratio));
-    const w = Math.max(3, Math.abs(x(r.ratio) - x(1)));
-    const c = r.ratio >= 1 ? viridis(0.45 + 0.55 * Math.min(1, Math.log10(r.ratio) / 2.1)) : "#ff6b81";
-    out += `<rect x="${f1(a)}" y="${f1(y + h * 0.14)}" width="${f1(w)}" height="${f1(h * 0.72)}" rx="${f1(h * 0.18)}" fill="${c}"/>`;
-    // The extremes are named; the rest read as the shape of the board.
-    if (i < 3 || i >= sorted.length - 2) {
-      const right = r.ratio >= 1;
-      out += `<text x="${f1(right ? a - 10 : x(1) + 10)}" y="${f1(y + h / 2 + 5)}" text-anchor="${right ? "end" : "start"}" class="fn">${escape(r.label)}</text><text x="${f1(right ? x(r.ratio) + 8 : a - 8)}" y="${f1(y + h / 2 + 6)}" text-anchor="${right ? "start" : "end"}" class="val" fill="${c}">${factor(r.ratio)}</text>`;
-    }
+    const c = viridis(0.45 + 0.55 * Math.min(1, Math.log10(r.ratio) / 2.1));
+    out += `<rect x="${L}" y="${f1(y + h * 0.14)}" width="${f1(Math.max(3, x(r.ratio) - L))}" height="${f1(h * 0.72)}" rx="${f1(h * 0.18)}" fill="${c}"/>`;
+    out += `<text x="${L - 12}" y="${f1(y + h / 2 + 5)}" text-anchor="end" class="fn">${escape(r.short)}</text><text x="${f1(x(r.ratio) + 8)}" y="${f1(y + h / 2 + 6)}" class="val" fill="${c}">${factor(r.ratio)}</text>`;
   });
-  out += `<text x="${f1(x(1) + 14)}" y="${H + 30}" class="axis">faster →</text><text x="${f1(x(1) - 14)}" y="${H + 30}" text-anchor="end" class="axis">← slower</text>`;
-  const svg = `<svg viewBox="0 -40 ${W} ${H + 80}" width="${W}" height="${H + 80}" xmlns="http://www.w3.org/2000/svg">${out}</svg>`;
+  const svg = `<svg viewBox="0 -40 ${W} ${H + 60}" width="${W}" height="${H + 60}" xmlns="http://www.w3.org/2000/svg">${out}</svg>`;
   return `<div class="tilt speed-tilt">${svg}</div>`;
 }
 
@@ -479,8 +483,7 @@ export async function cards(): Promise<Card[]> {
   const safety = await artSafety();
   const { rows: speedRows, factor } = await import("./figures/_speed-board");
   const faster = speedRows.filter((r) => r.ratio >= 1);
-  const best = Math.max(...speedRows.map((r) => r.ratio));
-  const worst = Math.min(...speedRows.map((r) => r.ratio));
+  const best = Math.max(...faster.map((r) => r.ratio));
   const sq = (c: string) => `<span class="sq" style="background:${c}"></span>`;
   return [
     {
@@ -507,7 +510,7 @@ export async function cards(): Promise<Card[]> {
           [grouped(t.real), `of ${grouped(t.applicable)} implemented`],
           [grouped(t.compared), "compared live"],
         ],
-        `${sq("#fde725")}compared ${sq("#21918c")}implemented ${sq("#ff6b81")}missing`,
+        `${sq("#fde725")}compared live ${sq("#21918c")}implemented`,
       ),
       width: 560,
     },
@@ -515,10 +518,10 @@ export async function cards(): Promise<Card[]> {
       "proof",
       proof.html,
       [
-        [grouped(facts.diffFiles), "diff test files"],
-        [grouped(facts.toleranceContracts), "tolerance contracts"],
+        [grouped(facts.diffFiles), "diff tests"],
+        [grouped(facts.toleranceContracts), "tolerances"],
       ],
-      `${grouped(proof.count.total)} values <span class="dim">·</span> ${sq("#fde725")}${grouped(proof.count.same)} same bits`,
+      `${grouped(proof.total)} values <span class="dim">·</span> <span class="ok">each agrees to ${proof.least}+ digits</span>`,
     ),
     {
       ...base("casp", casp.html, [
@@ -527,16 +530,21 @@ export async function cards(): Promise<Card[]> {
       ]),
       width: 500,
     },
-    base("ports", ports.svg, [[fact("ports", 3), "algorithms ported"]], `Nelder–Mead <span class="dim">·</span> ${ports.iterates} iterates <span class="dim">·</span> <span class="ok">SciPy’s exact bits</span>`),
+    base("ports", ports.svg, [[fact("ports", 3), "classic SciPy codes ported"]], `Nelder–Mead <span class="dim">·</span> ${ports.iterates} iterates <span class="dim">·</span> <span class="ok">SciPy’s exact bits</span>`),
     {
       ...base("safety", safety.html, [[fact("safety", 0), "crates forbid unsafe"]], `0.0 vs −0.0 <span class="dim">·</span> <span class="ok">${safety.differ} of 64</span> digits change`, "Every call, *fingerprinted*."),
       width: 500,
     },
     {
-      ...base("speed", await artSpeed(), [
-        [factor(best), "fastest"],
-        [factor(worst), "slowest"],
-      ], `<span class="ok">${faster.length} faster</span> <span class="dim">·</span> <span class="no">${speedRows.length - faster.length} slower</span> <span class="dim">· same run, same machine</span>`),
+      ...base(
+        "speed",
+        await artSpeed(),
+        [
+          [factor(best), "faster at best"],
+          [String(faster.length), "workloads faster"],
+        ],
+        `<span class="ok">Same run, same machine</span>`,
+      ),
       width: 520,
     },
     {

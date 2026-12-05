@@ -135,14 +135,20 @@
 .on .ci-tick svg {
   opacity: 1;
 }
+/*
+ * A name never splits: it takes the largest size, up to its normal one, at which it fits the tile
+ * (--len is its length without the prefix; the room left is the tile less its padding and tick).
+ * The prefix may wrap onto a line of its own.
+ */
 .ci-tile .ci-tn {
+  --room: calc(100cqi - 2.6rem);
   padding-right: 1.3rem;
-  font-size: 0.95rem;
+  font-size: clamp(0.58rem, calc(var(--room) / (var(--len, 8) * 0.56)), 0.95rem);
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: -0.02em;
-  hyphens: auto;
-  overflow-wrap: anywhere;
+  hyphens: manual;
+  overflow-wrap: normal;
 }
 .ci-pre {
   font-weight: 500;
@@ -161,7 +167,7 @@
 /* The tile's words give way as it shrinks: first the prefix and the units, then the size, then the box. */
 @container (min-width: 13rem) and (min-height: 8rem) {
   .ci-tile .ci-tn {
-    font-size: 1.3rem;
+    font-size: clamp(0.58rem, calc(var(--room) / (var(--len, 8) * 0.56)), 1.3rem);
   }
   .ci-tm b {
     font-size: 1.45rem;
@@ -171,6 +177,14 @@
   .ci-pre,
   .ci-tw {
     display: none;
+  }
+}
+/* On a narrow tile the name starts under the tick, so it can use the tile's whole width. */
+@container (max-width: 9rem) {
+  .ci-tile .ci-tn {
+    --room: calc(100cqi - 1.3rem);
+    padding-top: 1.15rem;
+    padding-right: 0;
   }
 }
 @container (max-height: 4.2rem) {
@@ -185,8 +199,10 @@
 }
 @container (max-width: 4.6rem) {
   .ci-tile .ci-tn {
+    --room: calc(100cqi - 0.9rem);
+    padding-top: 0;
     padding-right: 0;
-    font-size: 0.74rem;
+    font-size: clamp(0.5rem, calc(var(--room) / (var(--len, 8) * 0.56)), 0.74rem);
     letter-spacing: -0.03em;
   }
   .ci-tm b {
@@ -398,7 +414,7 @@
   fill: #fff;
 }
 .mgp-m {
-  fill: rgb(255 107 129 / 0.6);
+  fill: rgb(255 255 255 / 0.08);
 }
 .mgp-r {
   fill: #21918c;
@@ -436,9 +452,6 @@
 }
 .mg-key .r {
   --k: #21918c;
-}
-.mg-key .m {
-  --k: rgb(255 107 129 / 0.6);
 }
 .mg-panels {
   min-width: 0;
@@ -601,9 +614,9 @@
   border-color: rgb(95 211 141 / 0.22);
   background: linear-gradient(180deg, rgb(95 211 141 / 0.05), transparent 10rem);
 }
-.fit-col.no {
-  border-color: rgb(246 196 83 / 0.22);
-  background: linear-gradient(180deg, rgb(246 196 83 / 0.045), transparent 10rem);
+.fit-col.gets {
+  border-color: color-mix(in srgb, var(--chapter) 26%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--chapter) 6%, transparent), transparent 10rem);
 }
 .fit-col h4 {
   display: flex;
@@ -626,10 +639,10 @@
   box-shadow: inset 0 0 0 1px rgb(95 211 141 / 0.4);
   color: var(--ok);
 }
-.fit-col.no .fit-mark {
-  background: rgb(246 196 83 / 0.12);
-  box-shadow: inset 0 0 0 1px rgb(246 196 83 / 0.38);
-  color: var(--warn);
+.fit-col.gets .fit-mark {
+  background: color-mix(in srgb, var(--chapter) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--chapter) 40%, transparent);
+  color: var(--chapter);
 }
 .fit-mark svg {
   width: 0.95rem;
@@ -665,9 +678,9 @@
   background: rgb(95 211 141 / 0.1);
   color: var(--ok);
 }
-.fit-col.no .fit-ic {
-  background: rgb(246 196 83 / 0.09);
-  color: var(--warn);
+.fit-col.gets .fit-ic {
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
+  color: var(--chapter);
 }
 .fit-col li p {
   font-size: 0.9rem;

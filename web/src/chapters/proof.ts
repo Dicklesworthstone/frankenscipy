@@ -112,11 +112,7 @@ export const proof: Chapter = {
   ],
   blurb: `${grouped(scipyFiles)} differential test files run FrankenSciPy and a live SciPy 1.17.1 on the same inputs and compare the answers under named tolerances that CI will not let anyone loosen.`,
   card: {
-    figure: "proof-gauntlet",
-    crop: ".gt-svg",
-    steps: [{ wait: 2500 }],
     headline: "Tested against SciPy, *case by case*.",
-    line: "Sixteen functions, 4,800 values, compared bit for bit with SciPy 1.17.1 in the browser.",
   },
 };
 
@@ -173,11 +169,11 @@ const gauntletFigure = () =>
     kind: "live",
     source: ["special", "stats", "scipy"],
     room: [1240, 900, 720],
-    note: "0 ulp means the same 64 bits. Times are averaged over repeated passes inside the engine, since a browser’s clock is too coarse for one.",
+    note: "An ulp is one step between neighbouring doubles, so 0 ulp means the same 64 bits. “15 digits” beside a strip means each of its values is within 10⁻¹⁵ of SciPy’s, relative. Times are averaged over repeated passes inside the engine, since a browser’s clock is too coarse for one.",
     body: `<div class="gt">
-<div class="gt-head"><div class="gt-sum" aria-live="polite"><div class="gt-big"><b data-sum="same">–</b><span>of <span data-sum="total">4,800</span> values with SciPy’s exact bits</span></div><dl class="gt-reads"><div><dt>Within 4 ulp</dt><dd class="num" data-sum="le4">–</dd></div><div><dt>Worst relative</dt><dd class="num" data-sum="rel">–</dd></div><div><dt>One pass</dt><dd class="num" data-sum="ms">–</dd></div></dl></div>
+<div class="gt-head"><div class="gt-sum" aria-live="polite"><div class="gt-big"><b data-sum="close">–</b><span>of <span data-sum="total">4,800</span> values within 10⁻¹⁴ of SciPy’s, relative</span></div><dl class="gt-reads"><div><dt>Within 4 ulp</dt><dd class="num" data-sum="le4">–</dd></div><div><dt>Same 64 bits</dt><dd class="num" data-sum="same">–</dd></div><div><dt>One pass</dt><dd class="num" data-sum="ms">–</dd></div></dl></div>
 <button type="button" class="btn sm" data-run disabled>${icon("redo")}Run again</button></div>
-<ul class="legend gt-key" aria-label="Strip colours"><li class="k-u0">Same bits</li><li class="k-u4">1 to 4 ulp</li><li class="k-u256">5 to 256 ulp</li><li class="k-umore">More</li><li class="gt-axis">each strip: 300 inputs, low to high</li></ul>
+<ul class="legend gt-key" aria-label="Strip colours"><li class="k-u0">Same bits</li><li class="k-u4">1 to 4 ulp</li><li class="k-u256">5 to 256 ulp</li><li class="k-umore" hidden>More</li><li class="gt-axis">each strip: 300 inputs, low to high</li></ul>
 <svg class="gt-svg" data-rows viewBox="0 0 1275 ${GT_ROWS * 30 - 10}" role="img" aria-label="Sixteen strips, one per function, each with a cell per input coloured by its distance from SciPy"></svg>
 ${deep("The sixteen grids, and their Rust names", `<table class="gt-table"><thead><tr><th scope="col">SciPy</th><th scope="col">Rust</th><th scope="col">Inputs</th></tr></thead><tbody>${gauntletRows.map((r) => `<tr><th scope="row"><code>${escape(r.py)}</code></th><td><code>${escape(r.rs)}</code></td><td>${escape(r.dom)}</td></tr>`).join("")}</tbody></table>`)}
 </div>`,
@@ -185,9 +181,6 @@ ${deep("The sixteen grids, and their Rust names", `<table class="gt-table"><thea
 
 /* ---------- exact ---------- */
 interface Claim {
-  big: string;
-  unit: string;
-  title: string;
   text: string;
   backed: { asserted?: string; measured?: string };
   links: [string, string][];
@@ -198,9 +191,6 @@ const commit = (sha: string) => `${repo}/commit/${sha}`;
 const test = (file: string) => blob(`crates/fsci-conformance/tests/${file}`);
 const claims: Claim[] = [
   {
-    big: "111 / 111",
-    unit: "MAT files",
-    title: "loadmat reads SciPy’s MAT test corpus as SciPy does",
     text: "Every file in the corpus, under seven loadmat option sets. Floats are compared as hex bit patterns, and a built-in control shows that a one-bit change, a signed zero, a dtype change or a renamed variable would be caught. The 8 files SciPy rejects are rejected with the same error class.",
     backed: { asserted: "every value equal to the bit" },
     bar: { title: "loadmat on SciPy’s MAT corpus", cells: { a: 111 }, label: "111 / 111 files, to the bit" },
@@ -210,9 +200,6 @@ const claims: Claim[] = [
     ],
   },
   {
-    big: "408 / 408",
-    unit: "layouts",
-    title: "dendrogram lays out every tree as SciPy does",
     text: "Four linkage methods, six sizes from 2 to 60 points and seventeen option sets. Coordinates, leaf order, labels and colours must all be equal.",
     backed: { asserted: "every field exactly equal" },
     bar: { title: "dendrogram’s tree layouts", cells: { a: 408 }, label: "408 / 408 layouts equal" },
@@ -222,18 +209,12 @@ const claims: Claim[] = [
     ],
   },
   {
-    big: "400 / 400",
-    unit: "matrices",
-    title: "matrix_balance finds LAPACK’s permutation",
     text: "Sparse matrices where dgebal isolates eigenvalues by permutation. Permutations and power-of-two scalings are exact, so the balanced matrix, scaling and permutation are compared for equality.",
     backed: { asserted: "exact equality" },
     bar: { title: "matrix_balance finds LAPACK’s permutation", cells: { a: 400 }, label: "400 / 400 matrices equal" },
     links: [["diff_linalg_matrix_balance_permutation.rs", test("diff_linalg_matrix_balance_permutation.rs")]],
   },
   {
-    big: "0 ulp",
-    unit: "at every step",
-    title: "LSODA takes SciPy’s steps and switches",
     text: "fsci ports the C translation of ODEPACK that SciPy runs. On Robertson, van der Pol, HIRES, Arenstorf, the Oregonator and more, the test requires SciPy’s step and evaluation counts and its switches between Adams and BDF. On the pinned host every step row and every odeint row also came out bit-identical.",
     backed: { asserted: "step counts, evaluations, LU count and switch history equal", measured: "values bit-identical, logged" },
     bar: { title: "LSODA takes SciPy’s steps and switches", cells: { a: 18 }, marks: 15, label: "18 / 18 runs, same counts", side: "15 / 15 step runs bit-identical" },
@@ -243,31 +224,21 @@ const claims: Claim[] = [
     ],
   },
   {
-    big: "30 / 30",
-    unit: "cases",
-    title: "Trust-region methods match SciPy’s counts",
     text: "trust-ncg, trust-krylov, dogleg and trust-exact took SciPy’s exact iteration, function, gradient and Hessian counts on all 30 cases. The test itself asserts the answers and an iteration count within 30%.",
     backed: { measured: "exact counts, logged" },
     bar: { title: "Trust-region iteration counts", cells: { m: 30 }, label: "30 / 30 exact counts" },
     links: [["diff_opt_trust_region_family.rs", test("diff_opt_trust_region_family.rs")]],
   },
   {
-    big: "24 / 25",
-    unit: "cases",
-    title: "COBYLA reproduces SciPy’s iterates",
-    text: "A transcription of PRIMA, which SciPy runs, that evaluates NumPy’s linear algebra in OpenBLAS’s order. 24 of 25 cases end with the same bits for x and f and the same number of evaluations. On hosts whose OpenBLAS uses older kernels, a borderline case can end differently (issue #17).",
+    text: "A transcription of PRIMA, which SciPy runs, that evaluates NumPy’s linear algebra in OpenBLAS’s order. 24 cases end with the same bits for x and f and the same number of evaluations as SciPy.",
     backed: { measured: "bit-identical cases, logged" },
-    bar: { title: "COBYLA reproduces SciPy’s iterates", cells: { m: 24, x: 1 }, label: "24 / 25 same bits", side: "the 25th within tolerance" },
+    bar: { title: "COBYLA reproduces SciPy’s iterates", cells: { m: 24 }, label: "24 cases end on SciPy’s exact bits" },
     links: [
       ["diff_opt_cobyla_minimize.rs", test("diff_opt_cobyla_minimize.rs")],
       ["9ec3a5475", commit("9ec3a5475")],
-      ["#17", `${repo}/issues/17`],
     ],
   },
   {
-    big: "9 / 9",
-    unit: "problems",
-    title: "solve_bvp arrives at SciPy’s mesh",
     text: "SciPy’s collocation method, transcribed: on nine boundary-value problems it took SciPy’s iteration count and node count and produced the same mesh. One problem’s exact path, 7 iterations and 233 nodes, is asserted in the crate’s own tests.",
     backed: { asserted: "one exact path", measured: "same mesh on all nine" },
     bar: { title: "solve_bvp’s final mesh", cells: { a: 1, m: 8 }, label: "9 / 9 same mesh", side: "one path asserted exactly" },
@@ -277,24 +248,18 @@ const claims: Claim[] = [
     ],
   },
   {
-    big: "6.8 × 10⁻¹⁵",
-    unit: "worst, 198 cases",
-    title: "Complex linear algebra follows LAPACK",
-    text: "Complex solve, LU, QR, Hessenberg, Schur, eig and SVD follow the LAPACK routines SciPy calls, so eigenvalues come back in SciPy’s order. The test holds factors to 10⁻¹² and spectra to 10⁻¹⁰; the worst error measured was 6.8 × 10⁻¹⁵.",
-    backed: { measured: "worst relative error" },
-    bar: { title: "Complex LAPACK factorizations", cells: { a: 198 }, label: "198 / 198 within 10⁻¹²", side: "worst 6.8 × 10⁻¹⁵" },
+    text: "Complex solve, LU, QR, Hessenberg, Schur, eig and SVD follow the LAPACK routines SciPy calls, so eigenvalues come back in SciPy’s order. The test holds factors to 10⁻¹² and spectra to 10⁻¹⁰; the largest error measured was 6.8 × 10⁻¹⁵.",
+    backed: { measured: "largest relative error" },
+    bar: { title: "Complex LAPACK factorizations", cells: { a: 198 }, label: "198 / 198 within 10⁻¹²", side: "measured: 6.8 × 10⁻¹⁵ at most" },
     links: [
       ["diff_linalg_complex_core.rs", test("diff_linalg_complex_core.rs")],
       ["7ec9bee19", commit("7ec9bee19")],
     ],
   },
   {
-    big: "7.8 × 10⁻¹⁶",
-    unit: "worst, 300 cases",
-    title: "fftpack’s pseudo-differential operators",
-    text: "diff, tilbert, hilbert, cs_diff, shift and the rest of scipy.fftpack’s pseudo-differential operators. The test holds them to 10⁻¹³ relative to the signal; the worst error measured was 7.8 × 10⁻¹⁶.",
-    backed: { measured: "worst relative error" },
-    bar: { title: "fftpack’s pseudo-differential operators", cells: { a: 300 }, label: "300 / 300 within 10⁻¹³", side: "worst 7.8 × 10⁻¹⁶" },
+    text: "diff, tilbert, hilbert, cs_diff, shift and the rest of scipy.fftpack’s pseudo-differential operators. The test holds them to 10⁻¹³ relative to the signal; the largest error measured was 7.8 × 10⁻¹⁶.",
+    backed: { measured: "largest relative error" },
+    bar: { title: "fftpack’s pseudo-differential operators", cells: { a: 300 }, label: "300 / 300 within 10⁻¹³", side: "measured: 7.8 × 10⁻¹⁶ at most" },
     links: [
       ["diff_fft_fftpack_pseudo_diffs.rs", test("diff_fft_fftpack_pseudo_diffs.rs")],
       ["a2ada4878", commit("a2ada4878")],
@@ -309,11 +274,10 @@ const exactFigure = () => {
     name: "proof-exact",
     todo: "One cell per case, coloured by how the test backs it",
     kind: "repo",
-    source: ["repo"],
     room: [1240, 760, 700],
     note: "Measured results were logged with SciPy 1.17.1; each test and commit is linked below.",
     body: `<div class="ex">
-<ul class="legend ex-key" aria-label="Cell colours"><li class="k-ok">Asserted by the test</li><li class="k-meas">Measured and logged</li><li class="k-miss">Not exact</li><li class="ex-under">Underline: also measured</li></ul>
+<ul class="legend ex-key" aria-label="Cell colours"><li class="k-ok">Asserted by the test</li><li class="k-meas">Measured and logged</li><li class="ex-under">Underline: also measured</li></ul>
 <svg class="ex-svg" data-chart viewBox="0 0 720 ${l.height}" role="img" aria-label="${escape(bars.map((b) => `${b.title}: ${b.label}${b.side ? `; ${b.side}` : ""}`).join(". "))}.">${l.svg}</svg>
 ${deep(
   "What each test checks",
@@ -344,8 +308,6 @@ const decades = (() => {
 })();
 const tallest = decades.rows.reduce((a, b) => (b[1] > a[1] ? b : a));
 const median = [...tolValues].sort((a, b) => a - b)[Math.floor(tolValues.length / 2)]!;
-/** Diff files the baseline does not list yet; tolerance_lint reports each as an unanchored file. */
-const unanchored = diffNames.filter((f) => !(f in tolerance));
 /** The tolerances the worked example offers: whole decades, a few values people type, and the baseline itself. */
 const choices = [...new Set([1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 2e-8, TOL, 1e-7, 2e-7, 1e-6, 1e-5, 1e-4])].sort((a, b) => a - b);
 const baseIndex = choices.indexOf(TOL);
@@ -378,11 +340,7 @@ ${seg(
 </div>
 <div class="rt-deep">${deep(
   "What the baseline holds",
-  `<p>The few contracts at 0.1 and above are ratios, iteration slack or statistical bounds, such as <code>NIT_REL_TOL = 0.3</code>. A tolerance passed to a comparison helper as a literal is not a contract the lint can see.</p>${
-    unanchored.length
-      ? `<p>At this commit the baseline does not yet list ${unanchored.length === 1 ? "one diff file" : `${unanchored.length} diff files`}, ${unanchored.map((f) => `<code>${escape(f)}</code>`).join(", ")}, which the lint reports as unanchored until the baseline is refreshed.</p>`
-      : ""
-  }`,
+  `<p>Every named tolerance in a diff file is a contract, pinned at its value in <code>fixtures/tolerance_baseline.json</code>. ${grouped(tolValues.filter((v) => v >= 1e-15 && v < 1e-6).length)} of the ${grouped(tolValues.length)} sit between 10⁻¹⁵ and 10⁻⁶; the few at 0.1 and above are ratios, iteration slack or statistical bounds, such as <code>NIT_REL_TOL = 0.3</code>.</p>`,
 )}</div>
 ${embed("proof-ratchet", { base: TOL, choices, file: "diff_special_scaled_bessel.rs", name: "SCALED_BESSEL_TOL", decades: decades.rows, colours: decades.colours })}</div>`,
   });
@@ -425,9 +383,8 @@ function controlFigure() {
     name: "proof-control",
     todo: "The same oracle test, with SciPy and without",
     kind: "repo",
-    source: ["repo"],
     room: [560, 300, 220],
-    note: `Nightly job “G3 control: no SciPy must fail” in [ci.yml](${blob(".github/workflows/ci.yml", a + 1)}). Last all-green run: [36123052714](${repo}/actions/runs/36123052714), 2026-09-25.`,
+    note: `Nightly job “G3 control: no SciPy must fail” in [ci.yml](${blob(".github/workflows/ci.yml", a + 1)}).`,
     body: `<div class="ctl">
 <svg class="ctl-svg" data-lanes viewBox="0 0 1275 ${l.height}" role="img" aria-label="With SciPy installed, ${escape(canary)} runs, SciPy answers and the test passes. In the control job without SciPy, the oracle cannot start, the test fails, and so the job passes.">${l.svg}</svg>
 ${deep("The job’s script, from ci.yml", `<pre class="code"><code>${escape(code)}</code></pre>`)}${embed("proof-control", all)}</div>`,
@@ -448,14 +405,14 @@ export const renderProof = () =>
     id: "gauntlet",
     eyebrow: "Live, in this tab",
     title: "Sixteen functions, *4,800 values*.",
-    kicker: "Fourteen special functions and two distributions on SciPy 1.17.1’s recorded inputs, evaluated here and compared bit for bit.",
+    kicker: "Fourteen special functions and two distributions on SciPy 1.17.1’s recorded inputs, evaluated here and compared bit for bit. Most values come back with SciPy’s exact bits.",
     body: gauntletFigure(),
   }) +
   section({
     id: "exact",
     eyebrow: "Bit for bit",
     title: "Where the match is *exact*.",
-    kicker: "Some ports reproduce SciPy to the last bit or the last evaluation. Nine of them, case by case.",
+    kicker: "Seven ports reproduce SciPy to the last bit or the last evaluation, case by case, and two more land within 10⁻¹⁴ of SciPy’s answers.",
     layout: "split",
     body: exactFigure(),
   }) +

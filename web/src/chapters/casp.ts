@@ -62,11 +62,7 @@ export const casp: Chapter = {
   blurb:
     "Every dense solve in FrankenSciPy returns a certificate: the conditioning evidence, the posterior, the expected loss of each algorithm, the choice, and a digest that replays the decision bit for bit.",
   card: {
-    figure: "casp-decide",
-    crop: ".cd-main",
-    steps: [{ click: '[data-preset="wilkinson"]' }, { wait: 1200 }],
     headline: "Every solve *shows its work*.",
-    line: "Wilkinson’s matrix at n = 64: LU misses the accuracy test, QR answers, and the certificate records why.",
   },
 };
 
@@ -147,9 +143,9 @@ const decide = () =>
         ],
         "strict",
       )}</div>
-<div class="cd-try"><span class="micro">Try</span><div class="presets cd-presets"><button type="button" class="tag" data-preset="wilkinson">LU falls back</button><button type="button" class="tag" data-preset="hilbert">Cholesky on Hilbert</button><button type="button" class="tag" data-preset="diagonal">Diagonal → LU</button><button type="button" class="tag" data-preset="refuse">Hardened refuses</button></div></div>
+<div class="cd-try"><span class="micro">Try</span><div class="presets cd-presets"><button type="button" class="tag" data-preset="wilkinson" aria-pressed="false">QR takes over from LU</button><button type="button" class="tag" data-preset="hilbert" aria-pressed="false">Cholesky on Hilbert</button><button type="button" class="tag" data-preset="diagonal" aria-pressed="false">Diagonal hands off to LU</button><button type="button" class="tag" data-preset="refuse" aria-pressed="false">Hardened refuses</button></div></div>
 <div class="cd">
-<div class="cd-heat"><div class="cd-canvas"><canvas data-heat aria-label="Heatmap of the matrix, colored by log10 of each entry's magnitude"></canvas></div><div class="cd-heatside"><div class="cd-scale"><span data-lo>–</span><i></i><span data-hi>–</span></div><p class="cd-note" data-note></p></div></div>
+<div class="cd-heat"><div class="cd-canvas"><canvas data-heat role="img" aria-label="Heatmap of the matrix, colored by log10 of each entry's magnitude"></canvas></div><div class="cd-heatside"><div class="cd-scale"><span data-lo>–</span><i></i><span data-hi>–</span></div><p class="cd-note" data-note></p></div></div>
 <div class="cd-main" data-main><p class="noscript">Starting fsci-linalg…</p></div>
 </div><p class="cd-sr" data-sr aria-live="polite"></p>${embed("casp-limits", limits)}`,
     }),
@@ -184,7 +180,7 @@ const landscape = () =>
       }) +
       deep(
         "How the loss table was measured",
-        `<p><code>casp_calibrate</code> ran every action on ${corpus} seeded matrices at n = ${sizes.join(", ")}, in ${families.size} families from Higham’s randsvd to Hilbert, Kahan and Wilkinson’s pivot-growth matrix. An action fails a matrix where the portfolio would fall back: an error, a non-finite answer, or a backward error above ${exp(acceptTol)}. Each failure is priced at the cheapest action that recovered that matrix.</p><p>Cost per solve, in LU solves: ${calActions.map((a, i) => `${ACTION[a as keyof typeof ACTION].short} ${cost[i]}`).join(", ")}. The SVD refuses a square system whose numerical rank is short, so it comes last. The chart is one engine call that asks a fresh <code>SolverPortfolio</code> for its choice at 321 values of rcond; only the actions a structure admits are candidates. The generated constants live in <code>calibrated_losses.rs</code>, and a test holds them to the report.</p>`,
+        `<p><code>casp_calibrate</code> ran every action on ${corpus} seeded matrices at n = ${sizes.join(", ")}, in ${families.size} families from Higham’s randsvd to Hilbert, Kahan and Wilkinson’s pivot-growth matrix. An action fails a matrix where the portfolio would fall back: an error, a non-finite answer, or a backward error above ${exp(acceptTol)}. Each failure is priced at the cheapest action that recovered that matrix.</p><p>Cost per solve, in LU solves: ${calActions.map((a, i) => `${ACTION[a as keyof typeof ACTION].short} ${cost[i]}`).join(", ")}. At ${svdCost} LU solves, the SVD is the last resort. The chart is one engine call that asks a fresh <code>SolverPortfolio</code> for its choice at 321 values of rcond; only the actions a structure admits are candidates. The generated constants live in <code>calibrated_losses.rs</code>, and a test holds them to the report.</p>`,
       ),
   });
 
@@ -201,7 +197,7 @@ const learn = () =>
       kind: "live",
       source: ["runtime"],
       room: [421, 375, 396],
-      note: "Each click replays all outcomes into a fresh portfolio (Beta prior, four trials). Strict mode still tries SciPy’s LU first; this ranking orders the fallbacks.",
+      note: "Each click replays every outcome into a fresh portfolio (Beta prior, four trials). In Hardened mode the top-ranked action runs first; Strict mode keeps SciPy’s LU first, to match SciPy, and follows this ranking after it.",
       body: `<div class="lr"><div class="lr-bar"><button type="button" class="btn sm lr-miss" data-ev="inaccurate"><i aria-hidden="true">✕</i>LU missed</button><button type="button" class="btn sm lr-pass" data-ev="ok"><i aria-hidden="true">✓</i>LU passed</button><button type="button" class="btn sm" data-play aria-label="Play two misses, then four passes">Play <span class="lr-seq" aria-hidden="true"><i class="no">✕</i><i class="no">✕</i><i>✓</i><i>✓</i><i>✓</i><i>✓</i></span></button><button type="button" class="btn sm ghost" data-reset>Start over</button></div><div class="lr-plot"><svg class="chart lr-chart" viewBox="0 0 640 276" role="img" aria-label="Expected loss of LU and QR after each recorded outcome"></svg></div><p class="cd-sr" data-story aria-live="polite"></p></div>`,
     }),
   });

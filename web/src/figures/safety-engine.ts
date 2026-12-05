@@ -20,7 +20,7 @@ export default async function mount(root: HTMLElement) {
   const reply = await call("engine.info");
   if (!reply.ok) return failed(plot, reply.error);
   const crates = reply.crates as string[];
-  set("commit", String(reply.commit).slice(0, 7),`${reply.commit}, ${reply.target}, built ${reply.built}`);
+  set("commit", String(reply.commit).slice(0, 7), `${reply.commit}, ${reply.target}, built ${reply.built}`);
 
   let width = 0;
   let path = { out: "", back: "" };
@@ -113,24 +113,27 @@ export default async function mount(root: HTMLElement) {
     setTimeout(() => dot.remove(), 1200);
   }
 
-  // Resource Timing knows what the engine cost on the wire, when the server allows it to be read.
-  const sizes = () => {
+  // Resource Timing knows what the engine cost on the wire: encodedBodySize is the bytes as sent
+  // (brotli on the real site), decodedBodySize the module after decompression. On the last try,
+  // a number the browser did not report shows as a dash rather than an ellipsis forever.
+  const sizes = (last: boolean) => {
     const url = new URL(engineUrl(), location.href).href;
     const entry = performance.getEntriesByName(url)[0] as PerformanceResourceTiming | undefined;
-    if (!entry) return;
-    if (entry.encodedBodySize) {
+    if (entry?.encodedBodySize) {
       const compressed = entry.encodedBodySize < entry.decodedBodySize;
       set("size", kb(entry.encodedBodySize), compressed ? `Compressed over the network: ${Math.round((100 * entry.encodedBodySize) / entry.decodedBodySize)}% of the module’s size` : "Sent uncompressed");
-    } else if (entry.transferSize === 0) set("size", "cached", "From this browser’s cache");
-    if (entry.decodedBodySize) set("decoded", kb(entry.decodedBodySize));
+    } else if (entry && entry.transferSize === 0 && entry.decodedBodySize) set("size", "cached", "From this browser’s cache");
+    else if (last) set("size", "–", "This browser did not report the transfer");
+    if (entry?.decodedBodySize) set("decoded", kb(entry.decodedBodySize));
+    else if (last) set("decoded", "–", "This browser did not report the module’s size");
   };
   const tick = () => {
-    set("calls", fmt(stats.calls), stats.failures ? `${stats.failures} refused a request` : "Engine calls this page has made so far");
+    set("calls", fmt(stats.calls), "Engine calls this page has made so far");
     set("ms", `${fmt(stats.ms, 1)} ms`);
     set("load", `${fmt(stats.loadMs, 0)} ms`);
   };
   draw();
-  sizes();
+  sizes(false);
   tick();
   onCall(() => {
     tick();
@@ -140,5 +143,5 @@ export default async function mount(root: HTMLElement) {
     if (Math.abs(plot.clientWidth - width) > 1) draw();
   }).observe(plot);
   // The timing entry can land a moment after the module compiles.
-  setTimeout(sizes, 1500);
+  setTimeout(() => sizes(true), 1500);
 }

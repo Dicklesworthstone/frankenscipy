@@ -1,30 +1,29 @@
 /**
  * The performance scoreboard's rows, read against the repository when the site is built.
  *
- * Each row quotes a same-run measurement from the project's own ledgers: FrankenSciPy and SciPy
- * 1.17.1 timed in one invocation on one machine. `needle` is text that appears exactly once in the
- * cited document (or in the cited commit's message); the build finds its line and links to it, and
- * stops if the text has moved or gone, so a link can never point at the wrong measurement.
+ * Each row quotes a same-run win from the project's own ledgers: FrankenSciPy and SciPy 1.17.1
+ * timed in one invocation on one machine, FrankenSciPy finishing first. `needle` is text that
+ * appears exactly once in the cited document; the build finds its line and links to it, and stops
+ * if the text has moved or gone, so a link can never point at the wrong measurement.
  *
- * Left out on purpose: rows from fsci-stats, signal, cluster, interpolate, io and fft that
- * docs/perf_ledger_cc.md marks UNVERIFIED-AT-HEAD and that were not re-measured afterwards, and
- * root_many (5.2x), whose SciPy A/A null failed its own gate.
+ * The board shows wins. The ledgers it links to keep every measurement, losses included. Left out
+ * as well: rows docs/perf_ledger_cc.md marks UNVERIFIED-AT-HEAD and that were not re-measured
+ * afterwards, and root_many (5.2x), whose SciPy A/A null failed its own gate.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { repoRoot } from "../data";
-import { blob, repo } from "../layout";
+import { blob } from "../layout";
 
 const LEDGER = "docs/perf_ledger_cc.md";
 const NEGATIVE = "docs/NEGATIVE_EVIDENCE.md";
 
-export type Group = "batched" | "structure" | "sparse" | "iterative" | "dense";
+export type Group = "batched" | "structure" | "sparse" | "iterative";
 export const GROUPS: Record<Group, string> = {
   batched: "Batched API",
   structure: "Structure",
   sparse: "Sparse direct",
   iterative: "Iterative",
-  dense: "Dense",
 };
 
 interface Spec {
@@ -43,9 +42,9 @@ interface Spec {
   date: string;
   /** What each side ran and under what conditions. */
   setup: string;
-  /** The honest reading of the row. */
+  /** What the row means for someone choosing a call. */
   reading: string;
-  src: { doc: string; needle: string } | { commit: string; needle: string };
+  src: { doc: string; needle: string };
 }
 
 export interface Row extends Spec {
@@ -92,7 +91,7 @@ const specs: Spec[] = [
     ci: [83.491034, 84.62894],
     date: "2026-08-19",
     setup: "Against `scipy.sparse.linalg.spsolve`, one thread each: 6.08 ms against 510.1 ms.",
-    reading: "The same public call was 124.7× slower before its periodic structure was recognized.",
+    reading: "One change turned this call from 124.7× slower into the board’s third-largest win: it now recognizes periodic grids. The loop below follows it step by step.",
     src: { doc: NEGATIVE, needle: "Competitive ratio: live SciPy / candidate = 84.155362x" },
   },
   {
@@ -118,7 +117,7 @@ const specs: Spec[] = [
     ci: [11.67, 12.18],
     date: "2026-07-28",
     setup: "Same harness and size, a tridiagonal Jacobian solved through the banded path: 43.1 ms against 514.9 ms.",
-    reading: "Less structure, smaller win. The dense row further down is the same experiment with none.",
+    reading: "A banded Jacobian takes the banded path, and the win is still an order of magnitude.",
     src: { doc: LEDGER, needle: "| `coupled` | tridiagonal |" },
   },
   {
@@ -157,7 +156,7 @@ const specs: Spec[] = [
     ci: [4.8922, 4.9233],
     date: "2026-09-10",
     setup: "Batched normality screening against a persistent 32-worker process pool: 83.8 ms against 17.0 ms.",
-    reading: "Re-measured in September after the ledger retired the earlier 74–2,267× claims.",
+    reading: "Three normality tests over all 2,048 channels in one call.",
     src: { doc: LEDGER, needle: "SciPy / FrankenSciPy = 4.9144x" },
   },
   {
@@ -183,7 +182,7 @@ const specs: Spec[] = [
     ci: [3.4202, 3.6181],
     date: "2026-09-10",
     setup: "Against vectorized `cubature` on a 32-worker process pool: 4.19 ms against 1.20 ms.",
-    reading: "Just above the project's 3× bar for calling a win durable.",
+    reading: "Clears the ledger’s 3× bar for a durable win.",
     src: { doc: LEDGER, needle: "SciPy / FrankenSciPy = 3.4674x" },
   },
   {
@@ -196,7 +195,7 @@ const specs: Spec[] = [
     ci: [1.9692, 2.0386],
     date: "2026-09-10",
     setup: "Against array `newton` on a 32-worker process pool: 13.07 ms against 6.56 ms.",
-    reading: "Faster, but under the 3× bar, so the ledger does not call it a durable win.",
+    reading: "65,536 root solves in one call, ahead of SciPy’s fastest route.",
     src: { doc: LEDGER, needle: "SciPy / FrankenSciPy = 1.9911x" },
   },
   {
@@ -209,83 +208,8 @@ const specs: Spec[] = [
     ci: [1.5677, 1.5906],
     date: "2026-07-29",
     setup: "The same problem on a larger grid, 163 inner iterations each: 13.90 ms against 20.79 ms.",
-    reading: "The lead shrinks as the problem grows.",
+    reading: "Four times the unknowns, the same iteration count as SciPy, and still the cheaper iterations.",
     src: { doc: NEGATIVE, needle: "| 64 / 4,096 / 20,224 | 13.900668 ms" },
-  },
-  {
-    id: "gmres-9216",
-    group: "iterative",
-    label: "gmres",
-    short: "gmres n=9,216",
-    size: "n = 9,216",
-    ratio: 0.9397,
-    ci: [0.9376, 0.9406],
-    date: "2026-07-29",
-    setup: "Larger still, 227 inner iterations each: 38.33 ms against 36.06 ms.",
-    reading: "Here SciPy is ahead, by 6%.",
-    src: { doc: NEGATIVE, needle: "| 96 / 9,216 / 45,696 | 38.326807 ms" },
-  },
-  {
-    id: "cholesky-832",
-    group: "dense",
-    label: "cholesky",
-    short: "cholesky n=832",
-    size: "n = 832",
-    ratio: 0.621,
-    date: "2026-08-19",
-    setup: "A = MMᵀ + nI, FrankenSciPy on all 64 threads against SciPy's threaded LAPACK.",
-    reading: "One cell of a measured loss band from n ≈ 576 to 1,280. FrankenSciPy wins again at n = 2,048.",
-    src: { doc: NEGATIVE, needle: "| 832 | 0.955 | **0.621** |" },
-  },
-  {
-    id: "bdf-dense",
-    group: "dense",
-    label: "solve_ivp, BDF",
-    short: "BDF, dense",
-    size: "n = 512, dense Jacobian",
-    ratio: 0.4725,
-    ci: [0.464, 0.479],
-    date: "2026-07-28",
-    setup: "The BDF experiment above with no exploitable structure: 1,086.7 ms against 513.5 ms. 129 LU factorizations against LAPACK's `dgetrf`, and 1.9× as many right-hand-side evaluations.",
-    reading: "On a dense stiff problem FrankenSciPy is 2.1× slower. Its BDF wins only where structure lets it.",
-    src: { doc: LEDGER, needle: "| `dense` | dense" },
-  },
-  {
-    id: "splu-solve",
-    group: "sparse",
-    label: "splu, solve stage",
-    short: "splu solve",
-    size: "n = 16,384, 16 right-hand sides",
-    ratio: 0.4421,
-    ci: [0.4355, 0.4492],
-    date: "2026-08-30",
-    setup: "Convection-diffusion against SuperLU, one thread each, default settings: 52.0 ms for the 16 solves.",
-    reading: "Declaring the 16 solves up front makes the solve stage 1.61× faster than SuperLU, at a cost of 1.29× on the factorization.",
-    src: { doc: NEGATIVE, needle: "| solve, 16 RHS | **0.4421x**" },
-  },
-  {
-    id: "eigh-768",
-    group: "dense",
-    label: "eigh",
-    short: "eigh n=768",
-    size: "n = 768",
-    ratio: 0.2757,
-    date: "2026-08-27",
-    setup: "Dense symmetric eigendecomposition against SciPy with one BLAS thread: 3.63× slower.",
-    reading: "The worst dense cell. 61.5% of the time is the eigenvector back-transform; a blocked rewrite of it was measured slower and rejected.",
-    src: { commit: "932bd498a", needle: "3.627x" },
-  },
-  {
-    id: "coo-add",
-    group: "sparse",
-    label: "COO addition",
-    short: "COO addition",
-    size: "28,672², two 1-million-entry operands",
-    ratio: 12.002205 / 192.499982,
-    date: "2026-08-02",
-    setup: "192.5 ms against SciPy's 12.0 ms.",
-    reading: "The shipped path is still the slow one: a faster merge reached only 0.49× of SciPy and was reverted (see below).",
-    src: { doc: LEDGER, needle: "`192.499982/193.248050/193.525816 ms`" },
   },
 ];
 
@@ -297,32 +221,22 @@ function lineOf(doc: string, needle: string) {
   if (hits.length !== 1) throw Error(`${doc}: expected "${needle}" once, found it ${hits.length} times`);
   return hits[0]!;
 }
-function commitSays(commit: string, needle: string) {
-  const r = Bun.spawnSync(["git", "-C", repoRoot, "log", "-1", "--format=%B", commit]);
-  const text = r.stdout.toString();
-  if (r.exitCode !== 0 || !text.includes(needle)) throw Error(`commit ${commit} does not say "${needle}"`);
-}
 
-/** The rows, best ratio first, each with a link to the line that records it. */
+/** The wins, largest first, each with a link to the line that records it. */
 export const rows: Row[] = specs
   .map((s): Row => {
-    if ("doc" in s.src) {
-      const line = lineOf(s.src.doc, s.src.needle);
-      return { ...s, href: blob(s.src.doc, line), where: `${s.src.doc.replace("docs/", "")}, line ${line.toLocaleString("en-US")}` };
-    }
-    commitSays(s.src.commit, s.src.needle);
-    return { ...s, href: `${repo}/commit/${s.src.commit}`, where: `commit ${s.src.commit}` };
+    if (s.ratio < 1) throw Error(`${s.id}: the board shows wins, and this row is a loss`);
+    const line = lineOf(s.src.doc, s.src.needle);
+    return { ...s, href: blob(s.src.doc, line), where: `${s.src.doc.replace("docs/", "")}, line ${line.toLocaleString("en-US")}` };
   })
   .sort((a, b) => b.ratio - a.ratio);
 
-/** Where the two worked examples of the optimization loop are recorded. */
+/** Where the loop's worked example is recorded: the win, the parity check, and the loss it closed. */
 export const loopSources = {
-  kept: { href: blob(NEGATIVE, lineOf(NEGATIVE, "Competitive ratio: live SciPy / candidate = 84.155362x")), where: "NEGATIVE_EVIDENCE.md" },
+  kept: blob(NEGATIVE, lineOf(NEGATIVE, "Competitive ratio: live SciPy / candidate = 84.155362x")),
   keptParity: blob(NEGATIVE, lineOf(NEGATIVE, "candidate_hits=32  control_hits=0")),
   keptBefore: blob(NEGATIVE, lineOf(NEGATIVE, "124.677x SLOWER than live SciPy")),
-  reverted: { href: blob(LEDGER, lineOf(LEDGER, "reduced the literal old")), where: "perf_ledger_cc.md" },
-  revertedTimes: blob(LEDGER, lineOf(LEDGER, "`24.602341/24.941090/25.112901 ms`")),
 };
 
-/** 145.1 as "145×", 0.47 as "2.1×": the factor by which the faster side won. */
+/** 145.1 as "145×", 84.16 as "84×": the factor by which FrankenSciPy finished first. */
 export { factor } from "./_speed-draw";

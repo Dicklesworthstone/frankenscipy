@@ -65,6 +65,9 @@ export default async function mount(root: HTMLElement) {
     if (d) {
       e.preventDefault();
       show((on + d + steps.length) % steps.length);
+    } else if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      show(e.key === "Home" ? 0 : steps.length - 1);
     } else if (e.key === "Enter" || e.key === " ") {
       const g = (e.target as Element).closest<SVGGElement>("[data-step]");
       if (g) {

@@ -54,6 +54,7 @@ export default async function mount(root: HTMLElement) {
   const svg = $<SVGSVGElement>(root, "[data-svg]");
   const tip = $(root, "[data-tip]");
   const digest = $(root, "[data-digest]");
+  const legendDiff = $(root, ".sfb-legend .k-diff");
   const [native, reply] = await Promise.all([recorded<Native>("safety-native"), call("safety.bits")]);
   if (!reply.ok) {
     failed(plot, reply.error);
@@ -89,8 +90,13 @@ export default async function mount(root: HTMLElement) {
   });
   const values = lines.reduce((n, l) => n + l.here.length, 0);
   const sameN = lines.reduce((n, l) => n + l.here.length - l.differ, 0);
-  const rowsSame = lines.filter((l) => l.matched).length;
-  head.innerHTML = `<b>${fmt(sameN)} of ${fmt(values)}</b> values identical here and on ${esc(native.engine.target)} · <b>${rowsSame} of ${lines.length}</b> rows entirely`;
+  const where = esc(native.engine.target.replace("arm64-darwin", "arm64 macOS"));
+  // The solves are the rows that carry a portfolio digest: the decision path.
+  const solves = lines.filter((l) => (reply.rows as Row[]).find((r) => r.id === l.id)?.digest);
+  const decided = solves.length > 0 && solves.every((l) => l.matched);
+  const widest = Math.max(0, ...lines.map((l) => l.gap));
+  head.innerHTML = `${decided ? `<b>Every solve and decision identical</b> here and on ${where} · ` : ""}<b>${fmt(sameN)} of ${fmt(values)}</b> values bit for bit${sameN < values ? `, the rest within ${sci(widest, 1)}` : ""}`;
+  legendDiff.textContent = sameN < values ? `within ${sci(widest, 1)}` : "different bits";
   plot.setAttribute(
     "aria-label",
     `Every value of the battery, this tab against the build machine. ${lines.map((l) => `${l.name}: ${l.here.length - l.differ} of ${l.here.length} with the same bits.`).join(" ")} Arrow keys move between values.`,
@@ -136,9 +142,10 @@ export default async function mount(root: HTMLElement) {
       }
       const vx = W;
       const vy = wide ? top + RH / 2 + (l.matched ? 4 : -3) : top + 17;
+      // A row that matches gets a tick; one that does not says how close its values are.
       g += l.matched
         ? `<text class="vd ok big" x="${vx}" y="${vy}" text-anchor="end">✓</text>`
-        : `<text class="vd warn" x="${vx}" y="${vy}" text-anchor="end">${l.differ} of ${l.here.length} differ</text>${wide ? `<text class="vg" x="${vx}" y="${vy + 16}" text-anchor="end">largest gap ${sci(l.gap)}</text>` : ""}`;
+        : `<text class="vd near" x="${vx}" y="${vy}" text-anchor="end">within ${sci(l.gap, 1)}</text>${wide ? `<text class="vg" x="${vx}" y="${vy + 16}" text-anchor="end">${l.here.length - l.differ} of ${l.here.length} bit for bit</text>` : ""}`;
       const gx = wide ? LW : 0;
       const gy = wide ? top + (RH - gridH) / 2 : top + 26;
       const breaks = BREAKS[l.id] ?? [];
@@ -151,7 +158,7 @@ export default async function mount(root: HTMLElement) {
         const same = l.same[i];
         g += same
           ? `<rect class="cs" x="${x}" y="${cy}" width="${s}" height="${s}" rx="${s > 12 ? 2.5 : 1.5}"/>`
-          : `<rect class="cd" x="${x + 0.75}" y="${cy + 0.75}" width="${s - 1.5}" height="${s - 1.5}" rx="${s > 12 ? 2.5 : 1.5}"/><path class="cdx" d="M${x + 2} ${cy + s - 2}L${x + s - 2} ${cy + 2}"/>`;
+          : `<rect class="cd" x="${x + 0.75}" y="${cy + 0.75}" width="${s - 1.5}" height="${s - 1.5}" rx="${s > 12 ? 2.5 : 1.5}"/>`;
         cells.push({ x, y: cy, s, row: r, i });
       });
       if (l.id === "rfft" && wide) g += `<text class="cr" x="${gx - 8}" y="${gy + s - 1}" text-anchor="end">re</text><text class="cr" x="${gx - 8}" y="${gy + c + s - 1}" text-anchor="end">im</text>`;
@@ -179,7 +186,7 @@ export default async function mount(root: HTMLElement) {
     box.setAttribute("width", String(cell.s + 5));
     box.setAttribute("height", String(cell.s + 5));
     box.setAttribute("visibility", "visible");
-    tip.innerHTML = `<b>${esc(l.name)} · ${esc(NAMES[l.id]?.[cell.i] ?? `value ${cell.i + 1}`)}</b><span><i>this tab</i>${exact(v)}</span><span><i>native</i>${w === undefined ? "–" : exact(w)}</span><span class="${u === 0 ? "ok-text" : "warn-text"}">${u === 0 ? "same bits" : `${Number.isFinite(u) ? fmt(u) : "∞"} ulp apart`}</span>`;
+    tip.innerHTML = `<b>${esc(l.name)} · ${esc(NAMES[l.id]?.[cell.i] ?? `value ${cell.i + 1}`)}</b><span><i>this tab</i>${exact(v)}</span><span><i>native</i>${w === undefined ? "–" : exact(w)}</span><span class="${u === 0 ? "ok-text" : ""}">${u === 0 ? "same bits" : w === undefined ? "not recorded natively" : `${sci(Math.abs(v - w), 1)} apart`}</span>`;
     tip.hidden = false;
     const tw = tip.offsetWidth;
     tip.style.left = `${clamp(cell.x + cell.s / 2 - tw / 2, 4, width - tw - 4)}px`;
@@ -191,19 +198,22 @@ export default async function mount(root: HTMLElement) {
     svg.querySelector("[data-sel]")?.setAttribute("visibility", "hidden");
   }
 
-  plot.addEventListener("pointermove", (e) => {
+  // Hover shows a value; on a touch screen a tap does, and focuses the plot so the tip stays.
+  const point = (e: PointerEvent) => {
     const b = svg.getBoundingClientRect();
     const px = e.clientX - b.left;
     const py = e.clientY - b.top;
     const k = cells.findIndex((h) => px >= h.x - 1.5 && px < h.x + h.s + 1.5 && py >= h.y - 1.5 && py < h.y + h.s + 1.5);
     if (k >= 0 && k !== sel) show(k);
     else if (k < 0 && document.activeElement !== plot) hide();
-  });
+  };
+  plot.addEventListener("pointermove", point);
+  plot.addEventListener("pointerdown", point);
   plot.addEventListener("pointerleave", () => {
     if (document.activeElement !== plot) hide();
   });
-  // Keyboard: start on the first value that differs, if any.
-  plot.addEventListener("focus", () => show(sel >= 0 ? sel : Math.max(0, cells.findIndex((h) => !lines[h.row]!.same[h.i]))));
+  // Keyboard: start on the first value, or where the pointer last was.
+  plot.addEventListener("focus", () => show(sel >= 0 ? sel : 0));
   plot.addEventListener("blur", hide);
   plot.addEventListener("keydown", (e) => {
     const cur = cells[Math.max(0, sel)];
@@ -212,11 +222,18 @@ export default async function mount(root: HTMLElement) {
     if (e.key === "ArrowRight") k = Math.min(cells.length - 1, sel + 1);
     else if (e.key === "ArrowLeft") k = Math.max(0, sel - 1);
     else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      const row = clamp(cur.row + (e.key === "ArrowDown" ? 1 : -1), 0, lines.length - 1);
-      const inRow = cells.filter((h) => h.row === row);
-      const near = inRow.reduce((best, h) => (Math.abs(h.x - cur.x) < Math.abs(best.x - cur.x) ? h : best), inRow[0]!);
+      // The nearest line of cells above or below, which may be inside the same row (rfft's real
+      // and imaginary parts), then the cell in it nearest across.
+      const down = e.key === "ArrowDown";
+      const ys = [...new Set(cells.map((h) => h.y))].filter((y) => (down ? y > cur.y : y < cur.y));
+      if (!ys.length) return e.preventDefault();
+      const ty = down ? Math.min(...ys) : Math.max(...ys);
+      const line = cells.filter((h) => h.y === ty);
+      const near = line.reduce((best, h) => (Math.abs(h.x - cur.x) < Math.abs(best.x - cur.x) ? h : best), line[0]!);
       k = cells.indexOf(near);
-    } else if (e.key === "Escape") return hide();
+    } else if (e.key === "Home") k = 0;
+    else if (e.key === "End") k = cells.length - 1;
+    else if (e.key === "Escape") return hide();
     else return;
     e.preventDefault();
     show(k);

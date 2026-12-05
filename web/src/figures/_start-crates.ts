@@ -1,7 +1,7 @@
 /**
  * The crates a user can add, read from the workspace when the site is built: what each covers in
- * SciPy (from the symbol census), which other fsci crates it pulls in (from the `[dependencies]`
- * table of its Cargo.toml, not dev-dependencies), its size and its test count.
+ * SciPy (from the symbol census), which other fsci crates it pulls in (`closure`, from the
+ * `[dependencies]` table of each Cargo.toml, not dev-dependencies), its size and its test count.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,12 +9,8 @@ import { census, crateList, repoRoot } from "../data";
 
 export interface CrateCard {
   name: string;
-  /** What the crate is, from its Cargo.toml description. */
-  what: string;
   /** The SciPy modules whose names it implements, as the census maps them. */
   modules: string[];
-  /** Other fsci crates in its [dependencies]. */
-  uses: string[];
   lines: number;
   tests: number;
   /** A line for crates that implement no SciPy module of their own. */
@@ -92,9 +88,7 @@ export const cards: CrateCard[] = ORDER.map((name) => {
   return {
     coverage: { applicable: sum("applicable"), real: sum("real"), compared: sum("compared") },
     name,
-    what: c.description.replace(/\s+for FrankenSciPy$/, ""),
-    modules: census.modules.filter((m) => m.crate === name).map((m) => m.module),
-    uses: fsciDeps(name),
+    modules: mods.map((m) => m.module),
     lines: c.lines,
     tests: c.tests,
     role: ROLES[name],
@@ -104,12 +98,6 @@ export const cards: CrateCard[] = ORDER.map((name) => {
 
 /** The toolchain the repository pins in rust-toolchain.toml. */
 export const toolchain = readFileSync(join(repoRoot, "rust-toolchain.toml"), "utf8").match(/^channel\s*=\s*"(.*)"/m)?.[1] ?? "nightly";
-
-/** The conformance harness: published, but a test suite rather than something to depend on. */
-export const harness = (() => {
-  const c = byName.get("fsci-conformance")!;
-  return { lines: c.lines, tests: c.tests };
-})();
 
 /** What `cargo add` installs by default on the page before a reader picks. */
 export const STARTER = ["fsci-linalg", "fsci-stats"];

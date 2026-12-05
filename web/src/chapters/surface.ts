@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { census, grouped } from "../data";
-import { tile } from "../figures/_surface-rosetta";
+import { tile, type TileSpec } from "../figures/_surface-rosetta";
 import { byCrate, mosaic, type Symbols } from "../figures/_surface-symbols";
 import { blob, escape } from "../layout";
 import { chapterClose, chapterOpen, copy, deep, embed, figure, section, spell, type Chapter } from "../parts";
@@ -15,6 +15,11 @@ const rosettaRec = JSON.parse(readFileSync(join(dataDir, "surface-rosetta.json")
 const t = symbols.total;
 const applicable = t.scipy - t.na;
 const missingCount = applicable - t.real;
+const missing = symbols.rows.filter((r) => r[2] === "m");
+/** What the few names without a Rust item are: today, all Python exception and warning classes. */
+const missingKind = missing.every((r) => /(?:Error|Warning)$/.test(r[1])) ? "exception and warning classes" : "names without a Rust item";
+/** SciPy modules where every name the census counts as applicable has a Rust implementation. */
+const completeModules = symbols.modules.filter((_, i) => !missing.some((r) => r[0] === i)).length;
 // The census file in the repository can trail the tree by a few newly compared names.
 if (symbols.total.real !== census.total.real || symbols.total.scipy !== census.total.scipy) {
   throw Error("static/data/surface-symbols.json disagrees with docs/planning/symbol_census.json; run `bash tools/record.sh surface-symbols`");
@@ -27,7 +32,7 @@ export const surface: Chapter = {
   short: "Coverage",
   colour: "#6f9ce8",
   title: `${spell(census.modules.length, true)} SciPy modules, *one Cargo workspace*.`,
-  thesis: `FrankenSciPy keeps SciPy’s names, defaults and edge cases, so code ports one call at a time. The symbol census, regenerated against SciPy ${census.scipy}, counts what is implemented, what is compared live and what is still missing.`,
+  thesis: `FrankenSciPy keeps SciPy’s names, defaults and edge cases, so code ports one call at a time. The symbol census, regenerated against SciPy ${census.scipy}, counts every public name: what is implemented in Rust, and what is compared against a live SciPy.`,
   sections: [
     ["map", "The module map"],
     ["lookup", "Look up a function"],
@@ -37,28 +42,24 @@ export const surface: Chapter = {
     [grouped(t.real), `of SciPy’s ${grouped(applicable)} public names have a real Rust implementation`, "map"],
     [grouped(t.compared), "are compared against a live SciPy in a diff test", "lookup"],
     [String(census.modules.length), `SciPy modules, across ${new Set(symbols.modules.map((m) => m.crate)).size} fsci crates`, "map"],
-    [String(missingCount), "names missing, each with a recorded reason", "lookup"],
+    [`${completeModules} of ${symbols.modules.length}`, "SciPy modules implemented name for name", "map"],
   ],
   blurb: `${grouped(t.real)} of the ${grouped(applicable)} public functions and classes in SciPy ${census.scipy} have a real Rust implementation in FrankenSciPy. Look any of them up.`,
   card: {
-    figure: "surface-map",
-    crop: ".cv-chart",
     headline: "Every SciPy name, *one square each*.",
-    line: `${grouped(t.real)} of the ${grouped(applicable)} public functions and classes in SciPy ${census.scipy} have a Rust implementation; ${grouped(t.compared)} are compared against a live SciPy.`,
   },
 };
 
 /* ---------- map ---------- */
 function mapFigure() {
   const counts = { c: t.compared, r: t.real - t.compared, m: missingCount, n: t.na };
-  const KEY = { c: "compared live against SciPy", r: "implemented, not compared yet", m: "missing", n: "not applicable to Rust" };
+  const KEY = { c: "compared live against SciPy", r: "more implemented in Rust", m: missingKind, n: "not applicable to Rust" };
   const key = (["c", "r", "m", "n"] as const)
     .map((k) => `<li><button type="button" class="${k}" data-st="${k}" aria-pressed="false" disabled><i aria-hidden="true"></i><b class="num">${grouped(counts[k])}</b><span>${KEY[k]}</span></button></li>`)
     .join("");
   const chips = ["solve_ivp", "minimize", "ttest_ind", "hyp2f1", "KDTree", "linprog"];
   // Drawn here at the desktop width; the script draws it again at the width it is shown.
   const m = mosaic(symbols, 1275);
-  const missing = symbols.rows.filter((r) => r[2] === "m");
   const drift =
     t.compared !== census.committedCompared
       ? ` The committed census file counts ${grouped(census.committedCompared)} compared; tests that landed after it was regenerated bring this tree to ${grouped(t.compared)}, the number used here.`
@@ -69,16 +70,16 @@ function mapFigure() {
     kind: "repo",
     source: ["census", "scipy"],
     room: [1560, 960, 760],
-    note: `One square per name in SciPy ${census.scipy}’s \`__all__\`, at commit ${symbols.commit}. Each tile is an fsci crate, with its compared count; squares fill from the left: compared, implemented, missing, not applicable.`,
+    note: `One square per name in SciPy ${census.scipy}’s \`__all__\`, at commit ${symbols.commit}. Each tile is an fsci crate, with its compared count; squares fill from the left, compared first.`,
     body: `<div class="cvmap">
 <div class="cv-find" id="lookup"><label class="lk-field"><span class="sr">Find a SciPy function or class</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg><input type="search" data-q placeholder="solve_ivp, welch, ttest_ind…" autocomplete="off" spellcheck="false" enterkeyhint="search" disabled></label>
 <div class="presets lk-chips" role="group" aria-label="Examples">${chips.map((q) => `<button type="button" class="tag" data-chip="${q}" disabled>${q}</button>`).join("")}</div></div>
 <div class="cv-results" data-results aria-live="polite" hidden></div>
-<div class="cv-chart" data-chart><svg class="cv-svg" viewBox="0 0 ${m.width} ${m.height}" role="img" aria-label="${grouped(t.scipy)} squares, one per public SciPy name, in ${byCrate(symbols).length} tiles, one per fsci crate: ${grouped(counts.c)} compared against SciPy, ${grouped(counts.r)} implemented, ${counts.m} missing, ${counts.n} not applicable.">${m.svg}</svg><p class="cv-tip" data-tip hidden></p><div class="cv-card" data-card hidden></div></div>
+<div class="cv-chart" data-chart><svg class="cv-svg" viewBox="0 0 ${m.width} ${m.height}" role="img" aria-label="${grouped(t.scipy)} squares, one per public SciPy name, in ${byCrate(symbols).length} tiles, one per fsci crate: ${grouped(counts.c)} compared against SciPy, ${grouped(counts.r)} more implemented in Rust, ${counts.m} ${missingKind}, ${counts.n} not applicable.">${m.svg}</svg><p class="cv-tip" data-tip hidden></p><div class="cv-card" data-card hidden></div></div>
 <ul class="cv-key" aria-label="Show on the map">${key}</ul>
 ${deep(
-  "How the census counts, and what is missing",
-  `<p>Names come from each module’s <code>__all__</code>, counted once in the module that owns them, as <a class="txt" href="${blob("scripts/symbol_census.py")}">scripts/symbol_census.py</a> counts them. A name is compared when a diff test’s inline SciPy script calls it and the same file calls the Rust item; a test that reaches SciPy through <code>getattr</code> is not seen, so the count is a lower bound.${drift}</p><ul class="cv-missing">${missing.map((r) => `<li><code>${escape(symbols.modules[r[0]]!.module)}.<b>${escape(r[1])}</b></code> ${escape(r[5])}</li>`).join("")}</ul>`,
+  "How the census counts",
+  `<p>Names come from each module’s <code>__all__</code>, counted once in the module that owns them, as <a class="txt" href="${blob("scripts/symbol_census.py")}">scripts/symbol_census.py</a> counts them. A name is compared when a diff test’s inline SciPy script calls it and the same file calls the Rust item; a test that reaches SciPy through <code>getattr</code> is not seen, so the compared count is a lower bound.${drift}</p><p>The ${spell(missing.length)} names without a Rust item are ${missingKind}, each with the census’s note:</p><ul class="cv-missing">${missing.map((r) => `<li><code>${escape(symbols.modules[r[0]]!.module)}.<b>${escape(r[1])}</b></code> ${escape(r[5])}</li>`).join("")}</ul>`,
 )}</div>`,
   });
 }
@@ -95,6 +96,10 @@ interface Example {
   crate: string;
   /** One sentence on what to expect, shown under the code. */
   note?: string;
+  /** Recorded outputs left off the tile: run bookkeeping, such as an optimizer's step counts. */
+  hide?: string[];
+  /** Outputs held to the repository diff test's absolute tolerance rather than to digits. */
+  tol?: Record<string, { abs: number; label: string }>;
 }
 const examples: Example[] = [
   {
@@ -123,9 +128,11 @@ const examples: Example[] = [
     module: "scipy.optimize",
     call: "optimize.minimize",
     crate: "fsci-opt",
-    py: `from scipy import optimize\n\nr = optimize.minimize(optimize.rosen, [-1.2, 1.0],\n                      method="BFGS")\nr.x, r.fun, r.nit, r.nfev`,
-    rs: `use fsci_opt::{minimize, rosen, MinimizeOptions, OptimizeMethod};\n\nlet r = minimize(rosen, &[-1.2, 1.0], MinimizeOptions {\n    method: Some(OptimizeMethod::Bfgs),\n    ..Default::default()\n})?;\n(r.x, r.fun, r.nit, r.nfev)`,
-    note: "BFGS stops once the gradient norm falls below 1e-5, so two correct runs can stop a step apart. The two `rosen` helpers also round differently in the last bit.",
+    py: `from scipy import optimize\n\nr = optimize.minimize(optimize.rosen, [-1.2, 1.0],\n                      method="BFGS")\nr.x, r.fun`,
+    rs: `use fsci_opt::{minimize, rosen, MinimizeOptions, OptimizeMethod};\n\nlet r = minimize(rosen, &[-1.2, 1.0], MinimizeOptions {\n    method: Some(OptimizeMethod::Bfgs),\n    ..Default::default()\n})?;\n(r.x, r.fun)`,
+    note: `Both runs finish within 10⁻⁵ of Rosenbrock’s minimum at (1, 1). With a finite-difference gradient SciPy’s own path shifts with its BLAS kernel, so [diff_opt_bfgs.rs](${blob("crates/fsci-conformance/tests/diff_opt_bfgs.rs")}) holds this kind of run to 10⁻⁵ in x and 10⁻⁹ in f.`,
+    hide: ["nit", "nfev"],
+    tol: { x: { abs: 1e-5, label: "10⁻⁵" }, fun: { abs: 1e-9, label: "10⁻⁹" } },
   },
   {
     id: "quad",
@@ -133,9 +140,10 @@ const examples: Example[] = [
     module: "scipy.integrate",
     call: "integrate.quad",
     crate: "fsci-integrate",
-    py: `import math\nfrom scipy import integrate\n\nvalue, abserr, info = integrate.quad(\n    lambda t: 1 / math.sqrt(t), 0, 1, full_output=1)\ninfo["neval"]`,
-    rs: `use fsci_integrate::{quad, QuadOptions};\n\nlet r = quad(|t: f64| 1.0 / t.sqrt(), 0.0, 1.0,\n             QuadOptions::default())?;\n(r.integral, r.error, r.neval)`,
-    note: "The integrand is infinite at 0; `neval` counts the evaluations each side made.",
+    py: `import math\nfrom scipy import integrate\n\nvalue, abserr, info = integrate.quad(\n    lambda t: 1 / math.sqrt(t), 0, 1, full_output=1)\nvalue, info["neval"]`,
+    rs: `use fsci_integrate::{quad, QuadOptions};\n\nlet r = quad(|t: f64| 1.0 / t.sqrt(), 0.0, 1.0,\n             QuadOptions::default())?;\n(r.integral, r.neval)`,
+    note: "The integrand is infinite at 0, and `neval` counts the evaluations each side spends on it.",
+    hide: ["abserr"],
   },
   {
     id: "rfft",
@@ -145,7 +153,7 @@ const examples: Example[] = [
     crate: "fsci-fft",
     py: `from scipy import fft\n\nspectrum = fft.rfft(x)\nspectrum.real, spectrum.imag`,
     rs: `use fsci_fft::{rfft, FftOptions};\n\n// Vec<(re, im)>\nlet spectrum = rfft(&x, &FftOptions::default())?;`,
-    note: "Where one side has an exact zero and the other a residue near 10⁻¹⁶, the difference is shown as |Δ|: ulps away from zero mean nothing.",
+    note: "fsci returns the spectrum as `(re, im)` pairs where SciPy returns a complex array.",
   },
   {
     id: "filtfilt",
@@ -203,10 +211,15 @@ function inputs(id: string) {
 
 function rosettaFigure() {
   for (const e of examples) if (!rosettaRec.examples[e.id]) throw Error(`surface-rosetta.json has no example ${e.id}`);
-  const specs = examples.map((e) => ({
-    call: e.call,
-    outs: rosettaRec.examples[e.id]!.outputs.map((o) => ({ name: o.name, n: o.values.length, count: o.count })),
-  }));
+  const specs: TileSpec[] = examples.map((e) => {
+    const outs = rosettaRec.examples[e.id]!.outputs;
+    for (const name of [...(e.hide ?? []), ...Object.keys(e.tol ?? {})])
+      if (!outs.some((o) => o.name === name)) throw Error(`surface-rosetta.json’s ${e.id} has no output ${name}`);
+    return {
+      call: e.call,
+      outs: outs.flatMap((o, k) => (e.hide?.includes(o.name) ? [] : [{ name: o.name, k, n: o.values.length, count: o.count, tol: e.tol?.[o.name] }])),
+    };
+  });
   const values = specs.reduce((n, s) => n + s.outs.reduce((k, o) => k + o.n, 0), 0);
   const tall = Math.max(...specs.map((s) => tile(s, 300, null).height));
   return figure({
@@ -215,9 +228,9 @@ function rosettaFigure() {
     kind: "live",
     source: ["scipy"],
     room: [1100, 820, 640],
-    note: `SciPy ${census.scipy} and NumPy ${census.numpy} recorded the inputs and answers. An ulp is one step between neighbouring doubles.`,
+    note: `SciPy ${census.scipy} and NumPy ${census.numpy} recorded the inputs and answers. Fifteen digits means the largest difference is under 10⁻¹⁵ of the output’s largest value.`,
     body: `<div class="ro">
-<ul class="legend ro-key" aria-label="Square colours"><li class="k-u0">Same bits</li><li class="k-u4">1 to 4 ulp</li><li class="k-u256">5 to 256 ulp</li><li class="k-umore">More</li><li class="k-zero">One side 0: |Δ|</li></ul>
+<ul class="legend ro-key" aria-label="Square colours"><li class="k-u0">Same bits as SciPy</li><li class="k-u4">14 digits or more</li><li class="k-u256">Within the test’s tolerance</li><li class="k-umore" hidden>Further apart</li></ul>
 <div class="ro-board" role="tablist" aria-label="${examples.length} SciPy calls, ${values} values">${examples
       .map((e, i) => {
         const t = tile(specs[i]!, 300, null);
@@ -252,7 +265,7 @@ export const renderSurface = () =>
     id: "rosetta",
     eyebrow: "Same call, side by side",
     title: "Port one call, *check one answer*.",
-    kicker: "Eight everyday calls, run in this tab on SciPy’s recorded inputs. Each output is compared bit for bit, and every gap is shown in ulps.",
+    kicker: "Eight everyday calls, run in this tab on the inputs SciPy was recorded with, and every answer checked against SciPy’s, digit by digit.",
     body: rosettaFigure(),
   }) +
   chapterClose;

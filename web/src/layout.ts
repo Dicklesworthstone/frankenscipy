@@ -82,7 +82,7 @@ function footer(o: Shell) {
     [readmeUrl, "README"],
     [`${repo}/blob/main/CHANGELOG.md`, "Changelog"],
     [cratesUrl, "crates.io"],
-    [`${repo}/issues`, "Report a bug"],
+    [`${repo}/issues`, "Issues"],
     [repo, "GitHub"],
   ];
   return `<footer class="end"><div class="wrap end-grid">

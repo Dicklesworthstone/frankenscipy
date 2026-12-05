@@ -4,7 +4,7 @@
  * map and lookup figures, which read the same rows to say what each square is.
  */
 
-/** c: compared against a live SciPy in a diff test; r: implemented, not compared yet; m: missing; n: not applicable. */
+/** c: compared against a live SciPy in a diff test; r: implemented in Rust; m: no Rust item; n: not applicable. */
 export type Status = "c" | "r" | "m" | "n";
 /** [module index, SciPy name, status, Rust item, diff test files comparing it, disposition reason]. */
 export type Row = [number, string, Status, string, string[], string];
@@ -16,11 +16,12 @@ export interface Symbols {
   rows: Row[];
 }
 
-export const STATUS: Record<Status, { label: string; short: string }> = {
-  c: { label: "Compared against SciPy", short: "Compared" },
-  r: { label: "Implemented, not compared yet", short: "Implemented" },
-  m: { label: "Missing", short: "Missing" },
-  n: { label: "Not applicable to Rust", short: "Not applicable" },
+/** Each status as the lookup's badge and the map's tooltip name it. */
+export const STATUS: Record<Status, { short: string }> = {
+  c: { short: "Compared" },
+  r: { short: "Implemented" },
+  m: { short: "Not ported" },
+  n: { short: "Not applicable" },
 };
 const RANK: Record<Status, number> = { c: 0, r: 1, m: 2, n: 3 };
 

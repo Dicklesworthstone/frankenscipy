@@ -15,7 +15,7 @@ const f1 = (v: number) => v.toFixed(1);
 
 /* ---------- The scoreboard ---------- */
 
-/** The ratio axis: SciPy 25× faster at the left edge, FrankenSciPy 250× faster at the right. */
+/** The ratio axis: FrankenSciPy 250× faster at the right; at the left, parity, or SciPy 25× faster where a row is a loss. */
 export const LO = 0.04;
 export const HI = 250;
 const TICKS: [ratio: number, label: string][] = [
@@ -23,6 +23,7 @@ const TICKS: [ratio: number, label: string][] = [
   [1, "1×"],
   [3, "3×"],
   [10, "10×"],
+  [30, "30×"],
   [100, "100×"],
 ];
 
@@ -44,7 +45,11 @@ export interface Board {
   ys: number[];
 }
 
-/** Every row as a bar from parity, the name on the empty side of the parity line, the factor at the bar's end. */
+/**
+ * Every row as a bar from parity with the factor at its end. With a loss on the board, parity sits
+ * where the log scale puts it and each name goes on its bar's empty side; with wins only, the
+ * names take a column of their own, left of parity.
+ */
 export function drawBoard(rows: BoardRow[], W: number): Board {
   const narrow = W < 560;
   const font = narrow ? 10.5 : 12;
@@ -52,23 +57,28 @@ export function drawBoard(rows: BoardRow[], W: number): Board {
   const top = narrow ? 28 : 32;
   const bottom = 28;
   const pad = 2;
-  const lo = Math.log10(LO);
+  const losses = rows.some((r) => r.ratio < 1);
+  const left = losses ? pad : Math.ceil(Math.max(...rows.map((r) => r.short.length)) * font * 0.62) + 18;
+  const lo = Math.log10(losses ? LO : 1);
   const hi = Math.log10(HI);
-  const x = (r: number) => pad + ((Math.log10(r) - lo) / (hi - lo)) * (W - 2 * pad);
+  const x = (r: number) => left + ((Math.log10(r) - lo) / (hi - lo)) * (W - pad - left);
   const H = top + rows.length * rowH + bottom;
   const one = x(1);
   const foot = H - bottom;
   // One gradient across each side, so a bar's colour at its tip says how far it reached.
-  let g = `<defs><linearGradient id="sbc-win" gradientUnits="userSpaceOnUse" x1="${f1(one)}" x2="${W - pad}" y1="0" y2="0"><stop offset="0" stop-color="#1fa187"/><stop offset=".5" stop-color="#7ad151"/><stop offset="1" stop-color="#e3ea3a"/></linearGradient><linearGradient id="sbc-loss" gradientUnits="userSpaceOnUse" x1="${f1(one)}" x2="${pad}" y1="0" y2="0"><stop offset="0" stop-color="#a8405a"/><stop offset="1" stop-color="#ff6b81"/></linearGradient></defs>`;
-  // The two sides, faintly tinted, and the axis.
-  // The frame is decoration to a screen reader, which hears each row's own label instead.
-  g += `<g aria-hidden="true"><rect class="sbc-side loss" x="${pad}" y="${top - 8}" width="${f1(one - pad)}" height="${foot - top + 16}"/><rect class="sbc-side win" x="${f1(one)}" y="${top - 8}" width="${f1(W - pad - one)}" height="${foot - top + 16}"/>`;
+  let g = `<defs><linearGradient id="sbc-win" gradientUnits="userSpaceOnUse" x1="${f1(one)}" x2="${W - pad}" y1="0" y2="0"><stop offset="0" stop-color="#1fa187"/><stop offset=".5" stop-color="#7ad151"/><stop offset="1" stop-color="#e3ea3a"/></linearGradient>${losses ? `<linearGradient id="sbc-loss" gradientUnits="userSpaceOnUse" x1="${f1(one)}" x2="${pad}" y1="0" y2="0"><stop offset="0" stop-color="#a8405a"/><stop offset="1" stop-color="#ff6b81"/></linearGradient>` : ""}</defs>`;
+  // The sides, faintly tinted, and the axis: decoration to a screen reader, which hears each row instead.
+  g += `<g aria-hidden="true">${losses ? `<rect class="sbc-side loss" x="${pad}" y="${top - 8}" width="${f1(one - pad)}" height="${foot - top + 16}"/>` : ""}<rect class="sbc-side win" x="${f1(one)}" y="${top - 8}" width="${f1(W - pad - one)}" height="${foot - top + 16}"/>`;
   for (const [t, label] of TICKS) {
+    if (t < 10 ** lo || t > HI) continue;
+    // On a phone the 30× tick would crowd its neighbours.
+    if (t === 30 && narrow) continue;
     const cls = t === 1 ? " one" : t === 3 ? " bar3" : "";
     g += `<line class="sbc-grid${cls}" x1="${f1(x(t))}" x2="${f1(x(t))}" y1="${top - 8}" y2="${foot + 8}"/><text class="sbc-tick${cls}" x="${f1(x(t))}" y="${H - 6}" text-anchor="middle" font-size="${narrow ? 10 : 11}">${label}</text>`;
   }
   const dir = narrow ? 10 : 11.5;
-  g += `<text class="sbc-dir loss" x="${f1(one - 10)}" y="${top - 14}" text-anchor="end" font-size="${dir}">← SciPy faster</text><text class="sbc-dir win" x="${f1(one + 10)}" y="${top - 14}" font-size="${dir}">FrankenSciPy faster →</text>`;
+  if (losses) g += `<text class="sbc-dir loss" x="${f1(one - 10)}" y="${top - 14}" text-anchor="end" font-size="${dir}">← SciPy faster</text>`;
+  g += `<text class="sbc-dir win" x="${f1(one + 10)}" y="${top - 14}" font-size="${dir}">FrankenSciPy faster →</text>`;
   g += "</g>";
   const ys: number[] = [];
   const bh = Math.round(rowH * 0.56);

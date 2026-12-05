@@ -108,24 +108,15 @@ export interface Chapter {
    * the value as set in type, what it counts, and an optional section id it opens.
    */
   facts?: [value: string, label: string, to?: string][];
-  /** The chapter's share card: its headline beside a photograph of one of its figures. */
+  /** The chapter's share card, drawn by `bun run stills` (src/stills.ts) over its own picture. */
   card?: Card;
 }
 
-/** A share image (1200×630, and 1200×600 for X), photographed from the built page by `bun run stills`. */
+/** What a chapter says on its share card (1200×630, and 1200×600 for X). */
 export interface Card {
-  /** The `data-fig` name of the figure to photograph. */
-  figure: string;
-  /** A selector inside the figure to crop to; the whole figure body when absent. */
-  crop?: string;
-  /** Run in order inside the figure before the photograph. Selectors are scoped to the figure. */
-  steps?: CardStep[];
   /** The card's headline, `*emphasis*` as in titles; the chapter title when absent. */
   headline?: string;
-  /** One short, factual line under the headline. */
-  line: string;
 }
-export type CardStep = { click: string } | { wait: number } | { eval: string };
 
 export const chapterOpen = (c: Chapter) => {
   const art = openerArt(c.id);

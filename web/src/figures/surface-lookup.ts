@@ -1,7 +1,7 @@
 /**
  * The lookup inside the module map: ranks the census's names against what a reader types, and
  * describes an answer (its status, the Rust item, the diff tests that compare it, or the census's
- * reason). surface-map.ts uses it; it draws no figure of its own, so it has no default export.
+ * note). surface-map.ts uses it; it draws no figure of its own, so it has no default export.
  */
 import { fmt } from "./lib";
 import { blobUrl, diffPath, esc, STATUS, type Row, type Symbols } from "./_surface-symbols";
@@ -32,6 +32,6 @@ export function describe(s: Symbols, row: Row, files = 2) {
       .join(", ");
     return `${head}<p class="lk-rs"><code>${esc(row[3])}</code></p><p class="lk-files">${f.length === 1 ? "Compared in" : `${fmt(f.length)} tests:`} ${links}${f.length > files ? `, +${fmt(f.length - files)}` : ""}</p>`;
   }
-  if (st === "r") return `${head}<p class="lk-rs"><code>${esc(row[3])}</code></p><p class="lk-why">No diff test compares it yet.</p>`;
+  if (st === "r") return `${head}<p class="lk-rs"><code>${esc(row[3])}</code></p>`;
   return `${head}<p class="lk-why">${esc(row[5])}</p>`;
 }

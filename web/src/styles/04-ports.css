@@ -43,15 +43,15 @@
   font-family: var(--sans);
   font-weight: 700;
   color: var(--ok);
-  cursor: help;
 }
 [data-chapter="ports"] small.same,
 [data-chapter="ports"] span.same {
   color: var(--ok);
 }
-[data-chapter="ports"] small.diff,
-[data-chapter="ports"] span.diff {
-  color: var(--warn);
+/* SciPy's own value beside a read-out, for reference. */
+[data-chapter="ports"] small.ref,
+[data-chapter="ports"] span.ref {
+  color: var(--muted);
 }
 .ls-verdicts {
   display: flex;
@@ -70,9 +70,6 @@
   line-height: 1.35;
   color: var(--soft);
 }
-.ls-verdicts li[title] {
-  cursor: help;
-}
 .ls-verdicts li::before {
   content: "";
   flex: none;
@@ -83,12 +80,6 @@
 }
 .ls-verdicts li.ok {
   --k: var(--ok);
-}
-.ls-verdicts li.warn {
-  --k: var(--warn);
-}
-.ls-verdicts li.bad {
-  --k: var(--refuse);
 }
 .ls-verdicts li.info {
   --k: var(--v-cyan);
@@ -431,13 +422,8 @@
 }
 .pq-vs {
   font: 700 12px var(--sans);
-  pointer-events: none;
-}
-.pq-vs.same {
   fill: var(--ok);
-}
-.pq-vs.diff {
-  fill: var(--warn);
+  pointer-events: none;
 }
 .pq-read {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));

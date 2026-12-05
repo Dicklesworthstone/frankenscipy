@@ -41,7 +41,14 @@ export default function mount(root: HTMLElement) {
     hist.setAttribute("viewBox", `0 0 ${w} ${h.height}`);
     hist.innerHTML = h.svg;
   };
-  new ResizeObserver(drawHist).observe(hist.parentElement!);
+  // Redrawn when the width changes; height changes (the drawing's own) need nothing.
+  let width = 0;
+  new ResizeObserver(() => {
+    const w = Math.round(hist.parentElement!.clientWidth);
+    if (w === width) return;
+    width = w;
+    drawHist();
+  }).observe(hist.parentElement!);
 
   const paint = () => {
     drawHist();

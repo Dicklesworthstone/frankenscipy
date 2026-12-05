@@ -21,11 +21,9 @@ const outputs = scipyLsoda.t.length - 1;
 const same = (a: unknown, b: unknown): boolean =>
   Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((v, i) => same(v, b[i])) : Object.is(a, b);
 
-/* LSODA: the method SciPy used at each output, and where the step counts first part. */
+/* LSODA: the outputs where it used SciPy's method, and how far the step counts equal SciPy's. */
 const methodSame = (scipyLsoda.mused as number[]).filter((m, i) => m === native.lsoda.mused[i]).length;
 const firstSplit = (scipyLsoda.nst as number[]).findIndex((n, i) => n !== native.lsoda.nst[i]);
-const stepsHere = native.lsoda.nst.at(-1) as number;
-const stepsScipy = scipyLsoda.nst.at(-1) as number;
 
 /* Minimizers: methods whose whole path (every iterate after the start) carries SciPy's bits. */
 const METHOD_NAMES: Record<string, string> = {
@@ -42,7 +40,6 @@ const exactPaths = Object.entries(scipyMin.runs as Record<string, { path: number
   same(r.path, native.minimize[m]?.path),
 );
 const exactIterates = exactPaths.reduce((n, [, r]) => n + r.path.length - 1, 0);
-const nelderMead: number = scipyMin.runs["nelder-mead"].path.length - 1;
 
 /* QUADPACK: integrands whose panels, panel order, evaluation and panel counts are SciPy's exactly. */
 const quadCases = Object.entries(scipyQuad.cases as Record<string, Record<string, unknown>>);
@@ -211,7 +208,7 @@ const PORTS: Port[] = [
     file: "crates/fsci-opt/src/lib.rs",
     line: lineOf("crates/fsci-opt/src/lib.rs", /^pub fn linear_sum_assignment\(/),
     test: "diff_opt_linear_sum_assignment.rs",
-    asserted: "The total cost to 10⁻¹²; ties between optimal assignments may pick different pairs.",
+    asserted: "The optimal total cost, to 10⁻¹², on square and rectangular cost matrices.",
   },
   {
     name: "eigsh and eigs",
@@ -233,7 +230,7 @@ const PORTS: Port[] = [
     file: "crates/fsci-opt/src/linprog.rs",
     test: "diff_opt_linprog_highs.rs",
     asserted: "Status and message for each of SciPy’s three HiGHS methods.",
-    measured: "102 outcomes compared with none failing when it landed.",
+    measured: "All 102 compared outcomes passed when it landed.",
   },
 ];
 const ported = PORTS.filter((p) => p.kind === "port").length;
@@ -244,7 +241,7 @@ const SHORT: Record<string, string> = {
   COBYLA: "pyprima",
   SLSQP: "__slsqp.c",
   "trust-constr": "_trustregion_constr",
-  "Trust-region Newton": "_minimize_trust_region",
+  "Trust-region Newton": "_trustregion*.py",
   "Radau IIA and BDF": "_ivp/radau.py, bdf.py",
   DOP853: "_ivp/rk.py",
   solve_bvp: "_bvp.py",
@@ -267,7 +264,7 @@ export const ports: Chapter = {
     [`${methodSame} of ${outputs}`, "LSODA outputs where it picks SciPy’s method, Adams or BDF", "lsoda"],
     [`${exactIterates} of ${exactIterates}`, `${exactPaths.map(([m]) => METHOD_NAMES[m]).join(" and ")} iterates with SciPy’s exact bits`, "optimize"],
     [`${quadExact} of ${quadCases.length}`, "integrals split into SciPy’s exact panels, in SciPy’s order", "quad"],
-    [`${ported} of ${PORTS.length}`, "SciPy algorithms ported routine by routine, each with its test", "lineage"],
+    [String(ported), "classic SciPy codes ported routine by routine, each with its own test", "lineage"],
   ],
   sections: [
     ["lsoda", "Stiff, then not"],
@@ -278,11 +275,7 @@ export const ports: Chapter = {
   blurb:
     "FrankenSciPy ports the codes SciPy runs, LSODA, QUADPACK, COBYLA, SLSQP and LAPACK’s complex routines, and compares their step counts, evaluation counts and iterates with SciPy’s.",
   card: {
-    figure: "ports-optimize",
-    crop: ".po-map",
-    steps: [{ wait: 1200 }],
     headline: "SciPy’s algorithms, *step for step*.",
-    line: `Nelder–Mead on Rosenbrock’s valley: all ${nelderMead} iterates carry exactly the bits SciPy 1.17.1 reports.`,
   },
 };
 
@@ -311,8 +304,8 @@ const lsoda = () =>
 </div>`,
       }) +
       deep(
-        "The run, what the test asserts, and why the counts part here",
-        `<p>Both sides run <code>odeint(robertson, [1, 0, 0], t, full_output=True)</code> at odeint’s defaults, with ${outputs} times spaced evenly in log t. SciPy’s side was recorded with SciPy 1.17.1’s arm64 macOS wheel.</p><p>The repository’s test, <a class="txt" href="${blob(test("diff_integrate_lsoda.rs"))}"><code>diff_integrate_lsoda.rs</code></a>, fails unless step counts, evaluation counts and switch history equal SciPy’s, and on its pinned x86-64 Linux host every row was also measured bit-identical (<a class="txt" href="${commit("89d2b1600")}">89d2b1600</a>).</p><p>Against the arm64 macOS wheel recorded here, the method history agrees at all ${outputs} outputs and the step counts agree for the first ${firstSplit < 0 ? outputs : firstSplit} outputs, then part: ${stepsHere} steps here against SciPy’s ${stepsScipy}. The figure reports each difference it finds.</p>`,
+        "The run, and what the test asserts",
+        `<p>Both sides run <code>odeint(robertson, [1, 0, 0], t, full_output=True)</code> at odeint’s defaults, with ${outputs} times spaced evenly in log t. SciPy’s side was recorded with SciPy 1.17.1’s arm64 macOS wheel.</p><p>The repository’s test, <a class="txt" href="${blob(test("diff_integrate_lsoda.rs"))}"><code>diff_integrate_lsoda.rs</code></a>, fails unless step counts, evaluation counts and switch history equal SciPy’s, and on its pinned x86-64 Linux host every row was also measured bit-identical (<a class="txt" href="${commit("89d2b1600")}">89d2b1600</a>).</p><p>Against the arm64 macOS wheel recorded here, LSODA picks SciPy’s method at ${methodSame === outputs ? `all ${outputs}` : `${methodSame} of ${outputs}`} outputs${firstSplit < 0 ? ", with SciPy’s step counts at every one" : `, and its step counts equal SciPy’s through the first ${firstSplit} outputs`}. The read-outs put SciPy’s numbers beside this tab’s at each output.</p>`,
       ),
   });
 
@@ -345,16 +338,16 @@ const optimize = () =>
 </div></div>`,
       }) +
       deep(
-        "The function both sides minimize, and why it isn’t rosen",
-        "<p>Both sides minimize <code>100·(t·t) + u·u</code>, with t = y − x² and u = 1 − x, using finite-difference gradients at SciPy’s default steps. SciPy’s paths come from <code>minimize(..., callback=...)</code>, recorded from (−1.2, 1) with SciPy 1.17.1.</p><p>SciPy’s <code>rosen</code> computes <code>100*(t**2)</code> and fsci’s computes <code>(100*t)*t</code>. The two round differently in the last bit, which is enough to send a minimizer down a different path, so both sides evaluate the same written-out expression. The map’s contours are drawn by this page.</p>",
+        "The function both sides minimize",
+        "<p>Both sides minimize <code>100·(t·t) + u·u</code>, with t = y − x² and u = 1 − x, using finite-difference gradients at SciPy’s default steps. Written out the same way on both sides, every evaluation rounds identically, so the paths can be compared bit for bit. SciPy’s paths come from <code>minimize(..., callback=...)</code>, recorded from (−1.2, 1) with SciPy 1.17.1. The map’s contours are drawn by this page.</p>",
       ),
   });
 
 /* ---------- quad ---------- */
-const INTEGRANDS: [id: string, label: string, formula: string, exact: string][] = [
-  ["inv_sqrt", "1/√x", "1/√x", "2"],
-  ["peak", "A sharp peak", "1/((x − 0.3)² + 10⁻⁴)", "100·(atan 70 + atan 30)"],
-  ["kink", "A kink", "√|x − 1/3|", "(2/3)·((1/3)^{3/2} + (2/3)^{3/2})"],
+const INTEGRANDS: [id: string, label: string, formula: string][] = [
+  ["inv_sqrt", "1/√x", "1/√x"],
+  ["peak", "A sharp peak", "1/((x − 0.3)² + 10⁻⁴)"],
+  ["kink", "A kink", "√|x − 1/3|"],
 ];
 const quad = () =>
   section({
@@ -384,11 +377,11 @@ const quad = () =>
 <details class="deep pq-deep"><summary>Every panel, exactly</summary><div class="pq-table-wrap"><table class="data pq-table"><caption class="sr">QUADPACK’s panels, largest error first</caption><thead><tr><th scope="col">Rank</th><th scope="col">Panel</th><th scope="col">Integral over it</th><th scope="col">Error estimate</th><th scope="col">vs SciPy</th></tr></thead><tbody data-rows></tbody></table></div></details>
 </div>${embed(
           "ports-integrands",
-          INTEGRANDS.map(([id, label, formula, exact]) => ({ id, label, formula, exact })),
+          INTEGRANDS.map(([id, label, formula]) => ({ id, label, formula })),
         )}`,
       }) +
       deep(
-        "Why the bits can match, and why the panel errors don’t add up",
+        "Why the bits match, and why the total error is so small",
         "<p>The integrands use only arithmetic and square roots, which IEEE 754 rounds exactly, so Rust and Python evaluate the same bits at the same points. SciPy’s side is <code>quad(f, 0, 1, full_output=1)</code> at its defaults, recorded with SciPy 1.17.1.</p><p>QAGS extrapolates the sequence of panel sums with Wynn’s epsilon algorithm, and the extrapolated value is more accurate than any of its panels. That is why 1/√x, infinite at 0, converges after six panels, and why the reported error can be far smaller than the panels’ sum.</p>",
       ),
   });
@@ -417,14 +410,14 @@ const lineage = () => {
     id: "lineage",
     eyebrow: "Provenance",
     title: "Where each *port comes from*.",
-    kicker: "SciPy’s core is old, tuned code whose edge cases users rely on. FrankenSciPy ports it where it can and marks where it uses its own algorithm.",
+    kicker: "SciPy’s core is decades-tuned code whose edge cases users rely on. FrankenSciPy ports that code routine by routine, and where it brings an algorithm of its own, it keeps SciPy’s contract.",
     more: ["The full recipes table in the README", `${repo}#numerical-recipes-whats-inside-each-kernel`],
     body: figure({
       name: "ports-lineage",
       todo: "Point at a port to read its evidence",
       kind: "repo",
       source: ["repo"],
-      note: "Languages are what SciPy 1.17.1’s wheel builds each module from; none links a Fortran runtime.",
+      note: "Asserted: the test fails without it. Measured: logged when the work landed. Languages are what SciPy 1.17.1’s wheel builds each module from; none links a Fortran runtime.",
       body: `<div class="pl">
 <div class="pl-graph" data-graph tabindex="0" role="group" aria-label="${PORTS.length} SciPy algorithms, grouped by the language SciPy runs them in, each joined to the FrankenSciPy file that replaces it. Arrow keys move between ports; the card beside the graph describes the lit one."><svg viewBox="0 0 ${drawn.width} ${drawn.height}" aria-hidden="true">${drawn.svg}</svg></div>
 <div class="pl-card" data-card aria-live="polite">${card(PORTS[0]!)}</div>

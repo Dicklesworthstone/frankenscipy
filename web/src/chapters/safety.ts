@@ -43,16 +43,19 @@ const grouped = (n: number) => n.toLocaleString("en-US");
 const native = JSON.parse(readFileSync(join(import.meta.dir, "../../static/data/safety-native.json"), "utf8"));
 type BatteryRow = { id: string; values: unknown[]; digest: string | null };
 const wasmRows = new Map<string, BatteryRow>((native.wasm?.rows ?? []).map((r: BatteryRow) => [r.id, r]));
-let batteryValues = 0;
-let batterySame = 0;
-for (const r of native.rows as BatteryRow[]) {
+if (!wasmRows.size) throw Error("static/data/safety-native.json has no WebAssembly rows; run `bash tools/record.sh safety-native`");
+/* The solves: the rows that carry a portfolio digest. Their every value and their digests must agree. */
+let decisionValues = 0;
+let decisionSame = 0;
+for (const r of (native.rows as BatteryRow[]).filter((r) => r.digest)) {
   const w = wasmRows.get(r.id);
+  if (!w || w.digest !== r.digest) throw Error(`the ${r.id} solve's digest differs between builds; update src/chapters/safety.ts`);
   r.values.forEach((v, i) => {
-    batteryValues++;
-    if (w && Object.is(v, w.values[i])) batterySame++;
+    decisionValues++;
+    if (Object.is(v, w.values[i])) decisionSame++;
   });
 }
-if (!wasmRows.size) throw Error("static/data/safety-native.json has no WebAssembly rows; run `bash tools/record.sh safety-native`");
+if (!decisionValues) throw Error("static/data/safety-native.json has no solve rows; run `bash tools/record.sh safety-native`");
 /* LSODA's row holds the final y, then the step and evaluation counts. */
 const lsodaNative = (native.rows as BatteryRow[]).find((r) => r.id === "lsoda")!.values as number[];
 const lsodaWasm = wasmRows.get("lsoda")!.values as number[];
@@ -73,7 +76,7 @@ export const safety: Chapter = {
     [`${forbidding} of ${facts.crates}`, "crates forbid unsafe code at the crate root", "engine"],
     [String(blasPackages), "BLAS or LAPACK packages in the dependency graph", "engine"],
     [String(facts.auditedApis), "audited APIs, each error recorded as one fail-closed event", "audit"],
-    [`${batterySame} of ${batteryValues}`, `values with the same bits in WebAssembly and natively on ${arch}`, "bits"],
+    [`${decisionSame} of ${decisionValues}`, `solve values and decisions bit-identical in WebAssembly and natively on ${arch}`, "bits"],
   ],
   sections: [
     ["modes", "Strict or hardened"],
@@ -83,10 +86,7 @@ export const safety: Chapter = {
   ],
   blurb: `FrankenSciPy forbids unsafe code in all ${facts.crates} crates, links no BLAS or LAPACK, builds with Cargo alone, and records an audit event for every input its audited routines reject.`,
   card: {
-    figure: "safety-modes",
-    crop: ".sfm-plot",
     headline: "Bad input gets *a typed error*.",
-    line: "Five hostile inputs through Strict and Hardened mode: each refusal names its reason and lands in the audit ledger.",
   },
 };
 
@@ -106,7 +106,7 @@ const modes = () =>
     eyebrow: "Two modes, one API",
     title: "Strict for parity, *hardened for services*.",
     kicker:
-      "Every mode-aware routine takes a `RuntimeMode`. Strict behaves as SciPy does; Hardened keeps the signatures and refuses more. Neither repairs input.",
+      "Every mode-aware routine takes a `RuntimeMode`. Strict behaves as SciPy does; Hardened keeps the same signatures and adds guards a service wants. Neither mode silently repairs your input.",
     more: ["Mode handling in solve_with_audit", blob("crates/fsci-linalg/src/lib.rs", lineOf("crates/fsci-linalg/src/lib.rs", /^pub fn solve_with_audit\(/))],
     layout: "split",
     body: figure({
@@ -177,14 +177,14 @@ const bits = () =>
         source: ["linalg", "special", "stats", "integrate", "fft", "native"],
         room: [760, 600, 560],
         body: `<div class="sfb">
-<div class="sfb-top"><p class="sfb-head" data-head aria-live="polite">Running the battery…</p><ul class="legend sfb-legend" aria-hidden="true"><li class="k-same">same bits</li><li class="k-diff">different bits</li></ul></div>
+<div class="sfb-top"><p class="sfb-head" data-head aria-live="polite">Running the battery…</p><ul class="legend sfb-legend" aria-hidden="true"><li class="k-same">same bits</li><li class="k-diff">close, not bit-equal</li></ul></div>
 <div class="sfb-plot" data-plot tabindex="0" role="group" aria-label="Every value of the battery, this tab against the build machine. Arrow keys move between values."><svg data-svg aria-hidden="true"></svg><p class="sf-tip" data-tip aria-live="polite" hidden></p></div>
 <p class="sfb-digest" data-digest hidden></p>
 </div>`,
       }) +
       deep(
         "Where the other side ran, and how the decision path stays the same",
-        `<p>The build machine ran the same engine source compiled natively for ${escape(arch)} (commit ${escape(native.engine.commit)}); WebAssembly arithmetic is the same on every CPU. The values that differ come from the platform’s math library: LSODA’s <code>powf</code> and the FFT’s <code>sin</code> and <code>cos</code>.</p><p>exp and log10 come from <a class="txt" href="${blob(MATH_FILE)}">the runtime’s own FDLIBM and musl ports</a>, so they return the same bits on every platform. For matrices up to 4×4, rcond is computed with one-sided Jacobi rather than an SVD that calls the platform’s math library.</p><p>Where the platform library is still used, the differences stay far below the tolerances: LSODA takes the same ${lsodaSteps} steps and ${lsodaEvals} evaluations in both builds, and its final state differs by at most ${lsodaGap.toExponential(1).replace("e-", " × 10⁻").replace(/(\d+)$/, (d) => d.replace(/\d/g, (c) => "⁰¹²³⁴⁵⁶⁷⁸⁹"[Number(c)]!))}, against its default <code>rtol</code> of 10⁻³ and <code>atol</code> of 10⁻⁶.</p>`,
+        `<p>The build machine ran the same engine source compiled natively for ${escape(arch)} (commit ${escape(native.engine.commit)}); WebAssembly arithmetic is the same on every CPU.</p><p>exp and log10 come from <a class="txt" href="${blob(MATH_FILE)}">the runtime’s own FDLIBM and musl ports</a>, so they return the same bits on every platform. For matrices up to 4×4, rcond is computed with one-sided Jacobi rather than an SVD that calls the platform’s math library. In the battery, both solves, their decisions and their digests come out bit for bit the same in both builds.</p><p>Outside the decision path, LSODA’s <code>powf</code> and the FFT’s <code>sin</code> and <code>cos</code> come from each platform’s math library, and the results stay far inside the tolerances: LSODA takes the same ${lsodaSteps} steps and ${lsodaEvals} evaluations in both builds, with final states within ${lsodaGap.toExponential(1).replace("e-", " × 10⁻").replace(/(\d+)$/, (d) => d.replace(/\d/g, (c) => "⁰¹²³⁴⁵⁶⁷⁸⁹"[Number(c)]!))} of each other, against its default <code>rtol</code> of 10⁻³ and <code>atol</code> of 10⁻⁶.</p>`,
       ),
   });
 

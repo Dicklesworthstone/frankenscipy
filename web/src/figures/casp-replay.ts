@@ -31,6 +31,7 @@ function cause(r: Report) {
 
 export default async function mount(root: HTMLElement) {
   const svg = $<SVGSVGElement>(root, "[data-svg]");
+  const stage = svg.parentElement as HTMLElement;
   const words = $(root, "[data-words]");
   let token = 0;
   let current: any = null;
@@ -39,8 +40,13 @@ export default async function mount(root: HTMLElement) {
     const mine = ++token;
     const reply = await call("casp.replay", { ...MATRICES[which]!, seed: 7, mode: "strict" });
     if (mine !== token) return;
-    if (!reply.ok) return failed(svg.parentElement as HTMLElement, reply.error);
+    if (!reply.ok) {
+      current = null;
+      return failed(stage, reply.error);
+    }
     current = reply;
+    // After a failed call the stage held only the message; this answer puts the drawing back.
+    if (!svg.isConnected) stage.replaceChildren(svg);
     svg.classList.remove("run");
     draw();
     const r = reply.reports as Record<string, Report>;
@@ -58,7 +64,7 @@ export default async function mount(root: HTMLElement) {
   function draw() {
     if (!current || !svg.isConnected) return;
     const reply = current;
-    const W = Math.max(280, Math.round(svg.parentElement!.clientWidth));
+    const W = Math.max(280, Math.round(stage.clientWidth));
     const c = reply.certificate;
     const action = c.action as Action;
     const digest = (c.decision.state_digest as string).replace("blake3:", "");
@@ -135,12 +141,12 @@ export default async function mount(root: HTMLElement) {
 
   let lastWidth = 0;
   new ResizeObserver(() => {
-    if (!svg.isConnected || !svg.parentElement) return;
-    const w = Math.round(svg.parentElement.clientWidth);
+    if (!svg.isConnected) return;
+    const w = Math.round(stage.clientWidth);
     if (!current || w === lastWidth) return;
     lastWidth = w;
     draw();
-  }).observe(svg.parentElement!);
+  }).observe(stage);
 
   seg(root, "matrix", (v) => void run(v));
   await run("hilbert");

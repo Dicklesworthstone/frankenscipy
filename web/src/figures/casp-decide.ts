@@ -61,23 +61,32 @@ export default async function mount(root: HTMLElement) {
   let token = 0;
   let timer = 0;
 
+  const presets = $$<HTMLButtonElement>(root, "[data-preset]");
+  /** A preset stays lit only until a control moves away from it. */
+  const unpress = () => {
+    for (const o of presets) o.setAttribute("aria-pressed", "false");
+  };
   const family = seg(root, "family", (v) => {
     state.family = v;
+    unpress();
     schedule(0);
   });
   const mode = seg(root, "mode", (v) => {
     state.mode = v;
+    unpress();
     schedule(0);
   });
   const n = range(root, "n", (v) => String(v), (v) => {
     state.n = v;
+    unpress();
     schedule(140);
   });
   const kappa = range(root, "kappa", (v) => (v === 0 ? "1" : `10${sup(String(v).replace(/\.5$/, ""))}${String(v).endsWith(".5") ? "·⁵" : ""}`), (v) => {
     state.kappa = v;
+    unpress();
     schedule(140);
   });
-  for (const b of $$<HTMLButtonElement>(root, "[data-preset]")) {
+  for (const b of presets) {
     b.addEventListener("click", () => {
       const p = PRESETS[b.dataset.preset!]!;
       state.family = p.family;
@@ -88,7 +97,7 @@ export default async function mount(root: HTMLElement) {
       mode.set(p.mode);
       n.set(p.n);
       kappa.set(state.kappa);
-      for (const o of $$(root, "[data-preset]")) o.setAttribute("aria-pressed", String(o === b));
+      for (const o of presets) o.setAttribute("aria-pressed", String(o === b));
       schedule(0);
     });
   }
@@ -207,7 +216,7 @@ export default async function mount(root: HTMLElement) {
     const r = reply.rejected;
     const why = reply.error ? String(reply.error).replace(/\s*\{.*$/, "") : "Error";
     return `<div class="cd-refused"><p class="micro">Rejected before any factorization ran</p><p class="cd-big no-text">${esc(why)}</p>${
-      r ? `<svg class="cd-svg" data-svg="evidence" role="img"></svg><p>Below Hardened mode’s ${power(decode(r.threshold))}, an answer may have no correct digits, so it returns a typed error. Strict mode would solve with a warning.</p>` : `<p>fsci-linalg returned <code>${esc(String(reply.error))}</code>.</p>`
+      r ? `<svg class="cd-svg" data-svg="evidence" role="img"></svg><p>Below ${power(decode(r.threshold))} an answer can lose every correct digit, so Hardened mode stops with a typed error and an audit event. Strict mode, like SciPy, solves and raises a warning.</p>` : `<p>fsci-linalg returned <code>${esc(String(reply.error))}</code>.</p>`
     }<details class="deep"><summary>The audit event it recorded</summary><div class="deep-body"><pre class="well">${(reply.audit as unknown[]).map((e) => highlight(e)).join("\n")}</pre></div></details></div>`;
   }
 

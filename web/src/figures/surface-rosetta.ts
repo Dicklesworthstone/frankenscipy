@@ -1,7 +1,7 @@
 /**
- * Same call, same answer: eight everyday SciPy calls, each run here by the Rust that replaces it on
- * the inputs SciPy was recorded with. Each tile holds a square per returned value, coloured by its
- * distance from SciPy's; picking a tile shows the two programs side by side.
+ * Same call, side by side: eight everyday SciPy calls, each run here by the Rust that replaces it
+ * on the inputs SciPy was recorded with. Each tile holds a square per returned value, coloured by
+ * how closely it agrees with SciPy's; picking a tile shows the two programs side by side.
  */
 import { call, decodeAll } from "../client/engine";
 import { recorded } from "../client/data";
@@ -23,46 +23,69 @@ interface Meta {
   spec: TileSpec;
 }
 
-/** Above this many ulps, or with an exact zero on one side, only the absolute difference means anything. */
-const ULP_SENSE = 1e6;
+/** A value within 10^-DIGITS of its output's largest value counts as agreeing to DIGITS digits. */
+const DIGITS = 14;
 
-/** Each value's bucket, a note per output where any value differs, and the tile's summary line. */
-function judge(outs: Out[], live: number[][]): TileResult {
-  let total = 0;
-  let same = 0;
-  let most = 0;
+/**
+ * Each value's bucket, a note per output and the tile's verdict. Agreement is read the way the diff
+ * tests read it, against the output's scale: the largest difference over the largest value, so an
+ * entry that is exactly zero on one side is measured against the rest of its output.
+ */
+function judge(spec: TileSpec, rec: Out[], live: number[][]): TileResult {
   const buckets: number[][] = [];
   const notes: string[] = [];
-  outs.forEach((o, k) => {
+  let close = true;
+  let identical = true;
+  let tolerant = false;
+  let fewest = Infinity;
+  for (const o of spec.outs) {
+    const ref = rec[o.k]!.values;
+    const got = live[o.k] ?? [];
+    if (o.count) {
+      const same = got[0] === ref[0];
+      buckets.push(ref.map((r, i) => (got[i] === r ? 0 : 3)));
+      notes.push(same ? `same, ${fmt(ref[0]!)}` : `${fmt(got[0]!)} vs ${fmt(ref[0]!)}`);
+      if (!same) close = identical = false;
+      continue;
+    }
+    const scale = Math.max(...ref.map(Math.abs)) || 1;
     let worst = 0;
-    let gap = 0;
-    let differs = false;
     buckets.push(
-      o.values.map((ref, i) => {
-        const v = live[k]![i]!;
-        if (o.count) {
-          if (v !== ref) differs = true;
-          return v === ref ? 0 : 5;
-        }
-        total++;
-        const u = ulps(v, ref);
-        if (u === 0) {
-          same++;
-          return 0;
-        }
-        gap = Math.max(gap, Math.abs(v - ref));
-        if (v === 0 || ref === 0) return 4;
-        worst = Math.max(worst, u);
-        return u <= 4 ? 1 : u <= 256 ? 2 : 3;
+      ref.map((r, i) => {
+        const v = got[i]!;
+        if (ulps(v, r) === 0) return 0;
+        const d = Math.abs(v - r);
+        worst = Math.max(worst, Number.isNaN(d) ? Infinity : d);
+        if (o.tol) return d <= o.tol.abs ? 2 : 3;
+        return d <= scale * 10 ** -DIGITS ? 1 : 3;
       }),
     );
-    // Ulps say how close two doubles are until they are far apart or one is an exact zero; then |Δ|
-    // does, written beside the output. The tile's line carries the largest ulp distance.
-    const ulpOk = worst <= ULP_SENSE;
-    if (ulpOk) most = Math.max(most, worst);
-    notes.push(o.count ? (differs ? `${fmt(live[k]![0]!)} vs ${fmt(o.values[0]!)}` : "") : !ulpOk || (gap && !worst) ? `|Δ| ${sci(gap, 1)}` : "");
-  });
-  return { buckets, notes, summary: `${fmt(same)}/${fmt(total)} same bits${most ? ` · ≤ ${fmt(most)} ulp` : ""}` };
+    if (worst === 0) {
+      notes.push("same bits");
+      continue;
+    }
+    identical = false;
+    if (o.tol) {
+      tolerant = true;
+      const ok = worst <= o.tol.abs;
+      if (!ok) close = false;
+      notes.push(ok ? `within ${o.tol.label}` : `|Δ| ${sci(worst, 1)}`);
+      continue;
+    }
+    const digits = Number.isFinite(worst) ? Math.min(16, Math.floor(-Math.log10(worst / scale))) : 0;
+    if (digits < DIGITS) close = false;
+    fewest = Math.min(fewest, digits);
+    notes.push(digits > 0 ? `${digits} digits` : `|Δ| ${sci(worst, 1)}`);
+  }
+  const mark = close ? "✓ " : "";
+  const summary: [string, string] = identical
+    ? [`${mark}same bits`, "as SciPy"]
+    : tolerant
+      ? [`${mark}within the test’s`, "tolerances"]
+      : fewest === Infinity
+        ? [`${mark}same values`, "as SciPy"]
+        : [`${mark}agrees with SciPy`, `to ${fewest} digits`];
+  return { buckets, notes, summary };
 }
 
 export default async function mount(root: HTMLElement) {
@@ -71,6 +94,7 @@ export default async function mount(root: HTMLElement) {
   const panel = $(root, "#ro-panel");
   const tabs = $$<HTMLButtonElement>(root, ".ro-tile");
   const codes = $$(root, "[data-code]");
+  const further = root.querySelector<HTMLElement>(".ro-key .k-umore");
   const rec = await recorded<Rec>("surface-rosetta");
   const results = new Map<string, TileResult>();
   const errors = new Map<string, string>();
@@ -87,11 +111,9 @@ export default async function mount(root: HTMLElement) {
     svg.setAttribute("viewBox", `0 0 ${w} ${Math.max(tall[i] ?? 0, t.height)}`);
     svg.innerHTML = t.svg;
     const r = results.get(id);
-    svg.setAttribute(
-      "aria-label",
-      `${meta[i]!.label}, ${meta[i]!.spec.call}: ${errors.get(id) ?? (r ? `${r.summary}${r.notes.some(Boolean) ? `; ${r.notes.filter(Boolean).join(", ")}` : ""}` : "running")}`,
-    );
-    if (errors.has(id)) svg.querySelector(".ro-s")!.textContent = "fsci did not answer";
+    const said = r ? `${r.summary.join(" ")}; ${meta[i]!.spec.outs.map((o, k) => `${o.name}: ${r.notes[k]}`).join(", ")}` : "running";
+    svg.setAttribute("aria-label", `${meta[i]!.label}, ${meta[i]!.spec.call}: ${errors.get(id) ?? said}`);
+    if (errors.has(id)) svg.querySelectorAll(".ro-s").forEach((s, k) => (s.textContent = k ? "" : "fsci did not answer"));
   }
   const drawAll = () => {
     const w = widthOf();
@@ -124,6 +146,7 @@ export default async function mount(root: HTMLElement) {
     pick(tabs[to]!.dataset.ex!, true);
   });
 
+  // The observer's first call draws the board at the width it is shown.
   let width = 0;
   new ResizeObserver(() => {
     if (!board.isConnected) return;
@@ -132,7 +155,6 @@ export default async function mount(root: HTMLElement) {
     width = w;
     drawAll();
   }).observe(board);
-  drawAll();
 
   // Every call runs once, in order, so the board fills in tile by tile.
   for (const m of meta) {
@@ -141,7 +163,10 @@ export default async function mount(root: HTMLElement) {
     if (!reply.ok) errors.set(m.id, `${m.crate} did not answer: ${reply.error ?? "no reply"}`);
     else {
       const live = (reply.outputs as { values: unknown[] }[]).map((o) => decodeAll(o.values));
-      results.set(m.id, judge(ex.outputs, live));
+      const r = judge(m.spec, ex.outputs, live);
+      results.set(m.id, r);
+      // The key names the last colour only when a value needs it.
+      if (further && r.buckets.some((b) => b.includes(3))) further.hidden = false;
     }
     draw(m.id);
   }

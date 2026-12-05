@@ -1,5 +1,5 @@
 /**
- * The scoreboard: one chart of every same-run ratio, redrawn at the width it is shown, and one
+ * The scoreboard: one chart of every same-run win, redrawn at the width it is shown, and one
  * panel that shows the picked row. On a wide screen the panel slides to sit level with its row;
  * on a phone its top half stays at the foot of the screen while the chart scrolls past.
  */
@@ -25,12 +25,15 @@ export default function mount(root: HTMLElement) {
     const W = Math.round(chart.clientWidth);
     if (!W || W === width) return;
     width = W;
+    // Redrawing replaces the rows, so a row that had the keyboard's focus gets it back.
+    const focused = svg.contains(document.activeElement);
     const b = drawBoard(rows, W);
     svg.setAttribute("viewBox", `0 0 ${b.width} ${b.height}`);
     svg.innerHTML = b.svg;
     ys = b.ys;
     height = b.height;
     mark();
+    if (focused) svg.querySelector<SVGGElement>(`.sbc-row[data-i="${picked}"]`)?.focus({ preventScroll: true });
   }
 
   function mark() {

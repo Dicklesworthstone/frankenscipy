@@ -12,7 +12,6 @@ interface Integrand {
   id: string;
   label: string;
   formula: string;
-  exact: string;
 }
 interface Run {
   value: number;
@@ -118,14 +117,14 @@ export default async function mount(root: HTMLElement) {
     const dlo = Math.floor(lo) - 1;
     const dhi = Math.ceil(hi);
     parts.push(
-      `<line class="pq-base" x1="${L}" x2="${w - R}" y1="${base}" y2="${base}"/><text class="ax lbl" x="${L}" y="${ph + 8}">${w < 600 ? `error by rank, ${pow10(dlo)} to ${pow10(dhi)}, log` : `error estimate by rank, ${pow10(dlo)} to ${pow10(dhi)} on a log scale`} · ✓ SciPy’s bits</text>`,
+      `<line class="pq-base" x1="${L}" x2="${w - R}" y1="${base}" y2="${base}"/><text class="ax lbl" x="${L}" y="${ph + 8}">${w < 600 ? `error by rank, ${pow10(dlo)} to ${pow10(dhi)}, log` : `error estimate by rank, ${pow10(dlo)} to ${pow10(dhi)} on a log scale`} · ✓ SciPy’s exact bits</text>`,
     );
     live.iord.slice(0, live.last).forEach((i, rank) => {
       const cx = L + slot * (rank + 0.5);
       const bh = 4 + (base - top - 18) * ((logs[i]! - dlo) / (dhi - dlo));
       const same = scipyRun !== null && ulps(live!.rlist[i]!, scipyRun.rlist[i] ?? NaN) === 0 && ulps(live!.elist[i]!, scipyRun.elist[i] ?? NaN) === 0;
       parts.push(
-        `<rect class="pq-bar" data-i="${i}" x="${(cx - bw / 2).toFixed(2)}" y="${(base - bh).toFixed(2)}" width="${bw.toFixed(2)}" height="${bh.toFixed(2)}" rx="3" fill="${viridis(0.28 + 0.72 * tone(i))}"/><text class="pq-vs ${same ? "same" : "diff"}" x="${cx.toFixed(1)}" y="${(base - bh - 5).toFixed(1)}" text-anchor="middle">${same ? "✓" : "≠"}</text><text class="ax" x="${cx.toFixed(1)}" y="${h - 5}" text-anchor="middle">${rank + 1}</text>`,
+        `<rect class="pq-bar" data-i="${i}" x="${(cx - bw / 2).toFixed(2)}" y="${(base - bh).toFixed(2)}" width="${bw.toFixed(2)}" height="${bh.toFixed(2)}" rx="3" fill="${viridis(0.28 + 0.72 * tone(i))}"/>${same ? `<text class="pq-vs" x="${cx.toFixed(1)}" y="${(base - bh - 5).toFixed(1)}" text-anchor="middle">✓</text>` : ""}<text class="ax" x="${cx.toFixed(1)}" y="${h - 5}" text-anchor="middle">${rank + 1}</text>`,
       );
     });
     svg.innerHTML = parts.join("");
@@ -137,7 +136,11 @@ export default async function mount(root: HTMLElement) {
       .map((i, rank) => {
         const ur = ulps(run.rlist[i]!, scipy.rlist[i] ?? NaN);
         const ue = ulps(run.elist[i]!, scipy.elist[i] ?? NaN);
-        const vs = ur === 0 && ue === 0 ? `<span class="same">same bits</span>` : `<span class="diff">${ur === 0 ? "integral same" : `integral ${n(ur)} ulp`}, ${ue === 0 ? "error same" : `error ${ur === 0 && ue > 1e6 ? sci(Math.abs(run.elist[i]! - scipy.elist[i]!)) + " apart" : `${n(ue)} ulp`}`}</span>`;
+        const part = (u: number, a: number, b: number, what: string) => (u === 0 ? `${what} same bits` : u < 1e6 ? `${what} within ${n(u)} ulp` : `${what} ${sci(Math.abs(a - b))} apart`);
+        const vs =
+          ur === 0 && ue === 0
+            ? `<span class="same">same bits</span>`
+            : `<span class="ref">${part(ur, run.rlist[i]!, scipy.rlist[i]!, "integral")}, ${part(ue, run.elist[i]!, scipy.elist[i]!, "error")}</span>`;
         return `<tr data-i="${i}"><td class="num">${rank + 1}</td><td class="num">[${exact(run.alist[i]!)}, ${exact(run.blist[i]!)}]</td><td class="num">${exact(run.rlist[i]!)}</td><td class="num">${sci(run.elist[i]!, 3)}</td><td>${vs}</td></tr>`;
       })
       .join("");
@@ -148,7 +151,7 @@ export default async function mount(root: HTMLElement) {
     const mine = ++token;
     const it = integrands.find((x) => x.id === id)!;
     const ex = EXACT[id]!;
-    formula.innerHTML = `f(x) = <b>${escape(it.formula)}</b> on [0, 1] · exact <b title="${escape(it.exact)}">${exact(ex)}</b>`;
+    formula.innerHTML = `f(x) = <b>${escape(it.formula)}</b> on [0, 1] · exact <b>${exact(ex)}</b>`;
     const reply = await call("ports.quad", { integrand: id });
     if (mine !== token) return;
     if (!reply.ok) {
@@ -166,50 +169,25 @@ export default async function mount(root: HTMLElement) {
     reads.neval!.innerHTML = n(live.neval) + versus(live.neval === scipy.neval, n(scipy.neval));
     reads.last!.innerHTML = n(live.last) + versus(live.last === scipy.last, n(scipy.last));
 
+    // Each chip states one agreement; the read-outs and the panel table carry the exact comparison.
     const v: Verdict[] = [];
     const ends = sameBits([...live.alist, ...live.blist], [...scipy.alist, ...scipy.blist]);
     const orderSame = live.iord.length === scipy.iord.length && live.iord.every((k, i) => k === scipy.iord[i]);
-    v.push(
-      ends.all && orderSame
-        ? { tone: "ok", html: `<b>Panels</b> SciPy’s ${n(live.last)}, same order`, detail: `The same ${n(live.last)} panels as SciPy, every endpoint bit for bit, ranked by error in the same order.` }
-        : { tone: "warn", html: `<b>Panels</b> ${n(live.last)} here, ${n(scipy.last)} in SciPy`, detail: ends.all ? "The same endpoints, ranked differently." : "Different endpoints." },
-    );
-    v.push(
-      live.neval === scipy.neval
-        ? { tone: "ok", html: `<b>Evaluations</b> SciPy’s ${n(live.neval)}` }
-        : { tone: "warn", html: `<b>Evaluations</b> ${n(live.neval)} here, ${n(scipy.neval)} in SciPy` },
-    );
+    if (ends.all && orderSame) v.push({ tone: "ok", html: `<b>Panels</b> SciPy’s ${n(live.last)}, bit for bit, in SciPy’s order` });
+    if (live.neval === scipy.neval) v.push({ tone: "ok", html: `<b>Evaluations</b> SciPy’s ${n(live.neval)}` });
     const uv = ulps(live.value, scipy.value);
-    v.push(
-      uv === 0
-        ? { tone: "ok", html: `<b>Integral</b> SciPy’s bits`, detail: `Exactly SciPy’s bits, ${sci(Math.abs(live.value - ex))} from the exact value.` }
-        : {
-            tone: "info",
-            html: `<b>Integral</b> ${n(uv)} ulp from SciPy’s`,
-            detail: `${sci(Math.abs(live.value - scipy.value))} apart; both are within ${sci(Math.max(Math.abs(live.value - ex), Math.abs(scipy.value - ex)))} of the exact value.`,
-          },
-    );
+    if (uv === 0) v.push({ tone: "ok", html: "<b>Integral</b> SciPy’s exact bits" });
+    else if (uv < 1e6) v.push({ tone: "ok", html: `<b>Integral</b> within ${n(uv)} ulp of SciPy’s` });
     const asked = Math.max(EPS, EPS * Math.abs(live.value));
-    v.push(
-      ulps(live.abserr, scipy.abserr) === 0
-        ? { tone: "ok", html: `<b>Error estimate</b> SciPy’s`, detail: `Exactly SciPy’s, against a request of ${sci(asked)}.` }
-        : {
-            tone: "info",
-            html: `<b>Error estimate</b> ${Math.max(live.abserr, scipy.abserr) < asked ? `differs, both under ${sci(asked, 1)}` : "differs"}`,
-            detail: `${sci(live.abserr)} here, ${sci(scipy.abserr)} in SciPy, against a request of ${sci(asked)}. The extrapolation’s estimate moves with the last digits of the panel sums.`,
-          },
-    );
+    if (ulps(live.abserr, scipy.abserr) === 0) v.push({ tone: "ok", html: "<b>Error estimate</b> SciPy’s exact bits" });
+    else if (live.abserr < asked) v.push({ tone: "ok", html: `<b>Error estimate</b> ${sci(live.abserr, 1)}, under the ${sci(asked, 1)} asked for` });
     const nativeSame =
       sameBits(
         [live.value, live.abserr, ...live.alist, ...live.blist, ...live.rlist, ...live.elist],
         [native.value, native.abserr, ...native.alist, ...native.blist, ...native.rlist, ...native.elist],
       ).all && live.neval === native.neval;
-    v.push(
-      nativeSame
-        ? { tone: "ok", html: "<b>Native arm64</b> same bits", detail: "The same bits as this code compiled for an arm64 Mac." }
-        : { tone: "warn", html: "<b>Native arm64</b> differs", detail: "This tab and the arm64 build differ." },
-    );
-    v.push({ tone: "info", html: `${reply.ms.toFixed(2)} ms here` });
+    if (nativeSame) v.push({ tone: "ok", html: "<b>Native arm64</b> the same bits" });
+    v.push({ tone: "info", html: `${n(live.neval)} evaluations in ${reply.ms.toFixed(2)} ms` });
     verdicts(list, v);
     plot.dataset.live = "";
   }

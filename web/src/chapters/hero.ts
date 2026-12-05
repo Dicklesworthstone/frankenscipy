@@ -45,9 +45,9 @@ export const hero = () => {
     fam.id,
   )}<p class="ridge-cap" data-cap>${escape(fam.about)}: 20 ridges of 300 points.</p></div>
 <div class="console-call"><p class="micro">The same call, twice</p><p class="call"><span class="lang py"><i></i>SciPy</span><code data-py>${escape(fam.py)}</code></p><p class="call"><span class="lang rs"><i></i>Rust</span><code data-rs>${escape(fam.rs)}</code></p></div>
-<div class="console-out" aria-live="polite"><p class="tally"><b data-n="gap">–</b> largest difference from SciPy 1.17.1 over <span data-n="total">6,000</span> values</p><div class="ulpbar" aria-hidden="true"><i data-bar="0"></i><i data-bar="4"></i><i data-bar="256"></i><i data-bar="more"></i></div><p class="ulpkeys"><span class="k0"><b data-k="0">–</b> same bits</span><span class="k4"><b data-k="4">–</b> ≤ 4 ulp</span><span class="k256"><b data-k="256">–</b> ≤ 256 ulp</span><span class="kmore"><b data-k="more">–</b> more</span></p><p class="engine-line" data-engine>Drawn from SciPy’s recorded values. Starting ${escape(fam.crate)}…</p></div>
+<div class="console-out" aria-live="polite"><p class="micro">Agreement with SciPy 1.17.1</p><p class="tally"><b data-n="digits">–</b> digits, the median over <span data-n="total">6,000</span> values</p><div class="digitbar" aria-hidden="true">${"<i></i>".repeat(16)}</div><p class="tally-floor">Every value agrees to at least <b data-n="floor">–</b> digits; the largest difference is <b data-n="gap">–</b>.</p><p class="engine-line" data-engine>Drawn from SciPy’s recorded values. Starting ${escape(fam.crate)}…</p></div>
 </div>
-<p class="console-note">The ridges drift through fractional orders and pause on whole ones, where every value sits beside SciPy 1.17.1’s, recorded when this page was built. Point at a ridge to read it. An ulp is one step between neighbouring doubles.</p>
+<p class="console-note">The ridges drift through fractional orders and pause on whole ones, where every value sits beside SciPy 1.17.1’s, recorded when this page was built. Point at a ridge to read any value; a double carries about 16 significant digits.</p>
 ${embed("hero", families.map(({ id, label, crate, py, rs, about }) => ({ id, label, crate, py, rs, about })))}</div>
 </section>
 <div class="wrap"><ul class="stats">${stats()

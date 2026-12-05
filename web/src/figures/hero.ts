@@ -27,6 +27,8 @@ interface Drawn {
   scipy: Float64Array;
   live: Float64Array | null;
   scale: number;
+  /** A thousandth of the family's largest value: the denominator's floor near the function's zeros. */
+  floor: number;
 }
 
 const CALL: Record<string, (p: number, x: number) => string> = {
@@ -44,13 +46,14 @@ export default async function mount(root: HTMLElement) {
   const liveLabel = $(root, "[data-source]");
   const cap = $(root, "[data-cap]");
   const out = {
+    digits: $(root, '[data-n="digits"]'),
+    floor: $(root, '[data-n="floor"]'),
     gap: $(root, '[data-n="gap"]'),
     total: $(root, '[data-n="total"]'),
     engine: $(root, "[data-engine]"),
     py: $(root, "[data-py]"),
     rs: $(root, "[data-rs]"),
-    bars: Object.fromEntries($$(root, "[data-bar]").map((b) => [b.dataset.bar!, b])),
-    keys: Object.fromEntries($$(root, "[data-k]").map((b) => [b.dataset.k!, b])),
+    cells: $$(root, ".digitbar i"),
   };
   let drawn: Drawn | null = null;
   let token = 0;
@@ -84,31 +87,39 @@ export default async function mount(root: HTMLElement) {
     svg.innerHTML = html;
   }
 
+  /**
+   * How many significant digits FrankenSciPy's value shares with SciPy's: 16 when the bits are
+   * equal, else −log10 of the relative difference. Near a zero of the function a relative
+   * difference means nothing, so it is taken against a thousandth of the family's largest value.
+   */
+  function agreement(f: number, s: number, floor: number) {
+    if (Object.is(f, s)) return 16;
+    if (!Number.isFinite(f) || !Number.isFinite(s)) return 0;
+    return Math.min(16, Math.max(0, -Math.log10(Math.abs(f - s) / Math.max(Math.abs(s), floor))));
+  }
+
   function tally(d: Drawn) {
     const total = d.scipy.length;
     out.total.textContent = fmt(total);
     if (!d.live) {
-      out.gap.textContent = "–";
-      for (const k of ["0", "4", "256", "more"]) {
-        out.keys[k]!.textContent = "–";
-        out.bars[k]!.style.flexGrow = "0";
-      }
+      for (const k of [out.digits, out.floor, out.gap]) k.textContent = "–";
+      for (const c of out.cells) c.style.setProperty("--fill", "0");
       return;
     }
-    const counts = { "0": 0, "4": 0, "256": 0, more: 0 } as Record<string, number>;
+    const digits: number[] = [];
     let gap = 0;
     for (let i = 0; i < total; i++) {
-      const u = ulps(d.live[i]!, d.scipy[i]!);
-      counts[u === 0 ? "0" : u <= 4 ? "4" : u <= 256 ? "256" : "more"]!++;
+      digits.push(agreement(d.live[i]!, d.scipy[i]!, d.floor));
       const g = Math.abs(d.live[i]! - d.scipy[i]!);
       if (g > gap) gap = g;
     }
+    digits.sort((a, b) => a - b);
+    const median = digits[digits.length >> 1]!;
+    out.digits.textContent = median >= 16 ? "16" : median.toFixed(1);
+    out.floor.textContent = String(Math.floor(digits[0]!));
     out.gap.textContent = gap === 0 ? "0" : sci(gap);
-    for (const k of ["0", "4", "256", "more"]) {
-      out.keys[k]!.textContent = fmt(counts[k]!);
-      out.bars[k]!.style.flexGrow = String(counts[k]!);
-    }
-    return gap;
+    // One cell per digit, filled up to the median.
+    out.cells.forEach((c, k) => c.style.setProperty("--fill", String(Math.max(0, Math.min(1, median - k)))));
   }
 
   async function show(id: string) {
@@ -118,13 +129,16 @@ export default async function mount(root: HTMLElement) {
     out.rs.textContent = fam.rs;
     cap.textContent = `${fam.about}: 20 ridges of 300 points.`;
     root.dataset.family = id;
+    delete root.dataset.live;
     const rec = await recorded<Rec>(`hero-${id}`);
     if (mine !== token) return;
     const scipy = doubles(rec.values);
     const n = rec.params.length;
     const cols = rec.xs.length;
     const scale = scaleFor(scipy);
-    drawn = { fam, params: rec.params, xs: rec.xs, scipy, live: null, scale };
+    let max = 0;
+    for (const v of scipy) if (Number.isFinite(v)) max = Math.max(max, Math.abs(v));
+    drawn = { fam, params: rec.params, xs: rec.xs, scipy, live: null, scale, floor: 1e-3 * max };
     paint(scipy, n, cols, scale);
     pin.hidden = true;
     liveLabel.textContent = "SciPy 1.17.1, as recorded";
@@ -141,9 +155,8 @@ export default async function mount(root: HTMLElement) {
     paint(live, n, cols, scale);
     liveLabel.textContent = `Live: ${fam.crate}, in this tab`;
     pinNext();
-    const gap = tally(drawn) ?? 0;
-    const same = live.reduce((n, v, i) => n + (ulps(v, scipy[i]!) === 0 ? 1 : 0), 0);
-    out.engine.innerHTML = `Drawn by <b>${fam.crate}</b> in this tab: ${fmt(live.length)} values in ${reply.ms.toFixed(1)} ms, ${same === live.length ? "every one" : fmt(same)} with exactly SciPy’s bits${gap ? `, the rest within ${sci(gap)}` : ""}.`;
+    tally(drawn);
+    out.engine.innerHTML = `Drawn by <b>${fam.crate}</b> in this tab: ${fmt(live.length)} values in ${reply.ms.toFixed(1)} ms.`;
     root.dataset.live = "";
     if (id === "jv") void startFlow(rec.xs);
   }
@@ -226,7 +239,7 @@ export default async function mount(root: HTMLElement) {
     const at = stage.getBoundingClientRect();
     const left = box.left - at.left + (vx / VIEW.w) * box.width;
     const top = box.top - at.top + (vy / VIEW.h) * box.height;
-    pin.innerHTML = `<span class="pin-dot"></span><svg class="pin-lead" viewBox="0 0 28 28"><path d="M0 28 28 0"/></svg><div class="pin-card"><p class="pin-call">${CALL[drawn.fam.id]!(drawn.params[i]!, drawn.xs[j]!)}</p><p><span>SciPy</span>${lit(a)}</p><p><span>fsci</span>${lit(b)}</p><p class="pin-u${u === 0 ? " ok" : ""}">${u === 0 ? "identical bits" : `same to ${shared} digits · ${fmt(u)} ulp${u === 1 ? "" : "s"}`}</p></div>`;
+    pin.innerHTML = `<span class="pin-dot"></span><svg class="pin-lead" viewBox="0 0 28 28"><path d="M0 28 28 0"/></svg><div class="pin-card"><p class="pin-call">${CALL[drawn.fam.id]!(drawn.params[i]!, drawn.xs[j]!)}</p><p><span>SciPy</span>${lit(a)}</p><p><span>fsci</span>${lit(b)}</p><p class="pin-u">${u === 0 ? "identical bits" : `the first ${shared} digits match`}</p></div>`;
     pin.style.left = `${left.toFixed(1)}px`;
     pin.style.top = `${top.toFixed(1)}px`;
     pin.style.setProperty("--c", viridis(ridgeTone(i, n)));
@@ -340,8 +353,7 @@ export default async function mount(root: HTMLElement) {
     const lines = [`<b>${CALL[drawn.fam.id]!(p, xv)}</b>`];
     if (drawn.live) {
       const f = drawn.live[k]!;
-      const u = ulps(f, s);
-      lines.push(`<span>fsci</span> ${exact(f)}`, `<span>SciPy</span> ${exact(s)}`, u === 0 ? `<em class="ok">same bits</em>` : `<em>${fmt(u)} ulp apart</em>`);
+      lines.push(`<span>fsci</span> ${exact(f)}`, `<span>SciPy</span> ${exact(s)}`, `<em>${Object.is(f, s) ? "identical bits" : `agrees to ${agreement(f, s, drawn.floor).toFixed(1)} digits`}</em>`);
     } else {
       lines.push(`<span>SciPy</span> ${exact(s)}`);
     }

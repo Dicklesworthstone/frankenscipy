@@ -213,7 +213,9 @@ export default async function mount(root: HTMLElement) {
     svg.querySelector("[data-sel]")?.setAttribute("visibility", "hidden");
   }
 
-  plot.addEventListener("pointermove", (e) => {
+  // A pointer over a verdict shows its message; a tap does the same on a touch screen, where no
+  // pointer hovers (the tap also focuses the plot, which keeps the tip open).
+  const point = (e: PointerEvent) => {
     const b = svg.getBoundingClientRect();
     const px = e.clientX - b.left;
     const py = e.clientY - b.top;
@@ -221,7 +223,9 @@ export default async function mount(root: HTMLElement) {
     if (i < 0) {
       if (document.activeElement !== plot) hide();
     } else if (i !== sel) show(i);
-  });
+  };
+  plot.addEventListener("pointermove", point);
+  plot.addEventListener("pointerdown", point);
   plot.addEventListener("pointerleave", () => {
     if (document.activeElement !== plot) hide();
   });
@@ -266,7 +270,7 @@ export default async function mount(root: HTMLElement) {
     parted = grid.map(([s, h]) => s.kind !== h.kind || s.type !== h.type);
     const n = cases.length;
     const differ = parted.filter(Boolean).length;
-    sum.innerHTML = `<b>${refused}</b>/${2 * n} refused${once ? ` · one <code>fail_closed</code> each` : ""} · modes part on <b>${differ}</b>/${n} · ${(reply.ms as number).toFixed(1)} ms`;
+    sum.innerHTML = `<b>${refused}</b> of ${2 * n} calls refused with a typed error${once ? `, each logged as one <code>fail_closed</code> event` : ""}${differ ? ` · Hardened stricter on <b>${differ}</b> of ${n}` : ""} · ${(reply.ms as number).toFixed(1)} ms`;
     // The whole matrix in words, for a screen reader; the tip reads out each verdict as the keys move.
     const says = (v: Verdict) => `${v.kind === "no" ? "refused" : v.kind === "warn" ? "solved with a warning" : "solved"}, ${v.type}`;
     plot.setAttribute(

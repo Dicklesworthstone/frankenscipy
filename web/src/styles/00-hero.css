@@ -245,9 +245,6 @@
 }
 .ridge-tip em {
   font-style: normal;
-  color: var(--warn);
-}
-.ridge-tip em.ok {
   color: var(--ok);
 }
 /* What the ridges are, under the picker that changes them. */
@@ -406,11 +403,8 @@
 }
 .pin-u {
   margin-top: 0.2rem;
-  color: var(--warn);
-  font-weight: 600;
-}
-.pin-u.ok {
   color: var(--ok);
+  font-weight: 600;
 }
 @media (max-width: 640px) {
   .pin-card {
@@ -551,53 +545,34 @@
   color: #fff;
   font-variant-numeric: tabular-nums;
 }
-.ulpbar {
-  display: flex;
-  gap: 2px;
-  height: 0.45rem;
+/* Sixteen cells, one per significant digit a double carries, filled to the median agreement. */
+.digitbar {
+  display: grid;
+  grid-template-columns: repeat(16, 1fr);
+  gap: 3px;
   margin-top: 0.75rem;
-  border-radius: 99rem;
-  overflow: hidden;
-  background: rgb(255 255 255 / 0.05);
 }
-.ulpbar i {
-  flex: 0 0 0;
-  min-width: 0;
-  transition: flex-grow 0.8s var(--ease);
+.digitbar i {
+  --fill: 0;
+  height: 0.55rem;
+  border-radius: 2px;
+  background:
+    linear-gradient(90deg, #fde725 calc(var(--fill) * 100%), transparent 0),
+    rgb(255 255 255 / 0.07);
+  transition: background 0.6s var(--ease);
 }
-.ulpbar [data-bar="0"],
-.ulpkeys .k0::before {
-  background: #fde725;
+.digitbar i:nth-child(-n + 8) {
+  background:
+    linear-gradient(90deg, #5ec962 calc(var(--fill) * 100%), transparent 0),
+    rgb(255 255 255 / 0.07);
 }
-.ulpbar [data-bar="4"],
-.ulpkeys .k4::before {
-  background: #5ec962;
-}
-.ulpbar [data-bar="256"],
-.ulpkeys .k256::before {
-  background: #21918c;
-}
-.ulpbar [data-bar="more"],
-.ulpkeys .kmore::before {
-  background: #3b528b;
-}
-.ulpkeys {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.2rem 0.9rem;
-  margin-top: 0.55rem;
-  font-size: 0.76rem;
+.tally-floor {
+  margin-top: 0.6rem;
+  font-size: 0.8rem;
+  line-height: 1.5;
   color: var(--muted);
 }
-.ulpkeys span::before {
-  content: "";
-  display: inline-block;
-  width: 0.5rem;
-  height: 0.5rem;
-  margin-right: 0.35rem;
-  border-radius: 50%;
-}
-.ulpkeys b {
+.tally-floor b {
   color: #fff;
   font-weight: 600;
   font-variant-numeric: tabular-nums;

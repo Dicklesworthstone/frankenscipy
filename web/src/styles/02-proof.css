@@ -288,11 +288,6 @@
   font-size: 0.84rem;
   color: var(--muted);
 }
-/* Powers of ten read better in the text face: the mono face spaces superscript digits apart. */
-.gt-reads [data-sum="rel"] {
-  font-family: var(--sans);
-  font-variant-numeric: tabular-nums;
-}
 .gt-reads {
   display: flex;
   flex-wrap: wrap;
@@ -345,10 +340,6 @@
 .gt-same.all {
   fill: #fde725;
 }
-.gt-ulp {
-  font: 500 11px var(--mono);
-  fill: var(--faint);
-}
 .gt-row:hover .gt-name {
   fill: #fff;
 }
@@ -363,12 +354,6 @@
 }
 .k-meas {
   --k: var(--v-cyan);
-}
-.k-miss {
-  --k: transparent;
-}
-.ex-key .k-miss::before {
-  box-shadow: inset 0 0 0 1.5px var(--refuse);
 }
 .ex-key .ex-under::before {
   height: 3px;

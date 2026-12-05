@@ -9,7 +9,7 @@ import { ACTION, ACTIONS, STATES, candidates, esc, hexBars, power, stateStrip, t
 
 const MATRICES: Record<string, { family: string; n: number; kappa?: number; say: string }> = {
   hilbert: { family: "hilbert", n: 10, say: "Symmetric and nearly singular: the fast path answers." },
-  wilkinson: { family: "wilkinson", n: 64, say: "Well conditioned, yet LU misses the accuracy test. QR answers." },
+  wilkinson: { family: "wilkinson", n: 64, say: "Well conditioned, yet LU misses the accuracy test: CASP catches it, and QR answers." },
   randsvd: { family: "randsvd", n: 24, kappa: 1e10, say: "Ill conditioned and general: LU answers on the first try." },
 };
 
@@ -144,7 +144,10 @@ export default async function mount(root: HTMLElement) {
     const reply = await call("casp.solve", { family: m.family, n: m.n, kappa: m.kappa ?? 1e8, seed: 7, mode: "strict" });
     if (mine !== token) return;
     stage.classList.remove("busy");
-    if (!reply.ok || !reply.certificate || !reply.certificate_text) return failed(stage, reply.error ?? "The solve returned no certificate.");
+    if (!reply.ok || !reply.certificate || !reply.certificate_text) {
+      current = null;
+      return failed(stage, reply.error ?? "The solve returned no certificate.");
+    }
     const c = reply.certificate;
     const acc = c.accuracy;
     current = {
@@ -165,6 +168,8 @@ export default async function mount(root: HTMLElement) {
       },
     };
     stage.querySelector(".noscript")?.remove();
+    // After a failed solve the stage held only the message; this answer puts the drawing back.
+    if (!svg.isConnected) stage.replaceChildren(svg);
     draw();
   }
 
@@ -189,7 +194,7 @@ export default async function mount(root: HTMLElement) {
       body = f.fallback
         ? `<text class="ca-big${inline ? " inl" : ""}" x="${vx}" y="${vy}"${anchor}><tspan class="ca-struck" style="fill:${ACTION[f.first].colour}">${ACTION[f.first].short}</tspan><tspan class="no-f"> ✕ </tspan><tspan class="ca-arrow">→ </tspan><tspan style="fill:${ACTION[f.action].colour}">${ACTION[f.action].short}</tspan><tspan class="ok-f"> ✓</tspan></text>`
         : big(esc(name(f.action)), "", ACTION[f.action].colour);
-      body += small(f.fallback ? `${ACTION[f.first].short} missed ${power(acceptTol)}; it fell back` : "first attempt, no fallback", T + 36 + dy);
+      body += small(f.fallback ? `caught: ${ACTION[f.first].short} missed ${power(acceptTol)}, ${ACTION[f.action].short} re-solved` : "first attempt, no fallback", T + 36 + dy);
       h = T + 42 + dy;
     } else if (k === 2) {
       const lg = f.rcond > 0 ? Math.max(-18, Math.log10(f.rcond)) : -18;
@@ -204,7 +209,7 @@ export default async function mount(root: HTMLElement) {
     } else if (k === 4) {
       let at = x;
       let bar = "";
-      let keys: string[] = [];
+      const keys: string[] = [];
       f.posterior.forEach((p, i) => {
         if (p <= 0) return;
         const bw = p * w;

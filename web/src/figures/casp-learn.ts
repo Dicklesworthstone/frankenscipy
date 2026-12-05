@@ -21,8 +21,9 @@ const RCOND = 1e-3;
 /** Drawn in CSS pixels at the width it is shown, so its text keeps its size on a phone. */
 let W = 640;
 let L = 44;
-const R = 58;
 const TOP = 52;
+/** At most this many outcomes, so each keeps a mark of its own on a phone. */
+const MOST = 24;
 const BOT = 236;
 const YMIN = 0.8;
 const YMAX = 3.6;
@@ -31,8 +32,9 @@ const count = (k: number) => COUNT[k] ?? String(k);
 
 export default async function mount(root: HTMLElement) {
   const svg = $<SVGSVGElement>(root, "svg");
+  const plot = svg.parentElement as HTMLElement;
   const story = $(root, "[data-story]");
-  const buttons = $$<HTMLButtonElement>(root, "button");
+  const buttons = $$<HTMLButtonElement>(root, ".lr-bar button");
   let events: Ev[] = [...EXAMPLE];
   let token = 0;
   let playing = 0;
@@ -42,7 +44,9 @@ export default async function mount(root: HTMLElement) {
     const mine = ++token;
     const reply = await call("casp.learn", { rcond: RCOND, events });
     if (mine !== token) return;
-    if (!reply.ok) return failed(root.querySelector(".lr") as HTMLElement, reply.error);
+    // Only the chart gives way to the message, so the buttons stay to try again.
+    if (!reply.ok) return failed(plot, reply.error);
+    if (!svg.isConnected) plot.replaceChildren(svg);
     const steps: Step[] = (reply.steps as any[]).map((s) => {
       const l = decodeAll(s.losses);
       return { chosen: s.chosen, lu: l[0]!, qr: l[1]!, failures: decode(s.lu_failures), trials: decode(s.lu_trials) };
@@ -73,12 +77,17 @@ export default async function mount(root: HTMLElement) {
   let last: Step[] = [];
   function draw(steps: Step[]) {
     last = steps;
-    W = Math.max(280, Math.round(svg.parentElement!.clientWidth || 640));
+    W = Math.max(280, Math.round(plot.clientWidth || 640));
     const narrow = W < 480;
     L = narrow ? 32 : 44;
     svg.setAttribute("viewBox", `0 0 ${W} ${BOT + 40}`);
+    const end = steps.at(-1)!;
+    const value = (v: number) => (v >= 10 ? v.toFixed(1) : v.toFixed(2));
+    // The right margin holds the two lines' names and values, however wide those get.
+    const R = Math.max(58, 16 + 7.4 * Math.max(`LU ${value(end.lu)}`.length, `QR ${value(end.qr)}`.length));
     const n = Math.max(8, steps.length - 1);
     const x = (i: number) => L + ((W - L - R) * i) / n;
+    const step = x(1) - x(0);
     const y = (v: number) => BOT - ((BOT - TOP) * (Math.min(YMAX, Math.max(YMIN, v)) - YMIN)) / (YMAX - YMIN);
     let g = "";
     for (let v = 1; v <= 3.5; v += 0.5) g += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>${v % 1 ? "" : `<text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${v.toFixed(1)}</text>`}`;
@@ -88,30 +97,36 @@ export default async function mount(root: HTMLElement) {
       const b = i === steps.length - 1 ? x(i) + (x(1) - x(0)) / 2 : (x(i) + x(i + 1)) / 2;
       g += `<rect x="${Math.max(L, a).toFixed(1)}" y="${TOP - 8}" width="${(b - Math.max(L, a)).toFixed(1)}" height="${BOT - TOP + 8}" fill="${ACTION[s.chosen].colour}" opacity="0.09"/>`;
     });
-    // Each recorded outcome along the foot.
+    // Each recorded outcome along the foot; with many on a narrow chart, the marks shrink to fit.
+    const rr = Math.min(10, step / 2 - 0.5);
     events.forEach((e, k) => {
       const ok = e === "ok";
-      g += `<g transform="translate(${x(k + 1)} ${BOT + 22})"><circle r="10" fill="${ok ? "rgb(95 211 141 / 0.16)" : "rgb(255 107 129 / 0.16)"}"/><text class="ev" y="4" text-anchor="middle" style="fill:${ok ? "#5fd38d" : "#ff6b81"}">${ok ? "✓" : "✕"}</text></g>`;
+      const glyph = rr >= 6 ? `<text class="ev" y="4" text-anchor="middle" style="fill:${ok ? "#5fd38d" : "#ff6b81"}">${ok ? "✓" : "✕"}</text>` : "";
+      g += `<g transform="translate(${x(k + 1)} ${BOT + 22})"><circle r="${rr.toFixed(1)}" fill="${ok ? "rgb(95 211 141 / 0.16)" : "rgb(255 107 129 / 0.16)"}"${glyph ? "" : ` stroke="${ok ? "#5fd38d" : "#ff6b81"}"`}/>${glyph}</g>`;
     });
-    g += `<text x="${x(0)}" y="${BOT + 26}" text-anchor="middle">fresh</text>`;
-    // Where the ranking flips, flagged above the plot.
+    // "fresh" sits under the first column, or ends there when the outcomes crowd it.
+    g += `<text x="${(rr >= 9 ? x(0) : x(0) + 4).toFixed(1)}" y="${BOT + 26}" text-anchor="${rr >= 9 ? "middle" : "end"}">fresh</text>`;
+    // Where the ranking flips, flagged above the plot; the second flag's name moves clear of the first's.
     const { away, back } = flips(steps);
+    let taken = -Infinity;
     const flag = (i: number, text: string, colour: string) => {
       const fx = x(i);
-      const anchor = fx > W - R - 60 ? "end" : fx < L + 60 ? "start" : "middle";
-      return `<line class="flag" x1="${fx}" x2="${fx}" y1="${TOP - 8}" y2="${BOT}" stroke="${colour}"/><text class="flagt" x="${fx}" y="${TOP - 14}" text-anchor="${anchor}" style="fill:${colour}">${text}</text>`;
+      const tw = text.length * 6.6;
+      const left = Math.min(W - 2 - tw, Math.max(L, fx - tw / 2, taken + 10));
+      taken = left + tw;
+      return `<line class="flag" x1="${fx}" x2="${fx}" y1="${TOP - 8}" y2="${BOT}" stroke="${colour}"/><text class="flagt" x="${left.toFixed(1)}" y="${TOP - 14}" style="fill:${colour}">${text}</text>`;
     };
     if (away > 0) g += flag(away, "QR first", ACTION.PivotedQR.colour);
     if (back > 0) g += flag(back, "LU back", ACTION.DirectLU.colour);
-    // The two lines, each named at its end.
-    const end = steps.at(-1)!;
+    // The two lines, each named at its end; the dots shrink when the steps crowd.
+    const k = Math.min(1, step / 18);
     for (const [key, a] of [["qr", "PivotedQR"], ["lu", "DirectLU"]] as const) {
       const c = ACTION[a].colour;
       const pts = steps.map((s, i) => `${x(i).toFixed(1)} ${y(s[key]).toFixed(1)}`);
       g += `<path class="ln" stroke="${c}" d="M${pts.join("L")}"/>`;
-      g += steps.map((s, i) => `<circle cx="${x(i)}" cy="${y(s[key])}" r="${s.chosen === a ? 5.5 : 3.5}" fill="${s.chosen === a ? c : "#05080c"}" stroke="${c}" stroke-width="2"/>`).join("");
+      g += steps.map((s, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(s[key]).toFixed(1)}" r="${Math.max(2, (s.chosen === a ? 5.5 : 3.5) * k).toFixed(1)}" fill="${s.chosen === a ? c : "#05080c"}" stroke="${c}" stroke-width="${k < 0.6 ? 1.5 : 2}"/>`).join("");
       const above = key === "lu" ? end.lu > end.qr : end.qr >= end.lu;
-      g += `<text class="ptxt" x="${x(steps.length - 1) + 10}" y="${y(end[key]) + (above ? -6 : 14)}" style="fill:${c}">${ACTION[a].short} ${end[key].toFixed(2)}</text>`;
+      g += `<text class="ptxt" x="${(x(steps.length - 1) + 10).toFixed(1)}" y="${y(end[key]) + (above ? -6 : 14)}" style="fill:${c}">${ACTION[a].short} ${value(end[key])}</text>`;
     }
     // The readouts, in the chart's top band: the tally on the left, the choice on the right.
     const c = ACTION[end.chosen];
@@ -133,7 +148,7 @@ export default async function mount(root: HTMLElement) {
       touched = true;
       if (b.dataset.ev) {
         stop();
-        if (events.length >= 40) return;
+        if (events.length >= MOST) return;
         events.push(b.dataset.ev as Ev);
       } else if ("reset" in b.dataset) {
         stop();
@@ -159,12 +174,12 @@ export default async function mount(root: HTMLElement) {
   }
   let lastWidth = 0;
   new ResizeObserver(() => {
-    // After a failed load the figure holds the message, and the chart is gone.
-    if (!svg.isConnected || !svg.parentElement) return;
-    const w = Math.round(svg.parentElement.clientWidth);
+    // After a failed load the plot holds the message, and the chart is gone.
+    if (!svg.isConnected) return;
+    const w = Math.round(plot.clientWidth);
     if (!last.length || w === lastWidth) return;
     lastWidth = w;
     draw(last);
-  }).observe(svg.parentElement!);
+  }).observe(plot);
   await run();
 }

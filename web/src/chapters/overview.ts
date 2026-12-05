@@ -8,6 +8,7 @@ import { brotliCompressSync } from "node:zlib";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { census, facts, grouped } from "../data";
+import { factor, rows as speedRows } from "../figures/_speed-board";
 import { viridis } from "../figures/lib";
 import { escape } from "../layout";
 import { copy, icon, section } from "../parts";
@@ -261,6 +262,10 @@ const inside = () => {
 
 const engineKB = Math.round(brotliCompressSync(readFileSync(join(root, "engine/dist/fsci-web.wasm"))).length / 1024);
 
+/** The batched-fit row of the scoreboard, quoted by the curve-fitting story. */
+const fitMany = speedRows.find((r) => r.id === "curve-fit-many");
+if (!fitMany) throw Error("overview: the scoreboard has no curve-fit-many row");
+
 interface Story {
   title: string;
   /** The job today, as the steps it takes; a step starting "!" is where it hurts. */
@@ -323,10 +328,10 @@ const stories: Story[] = [
     title: "Fit thousands of curves in one call",
     before: ["2,000 datasets", "! curve_fit × 2,000"],
     today: "One call per dataset, or the whole study packed into one large least-squares problem.",
-    after: ["2,000 datasets", "curve_fit_many", "✓ 145× faster"],
+    after: ["2,000 datasets", "curve_fit_many", `✓ ${factor(fitMany.ratio)} faster`],
     with: "Against the fastest of five SciPy routes, in a same-run measurement on 32 cores.",
     to: "board",
-    link: "Every win and loss, measured",
+    link: "Every win, measured",
   },
   {
     title: "Run SciPy’s math in a browser",

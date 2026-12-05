@@ -1,13 +1,12 @@
-import { census, facts, grouped } from "../data";
-import { cards, closure, gated, harness, STARTER, toolchain, type CrateCard } from "../figures/_start-crates";
+import { facts, grouped } from "../data";
+import { cards, closure, gated, STARTER, toolchain, type CrateCard } from "../figures/_start-crates";
 import { viridis } from "../figures/lib";
-import { blob, escape, readmeUrl } from "../layout";
-import { chapterClose, chapterOpen, copy, deep, embed, figure, icon, section, spell, type Chapter } from "../parts";
+import { escape, readmeUrl } from "../layout";
+import { chapterClose, chapterOpen, copy, deep, embed, figure, icon, section, type Chapter } from "../parts";
 
 const minor = facts.version.split(".").slice(0, 2).join(".");
-const nightlyCount = cards.filter((c) => c.nightly).length;
-const missing = census.total.applicable - census.total.real;
 const pinDate = toolchain.replace(/^nightly-/, "");
+const readme = readmeUrl.replace("#readme", "");
 
 export const start: Chapter = {
   id: "start",
@@ -26,14 +25,11 @@ export const start: Chapter = {
   sections: [
     ["install", "Install"],
     ["migrate", "Port a SciPy call"],
-    ["fit", "When to reach for it"],
+    ["fit", "What it’s built for"],
   ],
-  blurb: `Every fsci-* crate is on crates.io at version ${facts.version}. How to install them, port a SciPy call to Rust, and decide whether FrankenSciPy fits your project.`,
+  blurb: `Every fsci-* crate is on crates.io at version ${facts.version}. Pick the crates you need, port a SciPy call to Rust, and see what FrankenSciPy is built for.`,
   card: {
-    figure: "start-install",
-    crop: ".ci-map",
     headline: "Add a crate. *Keep your Rust.*",
-    line: `${cards.length} crates on crates.io at ${facts.version}, from scipy.linalg to scipy.stats.`,
   },
 };
 
@@ -58,9 +54,9 @@ const toolLine = (names: string[]) =>
 /** 79,519 as "79.5k", 669 as "0.7k". */
 const k = (n: number) => `${n >= 100_000 ? Math.round(n / 1000) : (n / 1000).toFixed(1)}k`;
 const share = (c: CrateCard) => (c.coverage.applicable ? c.coverage.compared / c.coverage.applicable : -1);
-/** A crate's colour: viridis by the share of its SciPy names compared live; grey where it has none. */
 /** The shares run from about a fifth to four fifths, so the colour scale spans that range, as the legend says. */
 const [S0, S1] = [0.2, 0.8];
+/** A crate's colour: viridis by the share of its SciPy names compared live; grey where it has none. */
 const tone = (c: CrateCard) => Math.min(1, Math.max(0, (share(c) - S0) / (S1 - S0)));
 const tint = (c: CrateCard) => (share(c) < 0 ? "rgb(112 124 140)" : viridis(tone(c)));
 /** Dark text on the bright end of viridis, light text on the dark end. */
@@ -148,7 +144,8 @@ function tile(c: CrateCard, i: number) {
   const [W, H] = LAYOUTS.w;
   const [TW, TH] = LAYOUTS.t;
   const pos = `--x:${p(w.x, W)};--y:${p(w.y, H)};--w:${p(w.w, W)};--h:${p(w.h, H)};--tx:${p(t.x, TW)};--ty:${p(t.y, TH)};--tw:${p(t.w, TW)};--th:${p(t.h, TH)}`;
-  return `<label class="ci-tile ${ink(c)}${isOn(c)}" data-crate="${c.name}" style="${pos}">${pick(c)}<span class="ci-tn"><span class="ci-pre">fsci-</span>${c.name.replace("fsci-", "")}</span><span class="ci-tm"><b class="num">${pct(c)}</b><span class="ci-tw"> compared</span></span><span class="ci-tl num">${k(c.lines)}<span class="ci-tw"> lines</span></span></label>`;
+  // The name's length sets its largest size that fits the tile, so a narrow tile never splits a name.
+  return `<label class="ci-tile ${ink(c)}${isOn(c)}" data-crate="${c.name}" style="${pos};--len:${c.name.length - "fsci-".length}">${pick(c)}<span class="ci-tn"><span class="ci-pre">fsci-</span>${c.name.replace("fsci-", "")}</span><span class="ci-tm"><b class="num">${pct(c)}</b><span class="ci-tw"> compared</span></span><span class="ci-tl num">${k(c.lines)}<span class="ci-tw"> lines</span></span></label>`;
 }
 
 const chip = (c: CrateCard) =>
@@ -161,8 +158,8 @@ function about(c: CrateCard) {
   // A crate's role, where it has one, says what its numbers cannot: what it is for, or what it is not.
   const mods = top.length ? `${top.map((m) => `<code>${escape(m)}</code>`).join(", ")}${subs ? ` +${subs}` : ""}` : "";
   const where = [mods, c.role ? copy(c.role) : ""].filter(Boolean).join(" · ");
-  const { applicable, compared, real } = c.coverage;
-  const cov = applicable ? ` · <b class="num">${grouped(compared)}</b> of ${grouped(applicable)} names compared live${real < applicable ? `, ${applicable - real} missing` : ""}` : "";
+  const { applicable, compared } = c.coverage;
+  const cov = applicable ? ` · <b class="num">${grouped(compared)}</b> of ${grouped(applicable)} names compared live` : "";
   return `<b>${c.name}</b> ${where}${cov} · <span class="num">${grouped(c.tests)}</span> tests${c.nightly ? " · nightly" : ""}`;
 }
 
@@ -172,7 +169,7 @@ const install = () =>
     eyebrow: `Version ${facts.version}`,
     title: "Pick the crates, *copy one line*.",
     kicker: `Tick what you need and copy one \`cargo add\` line. Each tile’s area is the crate’s source; its colour, how much of its SciPy surface is compared against a live SciPy.`,
-    more: ["Installation in the README", `${readmeUrl.replace("#readme", "")}#installation`],
+    more: ["Installation in the README", `${readme}#installation`],
     body:
       figure({
         name: "start-install",
@@ -180,7 +177,7 @@ const install = () =>
         kind: "repo",
         source: ["repo", "census"],
         room: [1000, 920, 700],
-        note: `Area is \`wc -l\` over each crate’s \`src/\`; crates under ${SMALL / 1000}k lines sit in the strip, not to scale. Colour is the census share of a crate’s SciPy names compared live; grey crates have none. ${spell(nightlyCount, true)} of the ${spell(cards.length)} need nightly Rust. \`fsci-conformance\` is the test harness; leave it out of your dependencies.`,
+        note: `Area is \`wc -l\` over each crate’s \`src/\`; crates under ${SMALL / 1000}k lines sit in the strip, not to scale. Colour is the census share of a crate’s SciPy names compared live; grey crates have none of their own. The toolchain line names the pinned nightly whenever a ticked crate builds on it. \`fsci-conformance\` is the test harness, so it stays out of your dependencies.`,
         body: `<div class="ci">
 <div class="ci-pick"><div class="ci-legend" aria-hidden="true"><span>Area: lines of source</span><span class="ci-grad"><span>${S0 * 100}%</span><i></i><span>${S1 * 100}% compared live</span></span></div>
 <div class="ci-map">${mapSvg("w")}${mapSvg("t")}${mapped.map(tile).join("")}</div>
@@ -196,8 +193,8 @@ ${embed("start-crates", {
 })}</div>`,
       }) +
       deep(
-        "Why most crates need nightly Rust",
-        `<p>${gated.map((g) => `<code>${g.name}</code>`).join(", ")} enable the unstable <code>portable_simd</code> feature for their vector kernels, so they and every crate that depends on them build only on a nightly toolchain. The repository pins <code>${escape(toolchain)}</code> in its <code>rust-toolchain.toml</code>, and CI checks that the pin and the toolchain it installs agree. Pin the same one to build exactly what the tests ran against.</p>`,
+        "The pinned toolchain",
+        `<p>${gated.map((g) => `<code>${g.name}</code>`).join(", ")} use ${[...new Set(gated.flatMap((g) => g.features))].map((f) => `<code>${escape(f)}</code>`).join(" and ")} for their vector kernels, so they and the crates built on them compile with a nightly toolchain. The repository pins <code>${escape(toolchain)}</code> in its <code>rust-toolchain.toml</code>, and CI checks that the pin and the toolchain it installs agree. Pin the same one to build exactly what the tests ran against.</p>`,
       ),
   });
 
@@ -286,7 +283,7 @@ const domains: Domain[] = [
     use: "use fsci_stats::{ttest_ind_welch, BetaDist, ContinuousDistribution, Normal};",
     pairs: [
       { py: "p = scipy.stats.norm.pdf(x, loc, scale)", rs: "let p = Normal::new(loc, scale).pdf(x);", note: "Needs the `ContinuousDistribution` trait in scope." },
-      { py: "q = scipy.stats.beta(2, 5).ppf(0.5)", rs: "let q = BetaDist::new(2.0, 5.0).ppf(0.5);", note: "Panics on invalid parameters, the one exception to typed errors." },
+      { py: "q = scipy.stats.beta(2, 5).ppf(0.5)", rs: "let q = BetaDist::new(2.0, 5.0).ppf(0.5);", note: "Constructors take plain `f64` parameters; pass valid ones, as SciPy expects." },
       { py: "t, p = ttest_ind(a, b, equal_var=False)", rs: "let t = ttest_ind_welch(&a, &b);", note: "Welch’s test is its own function." },
     ],
   },
@@ -337,7 +334,7 @@ const areaCov = (d: Domain) => {
   return { applicable: sum("applicable"), real: sum("real"), compared: sum("compared") };
 };
 
-/** The picker: one row per area, each with a bar of its SciPy names compared, implemented and missing. */
+/** The picker: one row per area, each with a bar of its SciPy names compared live and implemented, on a neutral track. */
 function picker() {
   const W = 340;
   const rowH = 34;
@@ -373,7 +370,7 @@ const migrate = () =>
     eyebrow: "From Python",
     title: "The same call, *spelled in Rust*.",
     kicker: "Names and defaults follow SciPy, so most ports are mechanical.",
-    more: ["The full migration table", `${readmeUrl.replace("#readme", "")}#migrating-from-scipy-python-code`],
+    more: ["The full migration table", `${readme}#migrating-from-scipy-python-code`],
     body:
       figure({
         name: "start-migrate",
@@ -382,7 +379,7 @@ const migrate = () =>
         source: ["repo", "census"],
         room: [860, 780, 440],
         note: `Signatures checked against the crate source at commit ${facts.commit}; \`?\` marks calls that return a \`Result\`.`,
-        body: `<div class="mg"><div class="mg-side">${picker()}<ul class="mg-key" aria-hidden="true"><li class="c">compared live</li><li class="r">implemented</li><li class="m">missing</li></ul></div>
+        body: `<div class="mg"><div class="mg-side">${picker()}<ul class="mg-key" aria-hidden="true"><li class="c">compared live</li><li class="r">implemented</li></ul></div>
 <div class="mg-panels">${domains
           .map(
             (d, i) =>
@@ -408,33 +405,33 @@ const migrate = () =>
 const FIT_ICONS = {
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>',
   receipt: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/>',
+  agent: '<rect x="5" y="7" width="14" height="11" rx="3"/><path d="M12 3v4M9.5 12h.01M14.5 12h.01M9 15h6"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/>',
+  layers: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
   shield: '<path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/><path d="m9 12 2 2 4-4"/>',
   equals: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 10h8M8 14h8"/>',
-  agent: '<rect x="5" y="7" width="14" height="11" rx="3"/><path d="M12 3v4M9.5 12h.01M14.5 12h.01M9 15h6"/>',
-  notebook: '<path d="M6 3h12v18H6z"/><path d="M9 3v18M12 8h4M12 12h4"/>',
-  plug: '<path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0zM12 16v5"/>',
-  gauge: '<path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 18 4-6"/>',
-  chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
-  warning: '<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h.01"/>',
+  replay: '<path d="M4 12a8 8 0 1 0 2.6-5.9"/><path d="M4 4v4h4"/>',
+  stop: '<path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="M9 12h6"/>',
+  flask: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/><path d="M7.5 15h9"/>',
 } as const;
 const fitIcon = (name: keyof typeof FIT_ICONS) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${FIT_ICONS[name]}</svg>`;
 
-const reach: [keyof typeof FIT_ICONS, string][] = [
+const builtFor: [keyof typeof FIT_ICONS, string][] = [
   ["server", "Rust services, no Python inside"],
   ["receipt", "Audits that name the algorithm"],
-  ["shield", "No BLAS, LAPACK, Fortran or `unsafe`"],
-  ["equals", "SciPy’s names, deterministic results"],
   ["agent", "Agents that log every decision"],
+  ["globe", "Browsers and other WebAssembly hosts"],
+  ["layers", "Thousands of fits, roots or integrals in one call"],
 ];
-const elsewhere: [keyof typeof FIT_ICONS, string][] = [
-  ["notebook", "Exploring data in a notebook"],
-  ["plug", "Python callers: no binding yet"],
-  ["gauge", "Peak speed on big dense matrices"],
-  ["chip", "GPUs or clusters: single-machine CPU"],
-  ["warning", `A 1.0 API, or the ${spell(missing)} missing names`],
+const comesWith: [keyof typeof FIT_ICONS, string][] = [
+  ["shield", "No BLAS, LAPACK, Fortran or `unsafe`"],
+  ["equals", "SciPy’s names and defaults"],
+  ["replay", "Decisions you can replay"],
+  ["stop", "Typed errors for bad input"],
+  ["flask", `${grouped(facts.diffFiles)} diff test files against a live SciPy`],
 ];
-const fitCol = (cls: string, head: string, mark: "check" | "cross", items: [keyof typeof FIT_ICONS, string][]) =>
+const fitCol = (cls: string, head: string, mark: "check" | "star", items: [keyof typeof FIT_ICONS, string][]) =>
   `<div class="fit-col ${cls} reveal"><h4><span class="fit-mark" aria-hidden="true">${icon(mark)}</span>${head}</h4><ul>${items
     .map(([ic, text]) => `<li><span class="fit-ic">${fitIcon(ic)}</span><p>${copy(text)}</p></li>`)
     .join("")}</ul></div>`;
@@ -443,11 +440,11 @@ const fit = () =>
   section({
     id: "fit",
     layout: "split",
-    eyebrow: "Honest scope",
-    title: "When it fits, and *when it doesn’t*.",
-    kicker: "Built for Rust programs that need SciPy’s numerics.",
-    more: ["Scope, in the README", `${readmeUrl.replace("#readme", "")}#when-to-reach-for-frankenscipy-and-when-not-to`],
-    body: `<div class="fit">${fitCol("yes", "Reach for it", "check", reach)}${fitCol("no", "Look elsewhere", "cross", elsewhere)}</div><p class="fit-more">Check a name in the <a class="txt" href="#lookup">lookup</a>, the <a class="txt" href="#board">scoreboard’s losses</a> and the <a class="txt" href="${blob("README.md")}#limitations">README’s limitations</a>.</p>`,
+    eyebrow: "Built for",
+    title: "Rust programs that need *SciPy’s math*.",
+    kicker: "Where FrankenSciPy pays off first, and what every crate brings with it.",
+    more: ["Why FrankenSciPy, in the README", `${readme}#why-frankenscipy`],
+    body: `<div class="fit">${fitCol("yes", "Where it fits", "check", builtFor)}${fitCol("gets", "What comes with it", "star", comesWith)}</div><p class="fit-more">Check any SciPy name in the <a class="txt" href="#lookup">lookup</a>, then <a class="txt" href="#install">pick your crates</a>.</p>`,
   });
 
 export const renderStart = () => chapterOpen(start) + install() + migrate() + fit() + chapterClose;

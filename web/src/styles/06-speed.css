@@ -113,11 +113,12 @@
   stroke: rgb(255 255 255 / 0.85);
   stroke-width: 1.3;
 }
+/* Bars collapse to parity at once when the script starts and grow out when the chart is seen:
+   the transitions sit on the grown state, so the collapse is never animated. */
 @media (prefers-reduced-motion: no-preference) {
   .sbc-svg.grow .sbc-fill {
     transform: scaleX(0);
     transform-box: fill-box;
-    transition: transform 0.9s var(--ease) calc(var(--i) * 35ms);
   }
   .sbc-svg.grow .win .sbc-fill {
     transform-origin: left center;
@@ -127,13 +128,14 @@
   }
   .sbc-svg.grow.grown .sbc-fill {
     transform: none;
+    transition: transform 0.9s var(--ease) calc(var(--i) * 35ms);
   }
   .sbc-svg.grow :is(.sbc-val, .sbc-ci) {
     opacity: 0;
-    transition: opacity 0.4s ease calc(0.55s + var(--i) * 35ms);
   }
   .sbc-svg.grow.grown :is(.sbc-val, .sbc-ci) {
     opacity: 1;
+    transition: opacity 0.4s ease calc(0.55s + var(--i) * 35ms);
   }
 }
 
@@ -291,11 +293,6 @@
   display: grid;
   gap: 1.1rem 1.4rem;
 }
-@media (min-width: 900px) {
-  .lp {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
 .lp-case {
   min-width: 0;
   padding: 0.95rem 1rem 0.9rem;
@@ -305,9 +302,6 @@
 }
 .lp-case.kept {
   border-color: rgb(122 209 81 / 0.2);
-}
-.lp-case.reverted {
-  border-color: rgb(255 107 129 / 0.2);
 }
 .lp-head {
   display: flex;
@@ -450,17 +444,17 @@
   .lp-svg.grow .lp-path {
     stroke-dasharray: 1;
     stroke-dashoffset: 1;
-    transition: stroke-dashoffset 1.2s var(--ease) 0.25s;
   }
   .lp-svg.grow.grown .lp-path {
     stroke-dashoffset: 0;
+    transition: stroke-dashoffset 1.2s var(--ease) 0.25s;
   }
   .lp-svg.grow .lp-p.to {
     opacity: 0;
-    transition: opacity 0.45s ease 1.15s;
   }
   .lp-svg.grow.grown .lp-p.to {
     opacity: 1;
+    transition: opacity 0.45s ease 1.15s;
   }
 }
 

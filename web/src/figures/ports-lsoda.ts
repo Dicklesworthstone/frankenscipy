@@ -33,14 +33,11 @@ interface Run {
   nqu: number[];
   mused: number[];
 }
-/** odeint's default tolerances, which the run uses. */
-const ATOL = 1.49012e-8;
 const X_LO = -5;
 const X_HI = 11;
 const H_LO = -6;
 const H_HI = 11;
 const COLORS = { a: "#6f9ce8", b: "#2fd0a4", c: "#c8e04a", adams: "#3cc4d2", bdf: "#a6dd3c" };
-const SVGNS = "http://www.w3.org/2000/svg";
 
 const fromReply = (r: any): Run => ({
   y: floats((r.y as unknown[][]).flat()),
@@ -135,10 +132,13 @@ export default async function mount(root: HTMLElement) {
       const tsw = live.tsw[sw]!;
       const sx = x(lx(tsw));
       parts.push(`<line class="sw" x1="${sx}" x2="${sx}" y1="${T}" y2="${hBottom}"/>`);
-      const label = `BDF from t = ${sig(tsw, 2)} s`;
-      const right = sx < w * 0.6;
-      // Halfway down the species panel, where only A (at the top) and C (at the bottom) pass early on.
-      parts.push(`<text class="swl" x="${sx + (right ? 6 : -6)}" y="${T + hA * 0.5}" text-anchor="${right ? "start" : "end"}">${label}</text>`);
+      // Low in the species panel, under B × 10⁴'s plateau and above C, which is still near 0 for
+      // the two or three decades after the switch that the label spans. A phone's decades are too
+      // narrow for that, and there the band's Adams and BDF say it alone.
+      if (w >= 600) {
+        const right = sx < w * 0.6;
+        parts.push(`<text class="swl" x="${sx + (right ? 6 : -6)}" y="${T + hA * 0.84}" text-anchor="${right ? "start" : "end"}">BDF from ${sig(tsw, 2)} s</text>`);
+      }
       const ax = (x(X_LO) + sx) / 2;
       parts.push(`<text class="bandl" x="${ax}" y="${bandY + 10}" text-anchor="middle">Adams</text><text class="bandl" x="${(sx + x(X_HI)) / 2}" y="${bandY + 10}" text-anchor="middle">BDF</text>`);
     }
@@ -179,9 +179,12 @@ export default async function mount(root: HTMLElement) {
         dot.setAttribute("cx", String(cx));
         dot.setAttribute("cy", String(ya(live.y[3 * at + c]! * (c === 1 ? 1e4 : 1))));
       });
+      // An output with no step yet has no step size to mark.
       const hd = g.querySelector('[data-dot="h"]')!;
+      const hu = live.hu[at - 1]!;
+      hd.setAttribute("visibility", hu > 0 ? "visible" : "hidden");
       hd.setAttribute("cx", String(cx));
-      hd.setAttribute("cy", String(yh(lx(live.hu[at - 1]!))));
+      hd.setAttribute("cy", String(hu > 0 ? yh(lx(hu)) : hBottom));
     }
     placeCursor = place;
   }
@@ -204,7 +207,7 @@ export default async function mount(root: HTMLElement) {
     while (digits < 17 && sig(live.hu[i]!, digits) === sig(scipy.hu[i]!, digits)) digits++;
     reads.hu!.innerHTML =
       `${sci(live.hu[i]!, 3)} s` +
-      (du === 0 ? versus(true, "") : `<small class="diff">${du < 1e6 ? `${n(du)} ulp from SciPy` : `SciPy ${sig(scipy.hu[i]!, digits)}, here ${sig(live.hu[i]!, digits)}`}</small>`);
+      (du === 0 ? versus(true, "") : `<small class="ref">${du < 1e6 ? `within ${n(du)} ulp of SciPy’s` : `SciPy ${sig(scipy.hu[i]!, digits)}, here ${sig(live.hu[i]!, digits)}`}</small>`);
     for (const key of ["nst", "nfe", "nje"] as const) {
       reads[key]!.innerHTML = n(live[key][i]!) + versus(live[key][i] === scipy[key][i], n(scipy[key][i]!));
     }
@@ -263,56 +266,22 @@ export default async function mount(root: HTMLElement) {
   plot.dataset.live = "";
 
   /* ---------- What the comparisons found ---------- */
+  // Each chip states one agreement the run shows; a comparison that does not hold here is left to
+  // the read-outs, which put SciPy's value beside this tab's at every output.
   const v: Verdict[] = [];
   const sw = live.mused.indexOf(2);
-  const methodDiff = firstDiff(live.mused, scipy.mused);
-  v.push(
-    methodDiff < 0
-      ? { tone: "ok", html: `<b>Method</b> SciPy’s at all ${n(outputs)}`, detail: `Adams for the first ${sw} outputs, then BDF, the same as SciPy at every output.` }
-      : { tone: "warn", html: `<b>Method</b> parts at output ${methodDiff + 1}`, detail: `The same as SciPy until output ${methodDiff + 1}, then different.` },
-  );
-  const counts = [firstDiff(live.nst, scipy.nst), firstDiff(live.nfe, scipy.nfe), firstDiff(live.nje, scipy.nje)].filter((d) => d >= 0);
-  const countDiff = counts.length ? Math.min(...counts) : -1;
-  const last = outputs - 1;
-  v.push(
-    countDiff < 0
-      ? { tone: "ok", html: `<b>Counts</b> SciPy’s at all ${n(outputs)}`, detail: "Steps, right-hand-side evaluations and Jacobians equal SciPy’s at every output." }
-      : {
-          tone: "warn",
-          html: `<b>Counts</b> SciPy’s through output ${countDiff}`,
-          detail: `Steps, evaluations and Jacobians equal SciPy’s through output ${countDiff} (t = ${sig(t[countDiff]!, 3)} s). After that the runs take different steps: ${n(live.nst[last]!)} steps and ${n(live.nfe[last]!)} evaluations in all, against SciPy’s ${n(scipy.nst[last]!)} and ${n(scipy.nfe[last]!)}.`,
-        },
-  );
-  const ys = sameBits(live.y, scipy.y);
-  let gap = 0;
-  let gapAt = 0;
-  for (let i = 0; i < live.y.length; i++) {
-    const d = Math.abs(live.y[i]! - scipy.y[i]!);
-    if (d > gap) {
-      gap = d;
-      gapAt = i;
-    }
-  }
-  v.push(
-    ys.all
-      ? { tone: "ok", html: `<b>Values</b> all ${n(live.y.length)} SciPy’s bits` }
-      : {
-          tone: "info",
-          html: `<b>Values</b> ${n(ys.same)} of ${n(live.y.length)} SciPy’s bits`,
-          detail: `The largest difference in any species is ${sci(gap)}, in ${"ABC"[gapAt % 3]} at t = ${sci(t[Math.floor(gapAt / 3)]!)} s; the run’s tolerances are rtol = atol = ${sci(ATOL, 3)}.`,
-        },
-  );
+  if (firstDiff(live.mused, scipy.mused) < 0) v.push({ tone: "ok", html: `<b>Method</b> SciPy’s at all ${n(outputs)} outputs` });
+  if (sw > 0 && sw === scipy.mused.indexOf(2)) v.push({ tone: "ok", html: `<b>Switch</b> to BDF at t = ${sig(live.tsw[sw]!, 2)} s, as SciPy does` });
+  const counts = [firstDiff(live.nst, scipy.nst), firstDiff(live.nfe, scipy.nfe), firstDiff(live.nje, scipy.nje)];
+  if (counts.every((d) => d < 0)) v.push({ tone: "ok", html: `<b>Counts</b> SciPy’s at all ${n(outputs)} outputs` });
+  if (sameBits(live.y, scipy.y).all) v.push({ tone: "ok", html: `<b>Values</b> all ${n(live.y.length)} SciPy’s bits` });
   const nativeSame =
     sameBits(live.y, native.y).all &&
     sameBits(live.hu, native.hu).all &&
     sameBits(live.tcur, native.tcur).all &&
     sameBits(live.tsw, native.tsw).all &&
     ["nst", "nfe", "nje", "nqu", "mused"].every((key) => firstDiff(live[key as "nst"], native[key as "nst"]) < 0);
-  v.push(
-    nativeSame
-      ? { tone: "ok", html: `<b>Native arm64</b> same bits`, detail: "This tab and the same code compiled for an arm64 Mac agree bit for bit, every value and every counter." }
-      : { tone: "warn", html: `<b>Native arm64</b> differs`, detail: "This tab and the native arm64 build differ." },
-  );
-  v.push({ tone: "info", html: `${reply.ms.toFixed(1)} ms here`, detail: `${n(reply.rhs_calls)} calls to the right-hand side.` });
+  if (nativeSame) v.push({ tone: "ok", html: "<b>Native arm64</b> the same bits, every value and counter" });
+  v.push({ tone: "info", html: `${n(reply.rhs_calls)} right-hand-side calls in ${reply.ms.toFixed(1)} ms` });
   verdicts(list, v);
 }

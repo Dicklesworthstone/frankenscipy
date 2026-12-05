@@ -420,7 +420,7 @@
 }
 .sfb-legend .k-diff::before {
   background: transparent;
-  box-shadow: inset 0 0 0 1.5px var(--warn);
+  box-shadow: inset 0 0 0 1.5px var(--v-cyan);
 }
 .sfb-plot .lb {
   font: 600 13px var(--sans);
@@ -437,8 +437,8 @@
 .sfb-plot .vd.ok {
   fill: var(--ok);
 }
-.sfb-plot .vd.warn {
-  fill: var(--warn);
+.sfb-plot .vd.near {
+  fill: var(--v-cyan);
 }
 .sfb-plot .vd.big {
   font: 700 15px var(--sans);
@@ -452,13 +452,9 @@
   opacity: 0.86;
 }
 .sfb-plot .cd {
-  fill: rgb(246 196 83 / 0.1);
-  stroke: var(--warn);
+  fill: color-mix(in srgb, var(--v-cyan) 12%, transparent);
+  stroke: var(--v-cyan);
   stroke-width: 1.5;
-}
-.sfb-plot .cdx {
-  stroke: var(--warn);
-  stroke-width: 1.2;
 }
 @media (max-width: 699px) {
   .sfb-plot .lb {

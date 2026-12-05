@@ -34,11 +34,11 @@ const close = () => `
 <section class="libcta" aria-labelledby="close-title"><div class="lattice" aria-hidden="true"></div><div class="wrap"><div class="reveal">
 <p class="kick"><span class="joint on" aria-hidden="true"></span>Open source · version ${facts.version}</p>
 <h2 class="d2" id="close-title">${title("Read the code. *Run the tests.*")}</h2>
-<p class="lede">Everything on this page can be checked from a clone: the ${grouped(facts.diffFiles)} differential tests, the ${grouped(facts.toleranceContracts)} tolerance contracts, the census of SciPy’s public names and the CASP calibration corpus. The README separates what is implemented from what is planned, and lists the places where FrankenSciPy is still slower than SciPy. Bug reports with a failing input are the most useful thing you can send.</p>
+<p class="lede">Everything on this page can be checked from a clone: the ${grouped(facts.diffFiles)} differential tests, the ${grouped(facts.toleranceContracts)} tolerance contracts, the census of SciPy’s public names and the CASP calibration corpus. The README’s workspace table maps every crate to what it covers, and its crate reference goes function by function.</p>
 <pre class="install"><code>git clone ${repo}
 cd frankenscipy
 cargo test -p fsci-conformance   <span class="c"># the live-SciPy tests need SciPy 1.17.1 and NumPy 2.4.3</span></code></pre>
-<div class="cta"><a class="btn go" href="${repo}">${icon("star")}Star on GitHub</a><a class="btn" href="${readmeUrl}">Read the README${icon("right")}</a><a class="btn" href="${repo}/issues">Report a bug${icon("out")}</a></div></div></div></section>`;
+<div class="cta"><a class="btn go" href="${repo}">${icon("star")}Star on GitHub</a><a class="btn" href="${readmeUrl}">Read the README${icon("right")}</a><a class="btn" href="${repo}/issues">Open an issue${icon("out")}</a></div></div></div></section>`;
 
 export function home() {
   const shown = only ? parts.filter(([c]) => c.id === only) : parts;

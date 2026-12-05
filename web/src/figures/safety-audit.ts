@@ -225,7 +225,8 @@ export default async function mount(root: HTMLElement) {
         g += `<rect x="${(ix + (k % 8) * ic).toFixed(1)}" y="${(y + 6 + Math.floor(k / 8) * ic).toFixed(1)}" width="${ic - 0.5}" height="${ic - 0.5}" fill="${viridis(parseInt(fp[k]!, 16) / 15)}"/>`;
       }
       g += `<rect class="${moved ? "idm" : "ids"}" x="${ix - 2.5}" y="${y + 3.5}" width="${8 * ic + 4.5}" height="${8 * ic + 4.5}" rx="3"/>`;
-      g += `<text class="idl${moved ? " moved" : ""}" x="${ix - 9}" y="${y + 21}" text-anchor="end">${moved ? "NEW" : "SAME"}</text></g>`;
+      // On the second line, so a long call on the first never runs into it.
+      g += `<text class="idl${moved ? " moved" : ""}" x="${ix - 9}" y="${y + 40}" text-anchor="end">${moved ? "NEW" : "SAME"}</text></g>`;
       rows.push({ x: ex, y, w: ew, h: RH - 6, i });
     });
     const H = Math.max(gBottom + 34, ey + now.events.length * RH, aBottom) + 4;
@@ -262,19 +263,24 @@ export default async function mount(root: HTMLElement) {
     for (const el of svg.querySelectorAll(".ev.on")) el.classList.remove("on");
   });
 
+  // The 0.0 run every other is compared with, fetched once even if the first clicks overlap.
+  let baseRun: Promise<Run | string> | null = null;
   async function run(key: string) {
     const mine = ++token;
-    if (!base) {
-      const first = await fetchRun("0");
-      if (typeof first === "string") return failed(plot, first);
-      base = first;
+    baseRun ??= fetchRun("0");
+    const first = await baseRun;
+    if (typeof first === "string") {
+      baseRun = null;
+      if (mine === token) failed(plot, first);
+      return;
     }
+    base = first;
     const got = key === "0" ? base : await fetchRun(key);
     if (mine !== token) return;
     if (typeof got === "string") return failed(plot, got);
     now = got;
     const sameX = now.x.every((v, i) => ulps(v, base!.x[i]!) === 0);
-    xEl.innerHTML = `x = [${now.x.map((v) => exact(v)).join(", ")}]${key === "0" ? "" : `<span class="${sameX ? "ok-text" : "warn-text"}">${sameX ? "same bits" : "moved"}</span>`}`;
+    xEl.innerHTML = `x = [${now.x.map((v) => exact(v)).join(", ")}]${key === "0" ? "" : sameX ? `<span class="ok-text">same bits</span>` : "<span>new input, new x</span>"}`;
     const moved = now.events.map((e, i) => e.input_fingerprint !== base!.events[i]?.input_fingerprint);
     const readers = CALLS.filter((_, c) => now!.owner.some((o, i) => o === c && moved[i])).map(([n]) => n);
     const solveRoute = (r: Run) => r.events.find((e) => e.action.kind === "casp_decision")?.action;

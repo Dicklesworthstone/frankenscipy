@@ -11,8 +11,8 @@ import { describe, finder } from "./surface-lookup";
 const SHOW = 6;
 const KEYED: Record<Status, (n: string) => string> = {
   c: (n) => `${n} names compared against a live SciPy, lit on the map.`,
-  r: (n) => `${n} names implemented in Rust that no diff test compares yet, lit on the map.`,
-  m: (n) => `The ${n} names with no Rust implementation yet:`,
+  r: (n) => `${n} more names implemented in Rust, lit on the map.`,
+  m: (n) => `The ${n} names without a Rust item, each with the census’s note:`,
   n: (n) => `${n} names the census sets aside as not applicable to Rust:`,
 };
 

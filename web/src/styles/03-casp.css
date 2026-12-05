@@ -682,9 +682,6 @@
 .cl-chart .cval.post {
   font: 600 11px var(--sans);
 }
-.cl-chart .lname {
-  font: 700 12.5px var(--sans);
-}
 .cl-chart .off {
   font: 500 11px var(--mono);
   fill: #f0a45a;

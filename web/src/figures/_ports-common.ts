@@ -1,25 +1,25 @@
 /** Pieces the algorithms chapter's figures share: verdict lists, log-scale ticks and comparisons of recorded runs. */
 import { decode } from "../client/engine";
-import { escape } from "./_ports-escape";
 import { fmt, ulps } from "./lib";
 
-export type Tone = "ok" | "warn" | "info" | "bad";
+export type Tone = "ok" | "info";
 export interface Verdict {
   tone: Tone;
   /** Trusted HTML, a few words: the figures build it from numbers and their own text. */
   html: string;
-  /** The whole finding in a sentence, shown on hover. Plain text. */
-  detail?: string;
 }
 
-/** The comparisons as a row of chips: a tone, a few words, and the full sentence on hover. */
+/**
+ * The comparisons as a row of chips, each a tone and a few words. Every word is on the chip, so
+ * nothing depends on hovering.
+ */
 export function verdicts(list: HTMLElement, items: Verdict[]) {
-  list.innerHTML = items.map((v) => `<li class="${v.tone}"${v.detail ? ` title="${escape(v.detail)}"` : ""}>${v.html}</li>`).join("");
+  list.innerHTML = items.map((v) => `<li class="${v.tone}">${v.html}</li>`).join("");
 }
 
-/** Beside a read-out: a tick when SciPy's value is the same, SciPy's value when it is not. */
+/** Beside a read-out: a tick when SciPy's value is the same, SciPy's value beside it when it is not. */
 export const versus = (same: boolean, theirs: string) =>
-  same ? `<i class="vs" title="The same as SciPy’s">✓</i>` : `<small class="diff">SciPy ${theirs}</small>`;
+  same ? `<i class="vs" aria-label="the same as SciPy’s">✓</i>` : `<small class="ref">SciPy ${theirs}</small>`;
 
 /** A whole number with grouping. */
 export const n = (v: number) => fmt(v);
@@ -49,5 +49,3 @@ export function firstDiff(a: ArrayLike<number>, b: ArrayLike<number>) {
 
 /** Reply numbers (which may be "NaN"/"inf" strings) to a Float64Array. */
 export const floats = (vs: unknown[]) => Float64Array.from(vs, decode);
-
-export { escape };

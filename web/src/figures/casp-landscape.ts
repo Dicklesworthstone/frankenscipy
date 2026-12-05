@@ -58,15 +58,23 @@ function spread(ys: number[], gap: number, lo: number, hi: number) {
 
 export default async function mount(root: HTMLElement) {
   const svg = $<SVGSVGElement>(root, "svg");
+  const plot = svg.parentElement as HTMLElement;
   const read = $(root, "[data-read]");
   const cache = new Map<string, Surface>();
   let current: { s: Surface; structure: string } | null = null;
   let at = -1;
+  let token = 0;
 
   async function load(structure: string) {
+    // A reply for a structure the reader has since moved past is dropped.
+    const mine = ++token;
     if (!cache.has(structure)) {
       const reply = await call("casp.landscape", { structure, points: 321 });
-      if (!reply.ok) return failed(svg.parentElement as HTMLElement, reply.error);
+      if (mine !== token) return;
+      if (!reply.ok) {
+        current = null;
+        return failed(plot, reply.error);
+      }
       cache.set(structure, {
         logs: decodeAll(reply.log10_rcond),
         posterior: (reply.posterior as unknown[][]).map((r) => decodeAll(r)),
@@ -75,14 +83,17 @@ export default async function mount(root: HTMLElement) {
       });
     }
     current = { s: cache.get(structure)!, structure: STRUCTURE[structure]! };
+    // After a failed call the plot held only the message; a later answer puts the chart back.
+    if (!svg.isConnected) plot.replaceChildren(svg);
     draw();
     point(at < 0 ? Math.round(current.s.logs.length * 0.38) : at);
   }
 
   function draw() {
-    const { s, structure } = current!;
+    if (!current || !svg.isConnected) return;
+    const { s, structure } = current;
     const cand = candidates(structure);
-    W = Math.max(300, Math.round(svg.parentElement!.clientWidth || 960));
+    W = Math.max(300, Math.round(plot.clientWidth || 960));
     const narrow = W < 620;
     L = narrow ? 30 : 56;
     R = narrow ? 22 : 86;
@@ -164,16 +175,17 @@ export default async function mount(root: HTMLElement) {
     g += `<g data-cross></g><rect data-hit x="${L}" y="${LOSS_TOP - 20}" width="${W - L - R}" height="${POST_BOT - LOSS_TOP + 20}" fill="transparent"/>`;
     svg.innerHTML = g;
     svg.querySelector("[data-hit]")!.addEventListener("pointermove", (e) => {
+      if (!current) return;
       const box = svg.getBoundingClientRect();
       const vx = (((e as PointerEvent).clientX - box.left) / box.width) * W;
       const lg = XMIN + ((vx - L) / (W - L - R)) * (XMAX - XMIN);
-      point(Math.round(((lg - XMIN) / (XMAX - XMIN)) * (current!.s.logs.length - 1)), true);
+      point(Math.round(((lg - XMIN) / (XMAX - XMIN)) * (current.s.logs.length - 1)), true);
     });
   }
 
   /** The crosshair: each line's value beside its dot, the rcond on top, the posterior's split below. */
   function point(i: number, announce = false) {
-    if (!current) return;
+    if (!current || !svg.isConnected) return;
     const { s, structure } = current;
     at = Math.max(0, Math.min(s.logs.length - 1, i));
     const lg = s.logs[at]!;
@@ -214,12 +226,12 @@ export default async function mount(root: HTMLElement) {
   let lastWidth = 0;
   new ResizeObserver(() => {
     // After a failed load the chart's container holds the message, and the chart is gone.
-    if (!svg.isConnected || !svg.parentElement) return;
-    const w = Math.round(svg.parentElement.clientWidth);
+    if (!svg.isConnected) return;
+    const w = Math.round(plot.clientWidth);
     if (!current || w === lastWidth) return;
     lastWidth = w;
     draw();
     point(at);
-  }).observe(svg.parentElement!);
+  }).observe(plot);
   await load("diagonal");
 }
