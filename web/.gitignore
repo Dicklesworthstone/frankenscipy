@@ -8,4 +8,6 @@ engine/target-*/
 engine/dist-*/
 engine/dist/
 .oracle/
+.perf/
 tools/__pycache__/
+.skill-loop-progress.md
