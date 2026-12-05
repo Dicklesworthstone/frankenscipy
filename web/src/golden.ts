@@ -6,6 +6,11 @@
  *
  *   bun src/golden.ts capture <name> [url]     → .perf/golden/<name>/<width>/<part>.png
  *   bun src/golden.ts compare <before> <after> → lists every part whose pixels or size changed
+ *
+ * The page prints the commit it was built from. To compare two commits, build the newer one with
+ * the older one's stamp, so the photographs differ only where the page does:
+ *   SITE_COMMIT=5b965b120 SITE_DATE=2026-12-04 OUT_DIR=out-golden bun src/build.ts
+ *   OUT_DIR=out-golden PORT=8789 bun src/serve.ts &   then capture from http://127.0.0.1:8789/
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -26,6 +31,20 @@ async function settle(page: Page) {
   await page.evaluate(() => scrollTo(0, 0));
   await page.waitForTimeout(1200);
   await page.evaluate(() => {
+    // The header follows the scroll position; the photographs are of the page under it.
+    const style = document.createElement("style");
+    style.textContent = "header.top{visibility:hidden!important}*{caret-color:transparent!important}";
+    document.head.append(style);
+  });
+  await normalize(page);
+}
+
+/**
+ * Sets every timing to "#". Run again before each photograph, since a figure that reports its
+ * engine's timings rewrites them on every call, and a late call can land after the first pass.
+ */
+async function normalize(page: Page) {
+  await page.evaluate(() => {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     const nodes: Text[] = [];
     for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
@@ -37,14 +56,12 @@ async function settle(page: Page) {
       else if (/^\s*[\d,.]+\s*$/.test(v) && /^\s*(ms|µs)(?![a-z])/.test(nodes[i + 1]?.nodeValue ?? "")) n.nodeValue = "#";
       volatile.lastIndex = 0;
     });
-    // The header follows the scroll position; the photographs are of the page under it.
-    const style = document.createElement("style");
-    style.textContent = "header.top{visibility:hidden!important}*{caret-color:transparent!important}";
-    document.head.append(style);
   });
 }
 
 async function capture(name: string, url: string) {
+  // A capture never writes into an older one: a stale photograph would pass for a fresh one.
+  if (existsSync(join(dir, name))) throw Error(`.perf/golden/${name} exists; capture under a new name`);
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   try {
     for (const width of WIDTHS) {
@@ -63,8 +80,17 @@ async function capture(name: string, url: string) {
       for (const p of parts) {
         const el = page.locator(`[data-golden="${p}"]`);
         await el.scrollIntoViewIfNeeded();
-        await page.waitForTimeout(80);
-        writeFileSync(join(out, `${p}.png`), await el.screenshot({ animations: "disabled" }));
+        // A figure that runs when it first comes into view (the gauntlet) writes its timings late.
+        await page.waitForTimeout(500);
+        let shot: Buffer = Buffer.alloc(0);
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await normalize(page);
+          shot = await el.screenshot({ animations: "disabled" });
+          const late = await el.evaluate((e) => /\d[\d,.]*\s?(ms|µs)(?![a-z])/.test((e as HTMLElement).innerText));
+          if (!late) break;
+          await page.waitForTimeout(400);
+        }
+        writeFileSync(join(out, `${p}.png`), shot);
       }
       console.log(`captured ${parts.length} parts at ${width}px into ${out}`);
       await page.close();
@@ -107,14 +133,25 @@ async function compare(before: string, after: string) {
             g.drawImage(q, 0, 0);
             const B = g.getImageData(0, 0, p.width, p.height).data;
             let diff = 0;
-            for (let k = 0; k < A.length; k += 4) if (Math.abs(A[k]! - B[k]!) > 24 || Math.abs(A[k + 1]! - B[k + 1]!) > 24 || Math.abs(A[k + 2]! - B[k + 2]!) > 24) diff++;
-            return { size: "", pct: (100 * diff) / (p.width * p.height) };
+            // Where the differing pixels are, so a change can be found in the photograph.
+            const box = [Infinity, Infinity, -1, -1];
+            for (let k = 0; k < A.length; k += 4)
+              if (Math.abs(A[k]! - B[k]!) > 24 || Math.abs(A[k + 1]! - B[k + 1]!) > 24 || Math.abs(A[k + 2]! - B[k + 2]!) > 24) {
+                diff++;
+                const px = (k / 4) % p.width;
+                const py = Math.floor(k / 4 / p.width);
+                box[0] = Math.min(box[0]!, px);
+                box[1] = Math.min(box[1]!, py);
+                box[2] = Math.max(box[2]!, px);
+                box[3] = Math.max(box[3]!, py);
+              }
+            return { size: "", pct: (100 * diff) / (p.width * p.height), box: diff ? `x ${box[0]}–${box[2]}, y ${box[1]}–${box[3]}` : "" };
           },
           [`data:image/png;base64,${readFileSync(join(da, f)).toString("base64")}`, `data:image/png;base64,${readFileSync(join(db, f)).toString("base64")}`] as [string, string],
         );
         if (r.size || r.pct > 0.05) {
           changed++;
-          console.log(`${width} ${f}: ${r.size || `${r.pct.toFixed(3)}% of pixels differ`}`);
+          console.log(`${width} ${f}: ${r.size || `${r.pct.toFixed(3)}% of pixels differ, ${"box" in r ? r.box : ""}`}`);
         }
       }
     }

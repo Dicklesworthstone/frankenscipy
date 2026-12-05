@@ -127,8 +127,10 @@ export const facts = {
   toleranceFiles: Object.keys(tolerance).length,
   toleranceContracts: Object.values(tolerance).reduce((n, v) => n + Object.keys(v).length, 0),
   auditedApis: Number(auditTest.match(/apis\.len\(\),\s*(\d+)/)?.[1] ?? 0),
-  commit: git("rev-parse --short=9 HEAD"),
-  date: git("log -1 --format=%cs"),
+  // SITE_COMMIT and SITE_DATE pin the build stamp, so golden screenshots of two commits compare
+  // the page and not the stamp (src/golden.ts). Production builds leave them unset.
+  commit: process.env.SITE_COMMIT ?? git("rev-parse --short=9 HEAD"),
+  date: process.env.SITE_DATE ?? git("log -1 --format=%cs"),
 };
 
 /** 1234567 as "1,234,567". */
