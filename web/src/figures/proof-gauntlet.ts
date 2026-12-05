@@ -60,48 +60,66 @@ export default async function mount(root: HTMLElement) {
   sum("total").textContent = fmt(total);
   const done: (Done | null)[] = grids.map(() => null);
 
-  function draw() {
-    const { W, narrow, L, R, rowH, stripH, H } = gauntletFrame(svg.parentElement!.clientWidth, grids.length);
+  /** The width the strips were last drawn at, as the resize observer reads it, and their frame. */
+  let width = 0;
+  let frame = gauntletFrame(0, grids.length);
+  /** One strip's markup, in the frame the strips were last drawn in. */
+  function strip(i: number) {
+    const { W, narrow, L, R, rowH, stripH } = frame;
     const sw = W - L - R;
-    let g = "";
-    grids.forEach((row, i) => {
-      const y = i * rowH + (narrow ? 16 : 0);
-      const d = done[i];
-      g += `<g class="gt-row${d ? " done" : ""}"><title>${row.py} against ${row.rs}; ${row.dom}${d ? `; ${d.same} of ${d.buckets.length} with SciPy’s exact bits, ${time(d.us)}` : ""}</title>`;
-      g += narrow
-        ? `<text class="gt-name" x="0" y="${y - 5}">${short(row.py)}</text>`
-        : `<text class="gt-name" x="${L - 12}" y="${y + stripH / 2 + 4}" text-anchor="end">${short(row.py)}</text>`;
-      if (!d) g += `<rect class="gt-wait" x="${L}" y="${y}" width="${sw}" height="${stripH}" rx="3"/>`;
-      else {
-        // Runs of one colour become one rectangle.
-        const n = d.buckets.length;
-        let k = 0;
-        while (k < n) {
-          let j = k;
-          while (j + 1 < n && d.buckets[j + 1] === d.buckets[k]) j++;
-          const x0 = L + (sw * k) / n;
-          const x1 = L + (sw * (j + 1)) / n;
-          g += `<rect x="${x0.toFixed(2)}" y="${y}" width="${(x1 - x0 + 0.3).toFixed(2)}" height="${stripH}" fill="${BUCKET[d.buckets[k]!]}"/>`;
-          k = j + 1;
-        }
-        const ok = d.rel <= CLOSE;
-        const text = `${ok ? "✓ " : ""}${verdict(d, n)}`;
-        g += narrow
-          ? `<text class="gt-same${ok ? " all" : ""}" x="${W}" y="${y - 5}" text-anchor="end">${text}</text>`
-          : `<text class="gt-same${ok ? " all" : ""}" x="${W - R + 14}" y="${y + stripH / 2 + 4}">${text}</text>`;
+    const row = grids[i]!;
+    const y = i * rowH + (narrow ? 16 : 0);
+    const d = done[i];
+    let g = `<g class="gt-row${d ? " done" : ""}"><title>${row.py} against ${row.rs}; ${row.dom}${d ? `; ${d.same} of ${d.buckets.length} with SciPy’s exact bits, ${time(d.us)}` : ""}</title>`;
+    g += narrow
+      ? `<text class="gt-name" x="0" y="${y - 5}">${short(row.py)}</text>`
+      : `<text class="gt-name" x="${L - 12}" y="${y + stripH / 2 + 4}" text-anchor="end">${short(row.py)}</text>`;
+    if (!d) g += `<rect class="gt-wait" x="${L}" y="${y}" width="${sw}" height="${stripH}" rx="3"/>`;
+    else {
+      // Runs of one colour become one rectangle.
+      const n = d.buckets.length;
+      let k = 0;
+      while (k < n) {
+        let j = k;
+        while (j + 1 < n && d.buckets[j + 1] === d.buckets[k]) j++;
+        const x0 = L + (sw * k) / n;
+        const x1 = L + (sw * (j + 1)) / n;
+        g += `<rect x="${x0.toFixed(2)}" y="${y}" width="${(x1 - x0 + 0.3).toFixed(2)}" height="${stripH}" fill="${BUCKET[d.buckets[k]!]}"/>`;
+        k = j + 1;
       }
-      g += "</g>";
-    });
-    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    svg.innerHTML = g;
+      const ok = d.rel <= CLOSE;
+      const text = `${ok ? "✓ " : ""}${verdict(d, n)}`;
+      g += narrow
+        ? `<text class="gt-same${ok ? " all" : ""}" x="${W}" y="${y - 5}" text-anchor="end">${text}</text>`
+        : `<text class="gt-same${ok ? " all" : ""}" x="${W - R + 14}" y="${y + stripH / 2 + 4}">${text}</text>`;
+    }
+    return `${g}</g>`;
+  }
+  /** Every strip, at the width the figure is shown. */
+  function draw() {
+    const shown = svg.parentElement!.clientWidth;
+    width = Math.round(shown);
+    frame = gauntletFrame(shown, grids.length);
+    svg.setAttribute("viewBox", `0 0 ${frame.W} ${frame.H}`);
+    svg.innerHTML = grids.map((_, i) => strip(i)).join("");
+  }
+  /**
+   * One strip again, with the others left as they are. The frame is the last full drawing's: when
+   * the width changes, the resize observer draws every strip again before the frame is painted.
+   */
+  function redraw(i: number) {
+    svg.children[i]!.outerHTML = strip(i);
   }
 
   const wait = (ms: number) => new Promise((r) => setTimeout(r, reduced ? 0 : ms));
   async function run() {
     button.disabled = true;
     root.classList.add("running");
-    done.fill(null);
-    draw();
+    // A run again clears the strips; the first run finds them clear already, as the mount drew them.
+    if (done.some((d) => d)) {
+      done.fill(null);
+      draw();
+    }
     // A run after a failed one puts the headline's words back.
     caption.innerHTML = said;
     for (const k of ["close", "same", "le4", "ms"]) sum(k).textContent = "–";
@@ -140,7 +158,7 @@ export default async function mount(root: HTMLElement) {
       same += rowSame;
       us += out.us;
       sum("close").textContent = fmt(close);
-      draw();
+      redraw(i);
       await wait(60);
     }
     sum("same").textContent = fmt(same);
@@ -152,12 +170,10 @@ export default async function mount(root: HTMLElement) {
   }
   button.addEventListener("click", () => void run());
 
-  let width = 0;
+  // The observer's first report finds the width the mount drew at, and draws nothing.
   new ResizeObserver(() => {
     if (!svg.isConnected) return;
-    const w = Math.round(svg.parentElement!.clientWidth);
-    if (w === width) return;
-    width = w;
+    if (Math.round(svg.parentElement!.clientWidth) === width) return;
     draw();
   }).observe(svg.parentElement!);
   draw();

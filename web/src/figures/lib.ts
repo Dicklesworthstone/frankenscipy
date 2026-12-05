@@ -175,18 +175,25 @@ export function loop(root: Element, draw: (dt: number, now: number) => void, run
   };
 }
 
-/** Keeps a canvas at its displayed size. Calls back with CSS pixels after every change. */
+/**
+ * Keeps a canvas at its displayed size. Calls back with CSS pixels after every change. A call with
+ * the size of the last one is skipped: the canvas still holds that drawing, since only a change of
+ * size clears it. The observer's first report, just after the call made here, is one of those.
+ */
 export function fit(canvas: HTMLCanvasElement, onSize: (w: number, h: number, ratio: number) => void, maxRatio = 2) {
+  let drawn = "";
   const apply = () => {
     const { clientWidth: w, clientHeight: h } = canvas;
     if (!w || !h) return;
     const ratio = Math.min(maxRatio, devicePixelRatio || 1);
     const pw = Math.round(w * ratio);
     const ph = Math.round(h * ratio);
+    const size = `${w} ${h} ${ratio}`;
     if (canvas.width !== pw || canvas.height !== ph) {
       canvas.width = pw;
       canvas.height = ph;
-    }
+    } else if (size === drawn) return;
+    drawn = size;
     onSize(w, h, ratio);
   };
   new ResizeObserver(apply).observe(canvas);

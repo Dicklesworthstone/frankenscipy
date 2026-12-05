@@ -41,9 +41,24 @@ export default async function mount(root: HTMLElement) {
   let on = 0;
   let results: Result[] = [];
 
+  /**
+   * The figure's width and its two drawings' widths, read together before either is written, so
+   * that writing one does not make the next read lay the page out again. Both drawings are columns
+   * of the figure, so their widths change only when the figure's does, and then the resize
+   * observer reads them again and draws both; a step or a case drawn meanwhile uses them as read.
+   */
+  let width = 0;
+  let flowWidth = 0;
+  let chartWidth = 0;
+  function measure() {
+    width = Math.round(root.clientWidth);
+    flowWidth = Math.max(280, Math.round(flowSvg.parentElement!.clientWidth));
+    chartWidth = chart.parentElement!.clientWidth;
+  }
+
   /* ---------- The five steps ---------- */
   function drawFlow() {
-    const w = Math.max(280, Math.round(flowSvg.parentElement!.clientWidth));
+    const w = flowWidth;
     const f = flow(steps, w, on);
     const focused = flowSvg.contains(document.activeElement);
     flowSvg.setAttribute("viewBox", `0 0 ${w} ${f.height}`);
@@ -79,7 +94,7 @@ export default async function mount(root: HTMLElement) {
 
   /* ---------- The eight cases, against the tolerance ---------- */
   function drawChart(lit = results.length) {
-    const { W, narrow, L, R, top, rowH, H } = diffFrame(chart.parentElement!.clientWidth, cases.length);
+    const { W, narrow, L, R, top, rowH, H } = diffFrame(chartWidth, cases.length);
     const x = (v: number) => L + ((W - L - R) * (Math.min(HI, Math.max(LO, Math.log10(v))) - LO)) / (HI - LO);
     const xt = x(tol);
     let g = `<rect class="df-fail" x="${xt}" y="${top - 8}" width="${W - R - xt}" height="${cases.length * rowH + 6}"/>`;
@@ -133,8 +148,11 @@ export default async function mount(root: HTMLElement) {
     runButton.disabled = true;
     // The ledger keeps its line, unseen, while the cases run, so nothing below it moves when it is written.
     ledger.dataset.pending = "";
-    results = [];
-    drawChart();
+    // A run again clears the chart; the first run finds it clear already, as the mount drew it.
+    if (results.length) {
+      results = [];
+      drawChart();
+    }
     step(2);
     // The verdict keeps the room of the one the run will write, so the line does not grow when it does.
     const running = "Running fsci-special on the eight cases…";
@@ -198,15 +216,15 @@ export default async function mount(root: HTMLElement) {
   }
   runButton.addEventListener("click", () => void run());
 
-  let width = 0;
+  // The observer's first report finds the width the mount drew at, and draws nothing.
   new ResizeObserver(() => {
     if (!flowSvg.isConnected) return;
-    const w = Math.round(root.clientWidth);
-    if (w === width) return;
-    width = w;
+    if (Math.round(root.clientWidth) === width) return;
+    measure();
     drawFlow();
     drawChart();
   }).observe(root);
+  measure();
   drawFlow();
   drawChart();
   // Runs once by itself when the run's chart comes well into view, as the battery below does.

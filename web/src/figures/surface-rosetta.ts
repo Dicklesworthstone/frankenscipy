@@ -102,11 +102,17 @@ export default async function mount(root: HTMLElement) {
   /** Each tile is drawn as tall as the tallest in its row of the board, so the rows line up. */
   let tall: number[] = [];
   const widthOf = () => Math.max(140, Math.round(tabs[0]!.clientWidth));
-  function draw(id: string) {
+  /**
+   * The tiles' width when the board was last drawn whole. The tiles are equal columns of the board
+   * (01-surface.css), so their width changes only when the board's does, and then the resize
+   * observer draws the board whole. A tile drawn on its own takes the width from here: reading it
+   * from the page would lay the page out again after every tile written before it.
+   */
+  let tileWidth = 0;
+  function draw(id: string, w = tileWidth || widthOf()) {
     const i = meta.findIndex((m) => m.id === id);
     const button = tabs[i]!;
     const svg = $<SVGSVGElement>(button, "svg");
-    const w = widthOf();
     const t = tile(meta[i]!.spec, w, results.get(id) ?? null);
     svg.setAttribute("viewBox", `0 0 ${w} ${Math.max(tall[i] ?? 0, t.height)}`);
     svg.innerHTML = t.svg;
@@ -120,7 +126,8 @@ export default async function mount(root: HTMLElement) {
     const cols = Math.max(1, Math.round(board.clientWidth / (tabs[0]!.offsetWidth + 4)));
     const own = meta.map((m) => tile(m.spec, w, null).height);
     tall = own.map((_, i) => Math.max(...own.slice(i - (i % cols), i - (i % cols) + cols)));
-    meta.forEach((m) => draw(m.id));
+    tileWidth = w;
+    meta.forEach((m) => draw(m.id, w));
   };
 
   function pick(id: string, focus = false) {
