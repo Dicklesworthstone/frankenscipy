@@ -118,6 +118,9 @@ const modes = () =>
       todo: "Point at a verdict; toggle check_finite",
       kind: "live",
       source: ["linalg", "runtime"],
+      // The grid's height is held exactly; the summary line above it grows on a phone with words
+      // only the engine can give, so the body keeps its measured height there (390px) instead.
+      room: [751.5, 0, 0],
       note: `[${AUDIT_TEST.split("/").pop()}](${blob(AUDIT_TEST)}) asserts that all ${facts.auditedApis} audited APIs record each error as one fail-closed event, the call’s last.`,
       body: `<div class="sfm">
 <div class="sfm-bar">${toggle("unchecked", "check_finite = false")}<p class="sfm-sum" data-sum aria-live="polite">Running fsci-linalg…</p></div>
@@ -144,6 +147,8 @@ const audit = () =>
       todo: "Flip one bit of A[0][2] and watch the fingerprints",
       kind: "live",
       source: ["linalg", "special", "fft", "runtime"],
+      // As above: the solution and the note under the drawing wrap onto more lines on a phone.
+      room: [1012.3, 0, 0],
       body: `<div class="sfa">
 <div class="sfa-bar"><p class="micro">A[0][2]</p>${seg(
         "cell",
