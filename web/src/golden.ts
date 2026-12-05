@@ -10,7 +10,9 @@
  * The page prints the commit it was built from. To compare two commits, build the newer one with
  * the older one's stamp, so the photographs differ only where the page does:
  *   SITE_COMMIT=5b965b120 SITE_DATE=2026-12-04 OUT_DIR=out-golden bun src/build.ts
- *   OUT_DIR=out-golden PORT=8789 bun src/serve.ts &   then capture from http://127.0.0.1:8789/
+ *   OUT_DIR=out-golden PORT=8771 bun src/serve.ts &   then capture from http://127.0.0.1:8771/
+ * Pick a port nothing else on the machine serves: a capture from someone else's server photographs
+ * their page, not this one.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
