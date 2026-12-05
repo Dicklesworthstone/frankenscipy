@@ -9,6 +9,18 @@ import { $, failed, fmt, reduced } from "./lib";
 const kb = (bytes: number) => (bytes >= 1024 * 1024 ? `${fmt(bytes / 1024 / 1024, 2)} MB` : `${fmt(bytes / 1024, bytes < 100 * 1024 ? 1 : 0)} KB`);
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
+/**
+ * The height draw() gives the diagram at the width it is shown, for an engine of `crates` crates (it
+ * draws ten at most): one row across from 760px, the engine below the shim under that. The build
+ * keeps this height for the diagram until it is drawn.
+ */
+export function engineHeight(clientWidth: number, crates: number) {
+  const W = Math.max(280, Math.round(clientWidth));
+  if (W >= 760) return 34 + 92 + 26;
+  const rows = Math.ceil(Math.min(10, crates) / (W >= 560 ? 5 : 2));
+  return 150 + 60 + rows * 34 + 2;
+}
+
 export default async function mount(root: HTMLElement) {
   const plot = $(root, "[data-plot]");
   const svg = $<SVGSVGElement>(root, "[data-svg]");

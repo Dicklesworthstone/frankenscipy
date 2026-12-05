@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { facts, grouped, repoRoot } from "../data";
 import { blob, escape, repo } from "../layout";
 import { viridis } from "../figures/lib";
-import { flow, histogram, lanes, ledger, type Claim as Bar, type Lane, type Step } from "../figures/_proof-draw";
-import { backing, chapterClose, chapterOpen, copy, deep, embed, figure, icon, range, section, seg, type Chapter } from "../parts";
+import { diffFrame, flow, gauntletFrame, histogram, lanes, ledger, type Claim as Bar, type Lane, type Step } from "../figures/_proof-draw";
+import { backing, chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, range, section, seg, type Chapter } from "../parts";
 
 /* ---------- Facts read from the repository ---------- */
 const testsDir = join(repoRoot, "crates/fsci-conformance/tests");
@@ -126,14 +126,25 @@ const steps: (Step & { id: keyof typeof excerpts })[] = [
   { id: "ledger", who: "CompareLedger", what: "finish()", line: "fails unless every case ran" },
 ];
 
+/** The test's ledger arms, one per function in the order the cases name them, with each one's case count. */
+const arms = new Map<string, number>();
+for (const l of caseLines) {
+  const fn = l.match(/\("\w+",\s*"(\w+)"/)![1]!;
+  arms.set(fn, (arms.get(fn) ?? 0) + 1);
+}
+
 const diffFigure = () => {
   const f = flow(steps, 1275, 0);
+  // The steps and the chart at the width they will be drawn, and the ledger's line, written in the
+  // form a run writes it and kept unseen until then, so the run moves nothing below it.
+  hold({ fig: "proof-diff", box: ".df", drawing: ".df-flow", height: (w) => flow(steps, Math.max(280, w), 0).height });
+  hold({ fig: "proof-diff", box: ".df-run", drawing: ".df-chart", height: (w) => diffFrame(w, caseIds.length).H });
+  const fewest = Math.min(...arms.values());
   return figure({
     name: "proof-diff",
     todo: "Pick a step to read its code, then run the eight cases here",
     kind: "live",
     source: ["special", "scipy"],
-    room: [1500, 1000, 760],
     note: `Code read from [${TEST.split("/").pop()}](${blob(TEST)}) at build time; SciPy’s answers recorded with 1.17.1.`,
     body: `<div class="df">
 <svg class="df-flow" viewBox="0 0 1275 ${f.height}" role="tablist" aria-label="The five steps of the test">${f.svg}</svg>
@@ -147,7 +158,7 @@ const diffFigure = () => {
 <div class="df-run">
 <div class="df-runhead"><button type="button" class="btn go sm" data-run>${icon("play")}Run the eight cases</button><p class="df-verdict" data-verdict aria-live="polite">SciPy’s answers are recorded.</p></div>
 <svg class="df-chart" data-chart viewBox="0 0 600 ${caseIds.length * 26 + 52}" role="img" aria-label="Each case’s difference from SciPy against the tolerance, after a run"></svg>
-<p class="df-ledger num" data-ledger aria-live="polite"></p>
+<p class="df-ledger num" data-ledger data-pending aria-live="polite">${[...arms].map(([fn, n]) => `<span>${fn} <b>${n}/${n}</b></span>`).join("")}<span class="ok-text">finish(${fewest}) passes</span></p>
 ${deep(
   "The eight answers",
   `<table class="df-table"><thead><tr><th scope="col">Case</th><th scope="col">SciPy 1.17.1</th><th scope="col">FrankenSciPy</th></tr></thead><tbody>${caseIds.map((id) => `<tr data-case="${id}"><th scope="row" class="num">${id}</th><td class="num" data-s>–</td><td class="num" data-f>–</td></tr>`).join("")}</tbody></table>`,
@@ -162,13 +173,13 @@ const gauntletRows = (
   JSON.parse(readFileSync(join(import.meta.dir, "../../static/data/proof-gauntlet.json"), "utf8")) as { rows: { py: string; rs: string; dom: string }[] }
 ).rows;
 const GT_ROWS = gauntletRows.length;
-const gauntletFigure = () =>
-  figure({
+const gauntletFigure = () => {
+  hold({ fig: "proof-gauntlet", box: ".gt", drawing: ".gt-svg", height: (w) => gauntletFrame(w, GT_ROWS).H });
+  return figure({
     name: "proof-gauntlet",
     todo: "Each strip is one function on 300 inputs, coloured by distance from SciPy",
     kind: "live",
     source: ["special", "stats", "scipy"],
-    room: [1240, 900, 720],
     note: "An ulp is one step between neighbouring doubles, so 0 ulp means the same 64 bits. “15 digits” beside a strip means each of its values is within 10⁻¹⁵ of SciPy’s, relative. Times are averaged over repeated passes inside the engine, since a browser’s clock is too coarse for one.",
     body: `<div class="gt">
 <div class="gt-head"><div class="gt-sum" aria-live="polite"><div class="gt-big"><b data-sum="close">–</b><span>of <span data-sum="total">4,800</span> values within 10⁻¹⁴ of SciPy’s, relative</span></div><dl class="gt-reads"><div><dt>Within 4 ulp</dt><dd class="num" data-sum="le4">–</dd></div><div><dt>Same 64 bits</dt><dd class="num" data-sum="same">–</dd></div><div><dt>One pass</dt><dd class="num" data-sum="ms">–</dd></div></dl></div>
@@ -178,6 +189,7 @@ const gauntletFigure = () =>
 ${deep("The sixteen grids, and their Rust names", `<table class="gt-table"><thead><tr><th scope="col">SciPy</th><th scope="col">Rust</th><th scope="col">Inputs</th></tr></thead><tbody>${gauntletRows.map((r) => `<tr><th scope="row"><code>${escape(r.py)}</code></th><td><code>${escape(r.rs)}</code></td><td>${escape(r.dom)}</td></tr>`).join("")}</tbody></table>`)}
 </div>`,
   });
+};
 
 /* ---------- exact ---------- */
 interface Claim {
@@ -270,11 +282,11 @@ const claims: Claim[] = [
 const exactFigure = () => {
   const bars = claims.map((c) => c.bar);
   const l = ledger(bars, 720);
+  hold({ fig: "proof-exact", box: ".ex", drawing: ".ex-svg", height: (w) => ledger(bars, Math.max(260, w)).height });
   return figure({
     name: "proof-exact",
     todo: "One cell per case, coloured by how the test backs it",
     kind: "repo",
-    room: [1240, 760, 700],
     note: "Measured results were logged with SciPy 1.17.1; each test and commit is linked below.",
     body: `<div class="ex">
 <ul class="legend ex-key" aria-label="Cell colours"><li class="k-ok">Asserted by the test</li><li class="k-meas">Measured and logged</li><li class="ex-under">Underline: also measured</li></ul>
@@ -313,13 +325,19 @@ const choices = [...new Set([1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 2e-8, TOL, 1e-7, 2
 const baseIndex = choices.indexOf(TOL);
 
 const ratchetFigure = () => {
-  const h = histogram(decades.rows, decades.colours, 700, Math.floor(Math.log10(TOL) + 1e-12), "SCALED_BESSEL_TOL");
+  const mark = Math.floor(Math.log10(TOL) + 1e-12);
+  const h = histogram(decades.rows, decades.colours, 700, mark, "SCALED_BESSEL_TOL");
+  hold({
+    fig: "proof-ratchet",
+    box: ".rt-hist",
+    drawing: ".rt-svg",
+    height: (w) => histogram(decades.rows, decades.colours, Math.max(260, w), mark, "SCALED_BESSEL_TOL").height,
+  });
   return figure({
     name: "proof-ratchet",
     todo: "Move one tolerance and read the lint",
     kind: "example",
     source: ["repo"],
-    room: [980, 640, 470],
     note: `The baseline at this build, median ${sci(median)}. The terminal shows [tolerance_lint](${blob("crates/fsci-conformance/src/bin/tolerance_lint.rs")})’s lines for this contract.`,
     body: `<div class="rt">
 <div class="rt-hist"><p class="micro">${grouped(tolValues.length)} contracts by decade, tighter to the left</p><svg class="rt-svg" data-hist viewBox="0 0 700 ${h.height}" role="img" aria-label="Histogram of the ${grouped(tolValues.length)} tolerance contracts by decade, from 10 to the ${decades.lo} to 10 to the ${decades.hi}. The tallest bar, ${tallest[1]} contracts, is the decade from 10 to the ${tallest[0]}.">${h.svg}</svg></div>
@@ -379,11 +397,11 @@ function controlFigure() {
     },
   ];
   const l = lanes(all, 1275);
+  hold({ fig: "proof-control", box: ".ctl", drawing: ".ctl-svg", height: (w) => lanes(all, Math.max(260, w)).height });
   return figure({
     name: "proof-control",
     todo: "The same oracle test, with SciPy and without",
     kind: "repo",
-    room: [560, 300, 220],
     note: `Nightly job “G3 control: no SciPy must fail” in [ci.yml](${blob(".github/workflows/ci.yml", a + 1)}).`,
     body: `<div class="ctl">
 <svg class="ctl-svg" data-lanes viewBox="0 0 1275 ${l.height}" role="img" aria-label="With SciPy installed, ${escape(canary)} runs, SciPy answers and the test passes. In the control job without SciPy, the oracle cannot start, the test fails, and so the job passes.">${l.svg}</svg>

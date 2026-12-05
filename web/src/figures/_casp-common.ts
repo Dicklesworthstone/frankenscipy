@@ -97,6 +97,36 @@ export function hexBars(hex: string, x: number, y: number, w: number, h: number,
   return s;
 }
 
+/** The four portfolios a certificate is replayed against, in the order the replay figure draws them. */
+export const REPLAY_TILES: [key: string, title: string][] = [
+  ["honest", "Snapshot before the solve"],
+  ["bit", "One posterior bit flipped"],
+  ["outcome", "Snapshot + one LU pass"],
+  ["after", "Portfolio after the solve"],
+];
+
+/**
+ * The replay drawing's frame at the width it is shown: the certificate's bar code, then its tiles,
+ * two to a row where there is room. A row is taller only where it holds the flipped bit's tile,
+ * which shows the bit's pattern. The build reads the height from here too, to keep the room.
+ */
+export function replayFrame(clientWidth: number) {
+  const tiles = REPLAY_TILES.length;
+  const bit = REPLAY_TILES.findIndex(([k]) => k === "bit");
+  const W = Math.max(280, Math.round(clientWidth));
+  // On a narrow screen what answered moves under the heading instead of beside it.
+  const two = W < 520;
+  const off = two ? 18 : 0;
+  const cols = W >= 540 ? 2 : 1;
+  const gap = 14;
+  const tw = (W - gap * (cols - 1)) / cols;
+  const top = 86 + off;
+  const rows = Math.ceil(tiles / cols);
+  const rowH = [...Array(rows).keys()].map((row) => (bit >= row * cols && bit < row * cols + cols ? 124 : 108));
+  const rowY = rowH.map((_, row) => top + rowH.slice(0, row).reduce((a, h) => a + h + gap, 0));
+  return { W, two, off, cols, gap, tw, rowH, rowY, H: rowY.at(-1)! + rowH.at(-1)! };
+}
+
 /** How many hex digits two digests share in place. */
 export const sameDigits = (a: string, b: string) => {
   const x = a.replace(/^blake3:/, "");

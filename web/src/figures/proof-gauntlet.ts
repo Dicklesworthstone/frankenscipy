@@ -6,6 +6,7 @@
 import { recorded } from "../client/data";
 import { call, decodeAll } from "../client/engine";
 import { $, doubles, fmt, reduced, ulps } from "./lib";
+import { gauntletFrame } from "./_proof-draw";
 
 interface Row {
   fn: string;
@@ -51,13 +52,7 @@ export default async function mount(root: HTMLElement) {
   const done: (Done | null)[] = grids.map(() => null);
 
   function draw() {
-    const W = Math.max(280, Math.round(svg.parentElement!.clientWidth));
-    // On a phone each name and verdict sit on a line above a full-width strip.
-    const narrow = W < 640;
-    const L = narrow ? 0 : 168;
-    const R = narrow ? 0 : 128;
-    const rowH = narrow ? 36 : 30;
-    const stripH = narrow ? 14 : 20;
+    const { W, narrow, L, R, rowH, stripH, H } = gauntletFrame(svg.parentElement!.clientWidth, grids.length);
     const sw = W - L - R;
     let g = "";
     grids.forEach((row, i) => {
@@ -88,7 +83,7 @@ export default async function mount(root: HTMLElement) {
       }
       g += "</g>";
     });
-    svg.setAttribute("viewBox", `0 0 ${W} ${grids.length * rowH - (rowH - stripH) + (narrow ? 16 : 0)}`);
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     svg.innerHTML = g;
   }
 

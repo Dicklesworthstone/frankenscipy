@@ -71,9 +71,9 @@ const MOD_GAP = 5;
  * Lays the census out at a width: each crate is a tile, its modules side by side inside it, every
  * module a block of squares that fills column by column (compared first, so a block reads as a
  * stacked bar). Tiles flow left to right. Every tile shares one height; the height is chosen so the
- * whole map is as short as it can be at this width.
+ * whole map is as short as it can be at this width. `arrange` chooses the layout; `mosaic` draws it.
  */
-export function mosaic(s: Symbols, width: number): Mosaic {
+function arrange(s: Symbols, width: number) {
   const order = byModule(s);
   const crates = byCrate(s);
   const pitch = width < 640 ? 10 : width < 1000 ? 11 : 14;
@@ -118,6 +118,17 @@ export function mosaic(s: Symbols, width: number): Mosaic {
     if (!best || h < best.h - 1) best = { rows, lines, h };
   }
   const { rows, lines } = best!;
+  return { order, crates, pitch, sq, short, head, tileWidth, blockWidth, lineHeight, rows, lines };
+}
+
+/** The map's height at a width, without drawing it: the room the page keeps for it until it is drawn. */
+export function mosaicHeight(s: Symbols, width: number) {
+  const { lines, lineHeight, rows } = arrange(s, width);
+  return lines.length * lineHeight(rows) - 4;
+}
+
+export function mosaic(s: Symbols, width: number): Mosaic {
+  const { order, crates, pitch, sq, short, head, tileWidth, blockWidth, lineHeight, rows, lines } = arrange(s, width);
   const blocks: Block[] = [];
   let out = "";
   let y = 0;

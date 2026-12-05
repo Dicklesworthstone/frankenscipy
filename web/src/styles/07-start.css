@@ -117,7 +117,10 @@
   top: 0.45rem;
   right: 0.45rem;
 }
-.picking .ci-tick {
+/* With scripts the ticks are in place from the first paint, so the chips do not grow when the
+   picker starts. Without raising the selector's weight: a tile tick hidden on a phone stays hidden. */
+.picking .ci-tick,
+:where(.js .fig:not([data-ready])) .ci-tick {
   display: grid;
 }
 .ci-tick svg {

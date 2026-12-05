@@ -2,7 +2,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { crateList, facts, repoRoot } from "../data";
 import { blob, escape, repo } from "../layout";
-import { chapterClose, chapterOpen, copy, deep, embed, figure, icon, section, seg, toggle, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, later, section, seg, toggle, type Chapter } from "../parts";
+import { auditHeight } from "../figures/safety-audit";
+import { bitsHeight, bitsLines, bitsTexts } from "../figures/safety-bits";
+import { engineHeight } from "../figures/safety-engine";
+import { modesFrame } from "../figures/safety-modes";
 
 /* ---------- Facts read from the repository when the page is built ---------- */
 const source = (path: string) => readFileSync(join(repoRoot, path), "utf8");
@@ -114,7 +118,6 @@ const modes = () =>
       todo: "Point at a verdict; toggle check_finite",
       kind: "live",
       source: ["linalg", "runtime"],
-      room: [760, 640, 560],
       note: `[${AUDIT_TEST.split("/").pop()}](${blob(AUDIT_TEST)}) asserts that all ${facts.auditedApis} audited APIs record each error as one fail-closed event, the call’s last.`,
       body: `<div class="sfm">
 <div class="sfm-bar">${toggle("unchecked", "check_finite = false")}<p class="sfm-sum" data-sum aria-live="polite">Running fsci-linalg…</p></div>
@@ -141,7 +144,6 @@ const audit = () =>
       todo: "Flip one bit of A[0][2] and watch the fingerprints",
       kind: "live",
       source: ["linalg", "special", "fft", "runtime"],
-      room: [900, 760, 560],
       body: `<div class="sfa">
 <div class="sfa-bar"><p class="micro">A[0][2]</p>${seg(
         "cell",
@@ -161,6 +163,9 @@ const audit = () =>
   });
 
 /* ---------- bits ---------- */
+/* What the figure writes over and under its grid once the engine answers, from the recorded
+   WebAssembly run of the same battery: written here unseen so both lines keep their room. */
+const bitsSaid = bitsTexts(bitsLines(native.wasm.rows, native), native.wasm.rows, native);
 const bits = () =>
   section({
     id: "bits",
@@ -175,11 +180,10 @@ const bits = () =>
         todo: "Point at a value to compare it with the build machine’s",
         kind: "live",
         source: ["linalg", "special", "stats", "integrate", "fft", "native"],
-        room: [760, 600, 560],
         body: `<div class="sfb">
-<div class="sfb-top"><p class="sfb-head" data-head aria-live="polite">Running the battery…</p><ul class="legend sfb-legend" aria-hidden="true"><li class="k-same">same bits</li><li class="k-diff">close, not bit-equal</li></ul></div>
+<div class="sfb-top"><p class="sfb-head" data-head aria-live="polite">${later("Running the battery…", bitsSaid.head)}</p><ul class="legend sfb-legend" aria-hidden="true"><li class="k-same">same bits</li><li class="k-diff">close, not bit-equal</li></ul></div>
 <div class="sfb-plot" data-plot tabindex="0" role="group" aria-label="Every value of the battery, this tab against the build machine. Arrow keys move between values."><svg data-svg aria-hidden="true"></svg><p class="sf-tip" data-tip aria-live="polite" hidden></p></div>
-<p class="sfb-digest" data-digest hidden></p>
+${bitsSaid.digest ? `<p class="sfb-digest" data-digest>${later("", bitsSaid.digest)}</p>` : `<p class="sfb-digest" data-digest hidden></p>`}
 </div>`,
       }) +
       deep(
@@ -212,7 +216,6 @@ const engine = () =>
       todo: "Each call this page makes runs through here; the numbers are your browser’s",
       kind: "live",
       source: ["runtime"],
-      room: [900, 560, 460],
       body: `<div class="sfe">
 <div class="sfe-plot" data-plot><svg data-svg role="img" aria-label="A figure on this page sends one JSON request through the WASI shim to fsci-web.wasm, which holds ten FrankenSciPy crates, and reads one JSON reply"></svg></div>
 <dl class="sfe-strip num">${cell("size", "Delivered", "The engine’s size on the wire, from the browser’s Resource Timing entry")}${cell("decoded", "Unpacked", "WebAssembly bytes after decompression, from Resource Timing")}${cell("load", "Compiled", "From the first fetch to a compiled module, once per page")}${cell("calls", "Calls", "Engine calls this page has made so far")}${cell("ms", "Inside the engine", "Each call timed from the program’s start to its exit, summed")}${cell("commit", "Built from", "The commit and target the engine reports")}</dl>
@@ -226,4 +229,17 @@ const engine = () =>
     }),
   });
 
-export const renderSafety = () => chapterOpen(safety) + modes() + audit() + bits() + engine() + chapterClose;
+/** The events the audit figure's first solve logs, and the crates the engine reports (it draws ten at most). */
+const AUDIT_EVENTS = 4;
+const ENGINE_CRATES = 10;
+
+export const renderSafety = () => {
+  // Each drawing keeps the height its figure draws it at: the verdict grid has a row per input and
+  // the told row, the battery's grid a row per recorded WebAssembly row.
+  const battery = [...wasmRows.values()].map((r): [string, number] => [r.id, r.values.length]);
+  hold({ fig: "safety-modes", box: ".sfm-plot", drawing: "svg", height: (w) => modesFrame(w, CASES.length + 1).H });
+  hold({ fig: "safety-audit", box: ".sfa-plot", drawing: "svg", height: (w) => auditHeight(w, AUDIT_EVENTS) });
+  hold({ fig: "safety-bits", box: ".sfb-plot", drawing: "svg", height: (w) => bitsHeight(w, battery) });
+  hold({ fig: "safety-engine", box: ".sfe-plot", drawing: "svg", height: (w) => engineHeight(w, ENGINE_CRATES) });
+  return chapterOpen(safety) + modes() + audit() + bits() + engine() + chapterClose;
+};

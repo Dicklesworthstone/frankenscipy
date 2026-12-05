@@ -472,6 +472,10 @@
   font-size: 0.8rem;
   color: var(--muted);
 }
+/* With scripts it keeps the room of the line the figure will write; without them nothing writes it. */
+html:not(.js) .sfb-digest:has(> .later) {
+  display: none;
+}
 .sfb-digest code {
   font-size: 0.78rem;
   color: #fff;

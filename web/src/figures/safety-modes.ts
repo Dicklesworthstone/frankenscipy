@@ -44,6 +44,19 @@ interface Hit {
 }
 
 const MODES = ["Strict", "Hardened"] as const;
+
+/**
+ * The verdict grid's frame at the width it is shown, for `rows` inputs: on a phone each input's
+ * name sits above its two verdicts. The build reads the height from here too, to keep the room.
+ */
+export function modesFrame(clientWidth: number, rows: number) {
+  const W = Math.max(280, Math.round(clientWidth));
+  const wide = W >= 560;
+  const HEAD = wide ? 46 : 30;
+  const ROW = wide ? 60 : 92;
+  return { W, wide, HEAD, ROW, H: HEAD + ROW * rows + 2 };
+}
+
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 function verdict(o: Outcome): Verdict {
@@ -128,15 +141,11 @@ export default async function mount(root: HTMLElement) {
 
   function draw() {
     if (!grid.length) return;
-    const W = Math.max(280, Math.round(plot.clientWidth));
+    const { W, wide, HEAD, ROW, H } = modesFrame(plot.clientWidth, labels.length);
     width = W;
-    const wide = W >= 560;
     const S = wide ? 34 : 26;
-    const HEAD = wide ? 46 : 30;
-    const ROW = wide ? 60 : 92;
     const ci = wide ? clamp(Math.round(W * 0.36), 190, 300) : 0;
     const colW = (W - ci) / 2;
-    const H = HEAD + ROW * labels.length + 2;
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     svg.setAttribute("width", String(W));
     svg.setAttribute("height", String(H));

@@ -68,6 +68,28 @@ function jsonLine(event: unknown) {
   });
 }
 
+/**
+ * The height draw() gives the drawing at the width it is shown, for a ledger of `events` events:
+ * the system and its bits, the two fingerprints beside them or below on a phone, then the ledger,
+ * beside the fingerprints from 1000px and below them under that. The build keeps this height for
+ * the drawing until it is drawn.
+ */
+export function auditHeight(clientWidth: number, events: number) {
+  const W = Math.max(280, Math.round(clientWidth));
+  const layout = W >= 1000 ? "wide" : W >= 640 ? "mid" : "narrow";
+  const aBottom = 34 + 3 * 30 + 30 + 54;
+  const [c, gy] =
+    layout === "wide"
+      ? [clamp(Math.floor((W - 300 - 74 - 30 - 36 - 350) / 16), 18, 30), 34]
+      : layout === "mid"
+        ? [clamp(Math.floor((W - 300 - 60 - 24) / 16), 14, 28), 34]
+        : [clamp(Math.floor((W - 18) / 16), 12, 26), aBottom + 50];
+  const gBottom = gy + 8 * c;
+  const ey = layout === "wide" ? 34 : Math.max(aBottom, gBottom + 34) + 40;
+  const RH = layout === "narrow" ? 54 : 58;
+  return Math.max(gBottom + 34, ey + events * RH, aBottom) + 4;
+}
+
 export default async function mount(root: HTMLElement) {
   const plot = $(root, "[data-plot]");
   const svg = $<SVGSVGElement>(root, "[data-svg]");

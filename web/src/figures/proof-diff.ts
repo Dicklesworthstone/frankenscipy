@@ -6,7 +6,7 @@
 import { recorded } from "../client/data";
 import { call, decode } from "../client/engine";
 import { $, $$, embedded, exact, reduced, sci } from "./lib";
-import { flow, type Step } from "./_proof-draw";
+import { diffFrame, flow, type Step } from "./_proof-draw";
 
 interface Case {
   case_id: string;
@@ -79,13 +79,7 @@ export default async function mount(root: HTMLElement) {
 
   /* ---------- The eight cases, against the tolerance ---------- */
   function drawChart(lit = results.length) {
-    const W = Math.max(280, Math.round(chart.parentElement!.clientWidth));
-    const narrow = W < 460;
-    const L = narrow ? 8 : 122;
-    const R = narrow ? 8 : 16;
-    const top = narrow ? 34 : 28;
-    const rowH = narrow ? 40 : 26;
-    const H = top + cases.length * rowH + 30;
+    const { W, narrow, L, R, top, rowH, H } = diffFrame(chart.parentElement!.clientWidth, cases.length);
     const x = (v: number) => L + ((W - L - R) * (Math.min(HI, Math.max(LO, Math.log10(v))) - LO)) / (HI - LO);
     const xt = x(tol);
     let g = `<rect class="df-fail" x="${xt}" y="${top - 8}" width="${W - R - xt}" height="${cases.length * rowH + 6}"/>`;
@@ -126,7 +120,8 @@ export default async function mount(root: HTMLElement) {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, reduced ? 0 : ms));
   async function run() {
     runButton.disabled = true;
-    ledger.textContent = "";
+    // The ledger keeps its line, unseen, while the cases run, so nothing below it moves when it is written.
+    ledger.dataset.pending = "";
     results = [];
     drawChart();
     show(2);
@@ -179,6 +174,7 @@ export default async function mount(root: HTMLElement) {
     ledger.innerHTML =
       [...arms.entries()].map(([name, a]) => `<span>${name} <b>${a.compared}/${a.cases}</b></span>`).join("") +
       `<span class="${ok ? "ok-text" : "no-text"}">finish(${min}) ${ok ? "passes" : "fails"}</span>`;
+    delete ledger.dataset.pending;
     verdict.innerHTML = ok
       ? `<b class="ok-text">${passed} of ${rec.cases.length} pass.</b> Largest difference ${sci(worst)} of the scale.`
       : `<b class="no-text">${rec.cases.length - passed} case(s) failed.</b> The test would report this.`;

@@ -65,6 +65,29 @@ export function flow(steps: Step[], width: number, on: number) {
   return { svg: g, height };
 }
 
+/* ---------- The run's chart: a track per case ---------- */
+/**
+ * The chart's frame at the width it is shown, read from its box: on a phone each case's name sits
+ * above its track. The build reads the height from here too, to keep the chart's room before it runs.
+ */
+export function diffFrame(clientWidth: number, cases: number) {
+  const W = Math.max(280, Math.round(clientWidth));
+  const narrow = W < 460;
+  const top = narrow ? 34 : 28;
+  const rowH = narrow ? 40 : 26;
+  return { W, narrow, L: narrow ? 8 : 122, R: narrow ? 8 : 16, top, rowH, H: top + cases * rowH + 30 };
+}
+
+/* ---------- The battery: a strip per function ---------- */
+/** The battery's frame at the width it is shown: on a phone each name and verdict sit on a line above a full-width strip. */
+export function gauntletFrame(clientWidth: number, rows: number) {
+  const W = Math.max(280, Math.round(clientWidth));
+  const narrow = W < 640;
+  const rowH = narrow ? 36 : 30;
+  const stripH = narrow ? 14 : 20;
+  return { W, narrow, L: narrow ? 0 : 168, R: narrow ? 0 : 128, rowH, stripH, H: rows * rowH - (rowH - stripH) + (narrow ? 16 : 0) };
+}
+
 /* ---------- The ledger of exact matches ---------- */
 export interface Claim {
   title: string;

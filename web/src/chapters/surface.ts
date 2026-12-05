@@ -2,9 +2,9 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { census, grouped } from "../data";
 import { tile, type TileSpec } from "../figures/_surface-rosetta";
-import { byCrate, mosaic, type Symbols } from "../figures/_surface-symbols";
+import { byCrate, mosaic, mosaicHeight, type Symbols } from "../figures/_surface-symbols";
 import { blob, escape } from "../layout";
-import { chapterClose, chapterOpen, copy, deep, embed, figure, section, spell, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, deep, embed, figure, hold, section, spell, type Chapter } from "../parts";
 
 /* ---------- Recorded data, read at build time ---------- */
 const dataDir = resolve(import.meta.dir, "../../static/data");
@@ -58,8 +58,10 @@ function mapFigure() {
     .map((k) => `<li><button type="button" class="${k}" data-st="${k}" aria-pressed="false" disabled><i aria-hidden="true"></i><b class="num">${grouped(counts[k])}</b><span>${KEY[k]}</span></button></li>`)
     .join("");
   const chips = ["solve_ivp", "minimize", "ttest_ind", "hyp2f1", "KDTree", "linprog"];
-  // Drawn here at the desktop width; the script draws it again at the width it is shown.
+  // Drawn here at the desktop width; the script draws it again at the width it is shown, and until
+  // then the map keeps the height it will have there.
   const m = mosaic(symbols, 1275);
+  hold({ fig: "surface-map", box: ".cv-chart", drawing: ".cv-svg", height: (w) => mosaicHeight(symbols, Math.max(280, w)) });
   const drift =
     t.compared !== census.committedCompared
       ? ` The committed census file counts ${grouped(census.committedCompared)} compared; tests that landed after it was regenerated bring this tree to ${grouped(t.compared)}, the number used here.`
@@ -69,7 +71,6 @@ function mapFigure() {
     todo: "Search a name, or point at a square",
     kind: "repo",
     source: ["census", "scipy"],
-    room: [1560, 960, 760],
     note: `One square per name in SciPy ${census.scipy}’s \`__all__\`, at commit ${symbols.commit}. Each tile is an fsci crate, with its compared count; squares fill from the left, compared first.`,
     body: `<div class="cvmap">
 <div class="cv-find" id="lookup"><label class="lk-field"><span class="sr">Find a SciPy function or class</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg><input type="search" data-q placeholder="solve_ivp, welch, ttest_ind…" autocomplete="off" spellcheck="false" enterkeyhint="search" disabled></label>
@@ -222,12 +223,27 @@ function rosettaFigure() {
   });
   const values = specs.reduce((n, s) => n + s.outs.reduce((k, o) => k + o.n, 0), 0);
   const tall = Math.max(...specs.map((s) => tile(s, 300, null).height));
+  // The script draws each tile as tall as the tallest in its row of the board, at the tiles' width:
+  // four to a row from 1100px, two below. Each tile keeps that height until then.
+  for (const [cols, media] of [
+    [4, "(min-width: 1100px)"],
+    [2, "(max-width: 1099px)"],
+  ] as const)
+    examples.forEach((e, i) => {
+      const row = specs.slice(i - (i % cols), i - (i % cols) + cols);
+      hold({
+        fig: "surface-rosetta",
+        box: `#ro-tab-${e.id}`,
+        drawing: ".ro-svg",
+        media,
+        height: (w) => Math.max(...row.map((s) => tile(s, Math.max(140, w), null).height)),
+      });
+    });
   return figure({
     name: "surface-rosetta",
     todo: "A square per returned value. Pick a call to see both programs",
     kind: "live",
     source: ["scipy"],
-    room: [1100, 820, 640],
     note: `SciPy ${census.scipy} and NumPy ${census.numpy} recorded the inputs and answers. Fifteen digits means the largest difference is under 10⁻¹⁵ of the output’s largest value.`,
     body: `<div class="ro">
 <ul class="legend ro-key" aria-label="Square colours"><li class="k-u0">Same bits as SciPy</li><li class="k-u4">14 digits or more</li><li class="k-u256">Within the test’s tolerance</li><li class="k-umore" hidden>Further apart</li></ul>

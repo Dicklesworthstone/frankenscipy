@@ -14,7 +14,7 @@ import { brotliCompressSync } from "node:zlib";
 import { facts } from "./data";
 import { chapters, home, homeNav, only } from "./home";
 import { origin, shell, type Shell } from "./layout";
-import { icon } from "./parts";
+import { heldRules, icon } from "./parts";
 
 const root = resolve(import.meta.dir, "..");
 const out = resolve(root, process.env.OUT_DIR ?? "out");
@@ -52,7 +52,10 @@ for (const file of existsSync(dataDir) ? readdirSync(dataDir).filter((f) => f.en
 }
 
 /* ---------- Styles ---------- */
-// The shared components, then one file per chapter, so that chapters can be written independently.
+// The page is rendered first, since its figures say how much room their drawings need (`hold`).
+const body = home();
+// The shared components, then one file per chapter, so that chapters can be written independently,
+// then the room the figures hold for their drawings.
 const styles = join(root, "src/styles");
 const css = [
   readFileSync(join(root, "static/home.css"), "utf8"),
@@ -60,6 +63,7 @@ const css = [
     .filter((f) => f.endsWith(".css"))
     .sort()
     .map((f) => `/* ---------- ${f} ---------- */\n` + readFileSync(join(styles, f), "utf8")),
+  `/* ---------- Room held for drawings (parts.ts hold) ---------- */\n${heldRules()}`,
 ].join("\n");
 const homeCss = `/home.${hash(css)}.css`;
 emit(homeCss, css);
@@ -131,7 +135,6 @@ const footer: Shell["footer"] = {
 const page = (o: Omit<Shell, "version" | "release">) =>
   emit(`${o.path}index.html`, shell({ ...o, version: asset, release: facts.version, footer }));
 const plain = (s: string) => s.replace(/\*|`/g, "").replace(/\[(.+?)\]\(.+?\)/g, "$1");
-const body = home();
 const homeAlt =
   "Twenty Bessel functions drawn as stacked ridges in the viridis colors, beside the headline: SciPy’s math, without the Python.";
 page({ path: "/", share: share("home", homeAlt), title: "FrankenSciPy · SciPy’s math, without the Python", body, nav: homeNav, head });

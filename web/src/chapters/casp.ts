@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { grouped, repoRoot } from "../data";
-import { ACTION, ACTIONS } from "../figures/_casp-common";
+import { ACTION, ACTIONS, replayFrame } from "../figures/_casp-common";
 import { blob, escape } from "../layout";
-import { chapterClose, chapterOpen, deep, embed, figure, range, section, seg, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, deep, embed, figure, hold, range, section, seg, type Chapter } from "../parts";
 
 /* ---------- Facts read from the repository when the page is built ---------- */
 
@@ -151,6 +151,13 @@ const decide = () =>
     }),
   });
 
+/**
+ * The heights casp-landscape.ts and casp-learn.ts draw their charts at, whatever the width
+ * (POST_BOT + 48 and BOT + 40 there): the charts keep them until they are drawn.
+ */
+const LANDSCAPE_H = 382;
+const LEARN_H = 276;
+
 const landscape = () =>
   section({
     id: "landscape",
@@ -165,7 +172,6 @@ const landscape = () =>
         todo: "Pick a structure, then move along rcond",
         kind: "live",
         source: ["runtime"],
-        room: [492, 489, 511],
         body: `<div class="cl"><div class="cl-bar">${seg(
           "structure",
           "Structure",
@@ -176,7 +182,7 @@ const landscape = () =>
             ["diagonal", "Diagonal"],
           ],
           "diagonal",
-        )}</div><div class="cl-plot"><svg class="chart cl-chart" viewBox="0 0 960 382" role="img" aria-label="Expected loss of each solver action against log10 rcond, with the action picked and the condition-state posterior beneath"></svg></div><p class="cd-sr" data-read aria-live="polite"></p></div>`,
+        )}</div><div class="cl-plot"><svg class="chart cl-chart" viewBox="0 0 960 ${LANDSCAPE_H}" role="img" aria-label="Expected loss of each solver action against log10 rcond, with the action picked and the condition-state posterior beneath"></svg></div><p class="cd-sr" data-read aria-live="polite"></p></div>`,
       }) +
       deep(
         "How the loss table was measured",
@@ -196,9 +202,8 @@ const learn = () =>
       todo: "Record outcomes and watch the ranking move",
       kind: "live",
       source: ["runtime"],
-      room: [421, 375, 396],
       note: "Each click replays every outcome into a fresh portfolio (Beta prior, four trials). In Hardened mode the top-ranked action runs first; Strict mode keeps SciPy’s LU first, to match SciPy, and follows this ranking after it.",
-      body: `<div class="lr"><div class="lr-bar"><button type="button" class="btn sm lr-miss" data-ev="inaccurate"><i aria-hidden="true">✕</i>LU missed</button><button type="button" class="btn sm lr-pass" data-ev="ok"><i aria-hidden="true">✓</i>LU passed</button><button type="button" class="btn sm" data-play aria-label="Play two misses, then four passes">Play <span class="lr-seq" aria-hidden="true"><i class="no">✕</i><i class="no">✕</i><i>✓</i><i>✓</i><i>✓</i><i>✓</i></span></button><button type="button" class="btn sm ghost" data-reset>Start over</button></div><div class="lr-plot"><svg class="chart lr-chart" viewBox="0 0 640 276" role="img" aria-label="Expected loss of LU and QR after each recorded outcome"></svg></div><p class="cd-sr" data-story aria-live="polite"></p></div>`,
+      body: `<div class="lr"><div class="lr-bar"><button type="button" class="btn sm lr-miss" data-ev="inaccurate"><i aria-hidden="true">✕</i>LU missed</button><button type="button" class="btn sm lr-pass" data-ev="ok"><i aria-hidden="true">✓</i>LU passed</button><button type="button" class="btn sm" data-play aria-label="Play two misses, then four passes">Play <span class="lr-seq" aria-hidden="true"><i class="no">✕</i><i class="no">✕</i><i>✓</i><i>✓</i><i>✓</i><i>✓</i></span></button><button type="button" class="btn sm ghost" data-reset>Start over</button></div><div class="lr-plot"><svg class="chart lr-chart" viewBox="0 0 640 ${LEARN_H}" role="img" aria-label="Expected loss of LU and QR after each recorded outcome"></svg></div><p class="cd-sr" data-story aria-live="polite"></p></div>`,
     }),
   });
 
@@ -215,7 +220,6 @@ const replay = () =>
       todo: "Pick a matrix to replay its certificate",
       kind: "live",
       source: ["linalg", "runtime"],
-      room: [768, 503, 525],
       body: `<div class="rp"><div class="rp-bar">${seg(
         "matrix",
         "Matrix",
@@ -229,4 +233,11 @@ const replay = () =>
     }),
   });
 
-export const renderCasp = () => chapterOpen(casp) + anatomy() + decide() + landscape() + learn() + replay() + chapterClose;
+export const renderCasp = () => {
+  // The anatomy and the decision draw what the engine answers, so their figures keep a fixed room
+  // instead; these three draw at heights known here.
+  hold({ fig: "casp-landscape", box: ".cl-plot", drawing: ".cl-chart", height: () => LANDSCAPE_H });
+  hold({ fig: "casp-learn", box: ".lr-plot", drawing: ".lr-chart", height: () => LEARN_H });
+  hold({ fig: "casp-replay", box: ".rp-stage", drawing: ".rp-svg", height: (w) => replayFrame(w).H });
+  return chapterOpen(casp) + anatomy() + decide() + landscape() + learn() + replay() + chapterClose;
+};

@@ -105,7 +105,9 @@
     align-items: start;
   }
 }
-.stepped .df-panel:not(.on) {
+/* With scripts the steps show one at a time from the first paint, as the figure will show them. */
+.stepped .df-panel:not(.on),
+.js .fig:not([data-ready]) .df-panel:not(.on) {
   display: none;
 }
 .df-panel + .df-panel {
@@ -216,6 +218,13 @@
   font-weight: 600;
 }
 .df-ledger:empty {
+  display: none;
+}
+/* Until a run writes it, the ledger keeps its line unseen; without scripts no run comes. */
+.df-ledger[data-pending] {
+  visibility: hidden;
+}
+html:not(.js) .df-ledger[data-pending] {
   display: none;
 }
 .df-table,

@@ -6,7 +6,7 @@
  */
 import { call, decode } from "../client/engine";
 import { $, failed, reduced, seg } from "./lib";
-import { ACTION, esc, hexBars, power, sameDigits, type Action } from "./_casp-common";
+import { ACTION, esc, hexBars, power, REPLAY_TILES, replayFrame, sameDigits, type Action } from "./_casp-common";
 
 const MATRICES: Record<string, { family: string; n: number; kappa?: number }> = {
   hilbert: { family: "hilbert", n: 8 },
@@ -50,21 +50,14 @@ export default async function mount(root: HTMLElement) {
     svg.classList.remove("run");
     draw();
     const r = reply.reports as Record<string, Report>;
-    words.innerHTML = TILES.map(([k, title]) => `<li><b>${title}</b> <code>${esc(r[k]!.reason || "replayed")}</code></li>`).join("");
+    words.innerHTML = REPLAY_TILES.map(([k, title]) => `<li><b>${title}</b> <code>${esc(r[k]!.reason || "replayed")}</code></li>`).join("");
     if (reduced || visible) requestAnimationFrame(() => requestAnimationFrame(() => svg.classList.add("run")));
   }
-
-  const TILES: [key: string, title: string][] = [
-    ["honest", "Snapshot before the solve"],
-    ["bit", "One posterior bit flipped"],
-    ["outcome", "Snapshot + one LU pass"],
-    ["after", "Portfolio after the solve"],
-  ];
 
   function draw() {
     if (!current || !svg.isConnected) return;
     const reply = current;
-    const W = Math.max(280, Math.round(stage.clientWidth));
+    const { W, two, off, cols, gap, tw, rowH, rowY, H } = replayFrame(stage.clientWidth);
     const c = reply.certificate;
     const action = c.action as Action;
     const digest = (c.decision.state_digest as string).replace("blake3:", "");
@@ -78,23 +71,12 @@ export default async function mount(root: HTMLElement) {
     };
 
     // The certificate: its digest as the reference bar code.
-    // On a narrow screen what answered moves under the heading instead of beside it.
-    const two = W < 520;
-    const off = two ? 18 : 0;
     let g = `<text class="rp-k" x="0" y="13">Certificate’s state_digest</text><text class="rp-meta" x="${two ? 0 : W}" y="${13 + off}"${two ? "" : ' text-anchor="end"'}>answered by <tspan style="fill:${ACTION[action].colour}">${ACTION[action].short}</tspan>, rcond ${power(decode(c.rcond_estimate), 2)}</text>`;
     g += hexBars(digest, 0, 22 + off, W, 30);
     g += `<text class="rp-hex" x="0" y="${70 + off}">${digest.slice(0, W < 420 ? 20 : 32)}…</text>`;
 
-    // The four replays, two to a row where there is room.
-    const cols = W >= 540 ? 2 : 1;
-    const gap = 14;
-    const tw = (W - gap * (cols - 1)) / cols;
-    const top = 86 + off;
-    // A row is taller only where it holds the flipped bit's pattern.
-    const rows = Math.ceil(TILES.length / cols);
-    const rowH = [...Array(rows).keys()].map((row) => (TILES.slice(row * cols, row * cols + cols).some(([k]) => k === "bit") ? 124 : 108));
-    const rowY = rowH.map((_, row) => top + rowH.slice(0, row).reduce((a, h) => a + h + gap, 0));
-    TILES.forEach(([key, title], i) => {
+    // The four replays, two to a row where there is room (replayFrame).
+    REPLAY_TILES.forEach(([key, title], i) => {
       const tx = (i % cols) * (tw + gap);
       const ty = rowY[Math.floor(i / cols)]!;
       const th = rowH[Math.floor(i / cols)]!;
@@ -117,14 +99,13 @@ export default async function mount(root: HTMLElement) {
       }
       g += `<g class="rp-t" style="--d:${(i * 0.16).toFixed(2)}s">${t}</g>`;
     });
-    const H = rowY.at(-1)! + rowH.at(-1)!;
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     svg.setAttribute("width", String(W));
     svg.setAttribute("height", String(H));
     svg.innerHTML = g;
     svg.setAttribute(
       "aria-label",
-      `The certificate, answered by ${ACTION[action].short}, replayed against four portfolios. ${TILES.map(([k, title]) => `${title}: ${r[k]!.replayed ? "replayed" : "refused"}`).join("; ")}.`,
+      `The certificate, answered by ${ACTION[action].short}, replayed against four portfolios. ${REPLAY_TILES.map(([k, title]) => `${title}: ${r[k]!.replayed ? "replayed" : "refused"}`).join("; ")}.`,
     );
   }
 

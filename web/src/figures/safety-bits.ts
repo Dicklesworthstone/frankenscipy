@@ -48,20 +48,33 @@ const NAMES: Record<string, string[]> = {
 /** Where a row's cells break into groups: after these indices. */
 const BREAKS: Record<string, number[]> = { casp: [5, 6, 10, 16], ppf: [6] };
 
-export default async function mount(root: HTMLElement) {
-  const head = $(root, "[data-head]");
-  const plot = $(root, "[data-plot]");
-  const svg = $<SVGSVGElement>(root, "[data-svg]");
-  const tip = $(root, "[data-tip]");
-  const digest = $(root, "[data-digest]");
-  const legendDiff = $(root, ".sfb-legend .k-diff");
-  const [native, reply] = await Promise.all([recorded<Native>("safety-native"), call("safety.bits")]);
-  if (!reply.ok) {
-    failed(plot, reply.error);
-    head.textContent = "";
-    return;
-  }
-  const lines: Line[] = (reply.rows as Row[]).map((r) => {
+/** The grid's frame at the width it is shown: the cells' pitch and size, and a label column on a wide screen. */
+export function bitsFrame(clientWidth: number) {
+  const W = Math.max(280, Math.round(clientWidth));
+  const wide = W >= 700;
+  const LW = wide ? clamp(Math.round(W * 0.2), 190, 250) : 0;
+  const VW = wide ? 170 : 0;
+  // rfft's 33 bins run as two lines, real over imaginary; on a phone its 66 values wrap at 22.
+  const cols = wide ? 33 : 22;
+  const c = wide ? clamp(Math.floor((W - LW - VW - 20) / (cols + 1)), 10, 24) : clamp(Math.floor(W / cols), 7, 16);
+  const s = c - Math.max(2, Math.round(c * 0.2));
+  return { W, wide, LW, cols, c, s };
+}
+/** One row of `n` values in that frame: its values per line, its grid's height and the row's. */
+export function bitsRow(f: ReturnType<typeof bitsFrame>, id: string, n: number) {
+  const perLine = id === "rfft" ? f.cols : n;
+  const gridH = Math.ceil(n / perLine) * f.c;
+  return { perLine, gridH, RH: f.wide ? Math.max(38, gridH + 14) : 24 + gridH + 12 };
+}
+/** The grid's height for rows of these sizes, as draw() lays them out: the build keeps it until then. */
+export function bitsHeight(clientWidth: number, rows: [id: string, n: number][]) {
+  const f = bitsFrame(clientWidth);
+  return rows.reduce((y, [id, n]) => y + bitsRow(f, id, n).RH, f.wide ? 4 : 0) + 2;
+}
+
+/** Each row of this tab's battery beside the build machine's: which values carry the same bits, and how far apart the rest are. */
+export function bitsLines(rows: Row[], native: Native): Line[] {
+  return rows.map((r) => {
     const there = native.rows.find((n) => n.id === r.id);
     const here = r.values.map(decode);
     const ref = (there?.values ?? []).map(decode);
@@ -88,26 +101,58 @@ export default async function mount(root: HTMLElement) {
       matched: differ === 0 && here.length === ref.length && (!r.digest || r.digest === there?.digest),
     };
   });
+}
+
+/**
+ * What the figure says about the battery: the line over the grid, the legend's words for a value
+ * that differs, and the portfolio digest's line where both builds report one, as HTML. The build
+ * writes the line and the digest unseen from the recorded WebAssembly run, so they keep their room.
+ */
+export function bitsTexts(lines: Line[], rows: Row[], native: Native) {
   const values = lines.reduce((n, l) => n + l.here.length, 0);
   const sameN = lines.reduce((n, l) => n + l.here.length - l.differ, 0);
   const where = esc(native.engine.target.replace("arm64-darwin", "arm64 macOS"));
   // The solves are the rows that carry a portfolio digest: the decision path.
-  const solves = lines.filter((l) => (reply.rows as Row[]).find((r) => r.id === l.id)?.digest);
+  const solves = lines.filter((l) => rows.find((r) => r.id === l.id)?.digest);
   const decided = solves.length > 0 && solves.every((l) => l.matched);
   const widest = Math.max(0, ...lines.map((l) => l.gap));
-  head.innerHTML = `${decided ? `<b>Every solve and decision identical</b> here and on ${where} · ` : ""}<b>${fmt(sameN)} of ${fmt(values)}</b> values bit for bit${sameN < values ? `, the rest within ${sci(widest, 1)}` : ""}`;
-  legendDiff.textContent = sameN < values ? `within ${sci(widest, 1)}` : "different bits";
+  const casp = rows.find((r) => r.id === "casp");
+  const nativeCasp = native.rows.find((n) => n.id === "casp");
+  const ok = casp?.digest === nativeCasp?.digest;
+  return {
+    head: `${decided ? `<b>Every solve and decision identical</b> here and on ${where} · ` : ""}<b>${fmt(sameN)} of ${fmt(values)}</b> values bit for bit${sameN < values ? `, the rest within ${sci(widest, 1)}` : ""}`,
+    legend: sameN < values ? `within ${sci(widest, 1)}` : "different bits",
+    digest:
+      casp?.digest && nativeCasp?.digest
+        ? `<span>Portfolio state digest after the 6×6 solve</span><code title="${esc(casp.digest)}">${esc(casp.digest.slice(0, 19))}…${esc(casp.digest.slice(-6))}</code><b class="${ok ? "ok-text" : "warn-text"}">${ok ? "the same in both builds" : `build machine: ${esc(nativeCasp.digest.slice(0, 19))}…`}</b>`
+        : null,
+  };
+}
+
+export default async function mount(root: HTMLElement) {
+  const head = $(root, "[data-head]");
+  const plot = $(root, "[data-plot]");
+  const svg = $<SVGSVGElement>(root, "[data-svg]");
+  const tip = $(root, "[data-tip]");
+  const digest = $(root, "[data-digest]");
+  const legendDiff = $(root, ".sfb-legend .k-diff");
+  const [native, reply] = await Promise.all([recorded<Native>("safety-native"), call("safety.bits")]);
+  if (!reply.ok) {
+    failed(plot, reply.error);
+    head.textContent = "";
+    return;
+  }
+  const lines = bitsLines(reply.rows as Row[], native);
+  const said = bitsTexts(lines, reply.rows as Row[], native);
+  head.innerHTML = said.head;
+  legendDiff.textContent = said.legend;
   plot.setAttribute(
     "aria-label",
     `Every value of the battery, this tab against the build machine. ${lines.map((l) => `${l.name}: ${l.here.length - l.differ} of ${l.here.length} with the same bits.`).join(" ")} Arrow keys move between values.`,
   );
-
-  const casp = reply.rows.find((r: Row) => r.id === "casp") as Row | undefined;
-  const nativeCasp = native.rows.find((n) => n.id === "casp");
-  if (casp?.digest && nativeCasp?.digest) {
-    const ok = casp.digest === nativeCasp.digest;
+  if (said.digest) {
     digest.hidden = false;
-    digest.innerHTML = `<span>Portfolio state digest after the 6×6 solve</span><code title="${esc(casp.digest)}">${esc(casp.digest.slice(0, 19))}…${esc(casp.digest.slice(-6))}</code><b class="${ok ? "ok-text" : "warn-text"}">${ok ? "the same in both builds" : `build machine: ${esc(nativeCasp.digest.slice(0, 19))}…`}</b>`;
+    digest.innerHTML = said.digest;
   }
 
   /* ---------- The grid ---------- */
@@ -116,23 +161,14 @@ export default async function mount(root: HTMLElement) {
   let width = 0;
 
   function draw() {
-    const W = Math.max(280, Math.round(plot.clientWidth));
+    const f = bitsFrame(plot.clientWidth);
+    const { W, wide, LW, c, s } = f;
     width = W;
-    const wide = W >= 700;
-    const LW = wide ? clamp(Math.round(W * 0.2), 190, 250) : 0;
-    const VW = wide ? 170 : 0;
-    // rfft's 33 bins run as two lines, real over imaginary; on a phone its 66 values wrap at 22.
-    const cols = wide ? 33 : 22;
-    const c = wide ? clamp(Math.floor((W - LW - VW - 20) / (cols + 1)), 10, 24) : clamp(Math.floor(W / cols), 7, 16);
-    const s = c - Math.max(2, Math.round(c * 0.2));
     let y = wide ? 4 : 0;
     let g = "";
     cells = [];
     lines.forEach((l, r) => {
-      const perLine = l.id === "rfft" ? cols : l.here.length;
-      const nLines = Math.ceil(l.here.length / perLine);
-      const gridH = nLines * c;
-      const RH = wide ? Math.max(38, gridH + 14) : 24 + gridH + 12;
+      const { perLine, gridH, RH } = bitsRow(f, l.id, l.here.length);
       const top = y;
       g += `<line class="rule" x1="0" x2="${W}" y1="${top}" y2="${top}"/>`;
       if (wide) {

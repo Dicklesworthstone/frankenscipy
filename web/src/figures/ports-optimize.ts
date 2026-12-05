@@ -32,6 +32,66 @@ const vy = (y: number) => ((DOMAIN.y1 - y) / (DOMAIN.y1 - DOMAIN.y0)) * V;
 const pair = (p: number[]) => `(${sig(p[0]!, 3)}, ${sig(p[1]!, 3)})`;
 const pts = (path: number[][]) => path.map((p) => `${vx(p[0]!).toFixed(2)},${vy(p[1]!).toFixed(2)}`).join(" ");
 
+/** A run as the engine replies with it, or as the native recording holds it, with its numbers decoded. */
+export const liveOf = (reply: any) => ({
+  ...reply,
+  x: Array.from(floats(reply.x)),
+  fun: Number(reply.fun),
+  path: (reply.path as unknown[][]).map((p) => Array.from(floats(p))),
+  evals: ((reply.evals ?? []) as unknown[][]).map((p) => Array.from(floats(p))),
+}) as Result & { evals: number[][]; evals_total: number };
+type Live = ReturnType<typeof liveOf>;
+
+/**
+ * The read-outs and the solver's message for a run started at `start`, with SciPy's numbers beside
+ * them when it started where SciPy's recorded run did. The build writes them for the first run,
+ * unseen, so the side panel keeps their room.
+ */
+export function optimizeReads(live: Live, scipy: Result | undefined, start: number[]) {
+  return {
+    x0: pair(start),
+    nit: n(live.nit) + (scipy && scipy.nit >= 0 ? versus(live.nit === scipy.nit, n(scipy.nit)) : ""),
+    nfev: n(live.nfev) + (scipy ? versus(live.nfev === scipy.nfev, n(scipy.nfev)) : ""),
+    x: `(${sig(live.x[0]!, 6)}, ${sig(live.x[1]!, 6)})`,
+    fun: sci(live.fun, 3),
+    msg: `<span>“${escape(live.message)}”</span>`,
+  };
+}
+
+/**
+ * What the run shares with SciPy's, as chips that each state one agreement. The paths are what
+ * each library passed to `callback`, x0 first; a comparison that does not hold is left to the
+ * read-outs, which put SciPy's numbers beside this tab's. Away from SciPy's start there is only
+ * the run's own outcome. `nativePath` is the same method's path from the native build.
+ */
+export function optimizeVerdicts(live: Live, scipy: Result | undefined, nativePath: unknown[][], ms: number) {
+  const v: Verdict[] = [];
+  if (!scipy) v.push({ tone: "info", html: live.success ? `<b>Converged</b> in ${n(live.nit)} iterations` : `<b>Stopped</b> after ${n(live.nfev)} evaluations` });
+  else {
+    const same = sameBits(live.path.flat(), scipy.path.flat());
+    const iterates = live.path.length - 1;
+    const endSame = live.x.every((x, i) => Object.is(x, scipy.x[i]));
+    if (same.all) v.push({ tone: "ok", html: `<b>Path</b> all ${n(iterates)} iterates carry SciPy’s exact bits` });
+    else if (Math.floor(same.first / 2) >= 2) {
+      const k = Math.floor(same.first / 2) - 1;
+      v.push({ tone: "ok", html: `<b>Path</b> SciPy’s exact bits for the first ${k === 1 ? "iterate" : `${n(k)} iterates`}` });
+    }
+    const nitKnown = scipy.nit >= 0;
+    if (live.nfev === scipy.nfev && (!nitKnown || live.nit === scipy.nit))
+      v.push({ tone: "ok", html: `<b>Counts</b> SciPy’s: ${nitKnown ? `${n(live.nit)} iterations, ` : ""}${n(live.nfev)} evaluations` });
+    if (endSame) v.push({ tone: "ok", html: "<b>End</b> SciPy’s exact point" });
+    else if (live.success && scipy.success) {
+      const d = Math.hypot(live.x[0]! - scipy.x[0]!, live.x[1]! - scipy.x[1]!);
+      v.push({ tone: "ok", html: `<b>End</b> both converge, ${sci(d, 1)} apart` });
+    } else if (!live.success && !scipy.success && live.message === scipy.message) {
+      v.push({ tone: "ok", html: "<b>Stop</b> the same limit as SciPy" });
+    }
+    if (sameBits(live.path.flat(), floats(nativePath.flat())).all) v.push({ tone: "ok", html: "<b>Native arm64</b> the same path, bit for bit" });
+  }
+  v.push({ tone: "info", html: `${n(live.evals_total)} function calls in ${ms.toFixed(1)} ms` });
+  return v;
+}
+
 export default async function mount(root: HTMLElement) {
   const map = $(root, "[data-map]");
   const canvas = $<HTMLCanvasElement>(root, "[data-canvas]");
@@ -112,51 +172,17 @@ export default async function mount(root: HTMLElement) {
     svg.innerHTML = parts.join("");
   }
 
-  /**
-   * What the run shares with SciPy's, as chips that each state one agreement. The paths are what
-   * each library passed to `callback`, x0 first; a comparison that does not hold is left to the
-   * read-outs, which put SciPy's numbers beside this tab's.
-   */
-  function agreements(live: Result, scipy: Result): Verdict[] {
-    const v: Verdict[] = [];
-    const same = sameBits(live.path.flat(), scipy.path.flat());
-    const iterates = live.path.length - 1;
-    const endSame = live.x.every((x, i) => Object.is(x, scipy.x[i]));
-    if (same.all) v.push({ tone: "ok", html: `<b>Path</b> all ${n(iterates)} iterates carry SciPy’s exact bits` });
-    else if (Math.floor(same.first / 2) >= 2) {
-      const k = Math.floor(same.first / 2) - 1;
-      v.push({ tone: "ok", html: `<b>Path</b> SciPy’s exact bits for the first ${k === 1 ? "iterate" : `${n(k)} iterates`}` });
-    }
-    const nitKnown = scipy.nit >= 0;
-    if (live.nfev === scipy.nfev && (!nitKnown || live.nit === scipy.nit))
-      v.push({ tone: "ok", html: `<b>Counts</b> SciPy’s: ${nitKnown ? `${n(live.nit)} iterations, ` : ""}${n(live.nfev)} evaluations` });
-    if (endSame) v.push({ tone: "ok", html: "<b>End</b> SciPy’s exact point" });
-    else if (live.success && scipy.success) {
-      const d = Math.hypot(live.x[0]! - scipy.x[0]!, live.x[1]! - scipy.x[1]!);
-      v.push({ tone: "ok", html: `<b>End</b> both converge, ${sci(d, 1)} apart` });
-    } else if (!live.success && !scipy.success && live.message === scipy.message) {
-      v.push({ tone: "ok", html: "<b>Stop</b> the same limit as SciPy" });
-    }
-    const nv = nat.minimize[method];
-    if (sameBits(live.path.flat(), floats((nv.path as unknown[][]).flat())).all) v.push({ tone: "ok", html: "<b>Native arm64</b> the same path, bit for bit" });
-    return v;
-  }
-
-  function report(live: Result & { evals_total: number }, ms: number) {
+  function report(live: Live, ms: number) {
     const scipy = atDefault() ? rec.runs[method] : undefined;
-    reads.x0!.textContent = pair(start);
-    reads.nit!.innerHTML = n(live.nit) + (scipy && scipy.nit >= 0 ? versus(live.nit === scipy.nit, n(scipy.nit)) : "");
-    reads.nfev!.innerHTML = n(live.nfev) + (scipy ? versus(live.nfev === scipy.nfev, n(scipy.nfev)) : "");
-    reads.x!.textContent = `(${sig(live.x[0]!, 6)}, ${sig(live.x[1]!, 6)})`;
-    reads.fun!.textContent = sci(live.fun, 3);
-    msg.innerHTML = `<span>“${escape(live.message)}”</span>`;
+    const r = optimizeReads(live, scipy, start);
+    reads.x0!.textContent = r.x0;
+    reads.nit!.innerHTML = r.nit;
+    reads.nfev!.innerHTML = r.nfev;
+    reads.x!.textContent = r.x;
+    reads.fun!.textContent = r.fun;
+    msg.innerHTML = r.msg;
     reset.hidden = atDefault();
-
-    const v: Verdict[] = scipy
-      ? agreements(live, scipy)
-      : [{ tone: "info", html: live.success ? `<b>Converged</b> in ${n(live.nit)} iterations` : `<b>Stopped</b> after ${n(live.nfev)} evaluations` }];
-    v.push({ tone: "info", html: `${n(live.evals_total)} function calls in ${ms.toFixed(1)} ms` });
-    verdicts(list, v);
+    verdicts(list, optimizeVerdicts(live, scipy, nat.minimize[method].path, ms));
   }
 
   async function run() {
@@ -171,13 +197,7 @@ export default async function mount(root: HTMLElement) {
       list.innerHTML = "";
       failed(list, `fsci-opt did not answer: ${reply.error}`);
     } else {
-      const live = {
-        ...(reply as any),
-        x: Array.from(floats(reply.x)),
-        fun: Number(reply.fun),
-        path: (reply.path as unknown[][]).map((p) => Array.from(floats(p))),
-        evals: (reply.evals as unknown[][]).map((p) => Array.from(floats(p))),
-      };
+      const live = liveOf(reply);
       draw(live);
       report(live, reply.ms);
       map.dataset.live = "";

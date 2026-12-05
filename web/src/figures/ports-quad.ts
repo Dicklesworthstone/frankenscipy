@@ -5,13 +5,15 @@
 import { call } from "../client/engine";
 import { recorded } from "../client/data";
 import { $, $$, embedded, exact, failed, sci, seg, ulps, viridis } from "./lib";
-import { floats, n, pow10, sameBits, verdicts, versus, type Verdict } from "./_ports-common";
+import { floats, n, pow10, quadPlot, sameBits, verdicts, versus, type Verdict } from "./_ports-common";
 import { escape } from "./_ports-escape";
 
 interface Integrand {
   id: string;
   label: string;
   formula: string;
+  /** The exact integral over [0, 1], worked by hand, for the reader. */
+  exact: number;
 }
 interface Run {
   value: number;
@@ -34,15 +36,10 @@ const F: Record<string, (x: number) => number> = {
   },
   kink: (x) => Math.sqrt(Math.abs(x - 1 / 3)),
 };
-/** Exact integrals over [0, 1], worked by hand, for the reader. */
-const EXACT: Record<string, number> = {
-  inv_sqrt: 2,
-  peak: 100 * (Math.atan(70) + Math.atan(30)),
-  kink: (2 / 3) * ((1 / 3) ** 1.5 + (2 / 3) ** 1.5),
-};
 const YMAX: Record<string, number> = { inv_sqrt: 7, peak: 10500, kink: 0.9 };
 
-const toRun = (r: any): Run => ({
+/** A run as the engine replies with it, or as a recording holds it. */
+export const toRun = (r: any): Run => ({
   value: Number(r.value),
   abserr: Number(r.abserr),
   neval: r.neval,
@@ -53,6 +50,37 @@ const toRun = (r: any): Run => ({
   elist: Array.from(floats(r.elist)),
   iord: r.iord,
 });
+
+/** The read-outs for a run, with SciPy's value beside each where it differs. The build writes the first integrand's, unseen. */
+export const quadReads = (live: Run, scipy: Run) => ({
+  value: exact(live.value) + versus(ulps(live.value, scipy.value) === 0, exact(scipy.value)),
+  abserr: sci(live.abserr, 3) + versus(ulps(live.abserr, scipy.abserr) === 0, sci(scipy.abserr, 3)),
+  neval: n(live.neval) + versus(live.neval === scipy.neval, n(scipy.neval)),
+  last: n(live.last) + versus(live.last === scipy.last, n(scipy.last)),
+});
+
+/** Each chip states one agreement; the read-outs and the panel table carry the exact comparison. */
+export function quadVerdicts(live: Run, scipy: Run, native: Run, ms: number) {
+  const v: Verdict[] = [];
+  const ends = sameBits([...live.alist, ...live.blist], [...scipy.alist, ...scipy.blist]);
+  const orderSame = live.iord.length === scipy.iord.length && live.iord.every((k, i) => k === scipy.iord[i]);
+  if (ends.all && orderSame) v.push({ tone: "ok", html: `<b>Panels</b> SciPy’s ${n(live.last)}, bit for bit, in SciPy’s order` });
+  if (live.neval === scipy.neval) v.push({ tone: "ok", html: `<b>Evaluations</b> SciPy’s ${n(live.neval)}` });
+  const uv = ulps(live.value, scipy.value);
+  if (uv === 0) v.push({ tone: "ok", html: "<b>Integral</b> SciPy’s exact bits" });
+  else if (uv < 1e6) v.push({ tone: "ok", html: `<b>Integral</b> within ${n(uv)} ulp of SciPy’s` });
+  const asked = Math.max(EPS, EPS * Math.abs(live.value));
+  if (ulps(live.abserr, scipy.abserr) === 0) v.push({ tone: "ok", html: "<b>Error estimate</b> SciPy’s exact bits" });
+  else if (live.abserr < asked) v.push({ tone: "ok", html: `<b>Error estimate</b> ${sci(live.abserr, 1)}, under the ${sci(asked, 1)} asked for` });
+  const nativeSame =
+    sameBits(
+      [live.value, live.abserr, ...live.alist, ...live.blist, ...live.rlist, ...live.elist],
+      [native.value, native.abserr, ...native.alist, ...native.blist, ...native.rlist, ...native.elist],
+    ).all && live.neval === native.neval;
+  if (nativeSame) v.push({ tone: "ok", html: "<b>Native arm64</b> the same bits" });
+  v.push({ tone: "info", html: `${n(live.neval)} evaluations in ${ms.toFixed(2)} ms` });
+  return v;
+}
 
 export default async function mount(root: HTMLElement) {
   const integrands = embedded<Integrand[]>(root, "ports-integrands");
@@ -74,9 +102,7 @@ export default async function mount(root: HTMLElement) {
   function draw() {
     if (!live) return;
     const w = Math.max(300, plot.clientWidth);
-    const ph = w < 600 ? 230 : 290;
-    const RANK = w < 600 ? 92 : 104;
-    const h = ph + RANK;
+    const { ph, h } = quadPlot(w);
     const L = 10;
     const R = 10;
     const T = 10;
@@ -150,8 +176,7 @@ export default async function mount(root: HTMLElement) {
     id = next;
     const mine = ++token;
     const it = integrands.find((x) => x.id === id)!;
-    const ex = EXACT[id]!;
-    formula.innerHTML = `f(x) = <b>${escape(it.formula)}</b> on [0, 1] · exact <b>${exact(ex)}</b>`;
+    formula.innerHTML = `f(x) = <b>${escape(it.formula)}</b> on [0, 1] · exact <b>${exact(it.exact)}</b>`;
     const reply = await call("ports.quad", { integrand: id });
     if (mine !== token) return;
     if (!reply.ok) {
@@ -164,31 +189,8 @@ export default async function mount(root: HTMLElement) {
     const native = toRun(nat.quad[id]);
     draw();
     tableRows(live, scipy);
-    reads.value!.innerHTML = exact(live.value) + versus(ulps(live.value, scipy.value) === 0, exact(scipy.value));
-    reads.abserr!.innerHTML = sci(live.abserr, 3) + versus(ulps(live.abserr, scipy.abserr) === 0, sci(scipy.abserr, 3));
-    reads.neval!.innerHTML = n(live.neval) + versus(live.neval === scipy.neval, n(scipy.neval));
-    reads.last!.innerHTML = n(live.last) + versus(live.last === scipy.last, n(scipy.last));
-
-    // Each chip states one agreement; the read-outs and the panel table carry the exact comparison.
-    const v: Verdict[] = [];
-    const ends = sameBits([...live.alist, ...live.blist], [...scipy.alist, ...scipy.blist]);
-    const orderSame = live.iord.length === scipy.iord.length && live.iord.every((k, i) => k === scipy.iord[i]);
-    if (ends.all && orderSame) v.push({ tone: "ok", html: `<b>Panels</b> SciPy’s ${n(live.last)}, bit for bit, in SciPy’s order` });
-    if (live.neval === scipy.neval) v.push({ tone: "ok", html: `<b>Evaluations</b> SciPy’s ${n(live.neval)}` });
-    const uv = ulps(live.value, scipy.value);
-    if (uv === 0) v.push({ tone: "ok", html: "<b>Integral</b> SciPy’s exact bits" });
-    else if (uv < 1e6) v.push({ tone: "ok", html: `<b>Integral</b> within ${n(uv)} ulp of SciPy’s` });
-    const asked = Math.max(EPS, EPS * Math.abs(live.value));
-    if (ulps(live.abserr, scipy.abserr) === 0) v.push({ tone: "ok", html: "<b>Error estimate</b> SciPy’s exact bits" });
-    else if (live.abserr < asked) v.push({ tone: "ok", html: `<b>Error estimate</b> ${sci(live.abserr, 1)}, under the ${sci(asked, 1)} asked for` });
-    const nativeSame =
-      sameBits(
-        [live.value, live.abserr, ...live.alist, ...live.blist, ...live.rlist, ...live.elist],
-        [native.value, native.abserr, ...native.alist, ...native.blist, ...native.rlist, ...native.elist],
-      ).all && live.neval === native.neval;
-    if (nativeSame) v.push({ tone: "ok", html: "<b>Native arm64</b> the same bits" });
-    v.push({ tone: "info", html: `${n(live.neval)} evaluations in ${reply.ms.toFixed(2)} ms` });
-    verdicts(list, v);
+    for (const [key, html] of Object.entries(quadReads(live, scipy))) reads[key]!.innerHTML = html;
+    verdicts(list, quadVerdicts(live, scipy, native, reply.ms));
     plot.dataset.live = "";
   }
 

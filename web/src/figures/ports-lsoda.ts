@@ -6,7 +6,7 @@
 import { call } from "../client/engine";
 import { recorded } from "../client/data";
 import { $, $$, doubles, failed, range, sci, sig, ulps } from "./lib";
-import { firstDiff, floats, n, pow10, sameBits, verdicts, versus, type Verdict } from "./_ports-common";
+import { firstDiff, floats, lsodaPlot, n, pow10, sameBits, verdicts, versus, type Verdict } from "./_ports-common";
 
 interface Rec {
   t: number[];
@@ -39,7 +39,8 @@ const H_LO = -6;
 const H_HI = 11;
 const COLORS = { a: "#6f9ce8", b: "#2fd0a4", c: "#c8e04a", adams: "#3cc4d2", bdf: "#a6dd3c" };
 
-const fromReply = (r: any): Run => ({
+/** A run as the engine replies with it, or as the native recording holds it. */
+export const fromReply = (r: any): Run => ({
   y: floats((r.y as unknown[][]).flat()),
   hu: floats(r.hu),
   tcur: floats(r.tcur),
@@ -50,6 +51,71 @@ const fromReply = (r: any): Run => ({
   nqu: r.nqu,
   mused: r.mused,
 });
+/** SciPy's run, as recorded. */
+export const fromRecord = (rec: Rec): Run => ({
+  y: doubles(rec.y),
+  hu: doubles(rec.hu),
+  tcur: doubles(rec.tcur),
+  tsw: doubles(rec.tsw),
+  nst: rec.nst,
+  nfe: rec.nfe,
+  nje: rec.nje,
+  nqu: rec.nqu,
+  mused: rec.mused,
+});
+
+/** A time as the read-outs show it: plain below 10⁵ s, a power of ten above. */
+const when = (v: number) => (v < 1e5 ? sig(v, 4) : sci(v, 4));
+const method = (m: number, q: number) => (m === 2 ? `BDF ${q}` : m === 1 ? `Adams ${q}` : "–");
+
+/**
+ * The read-outs at output `at`, as HTML: this tab's value with SciPy's beside it where they differ.
+ * The build writes them for the first output shown, unseen, so the strip keeps their room.
+ */
+export function lsodaReads(live: Run, scipy: Run, t: number[], at: number) {
+  const i = at - 1;
+  // Steps that differ only in their last bits print alike, so say how far apart they are instead.
+  const du = ulps(live.hu[i]!, scipy.hu[i]!);
+  let digits = 4;
+  while (digits < 17 && sig(live.hu[i]!, digits) === sig(scipy.hu[i]!, digits)) digits++;
+  const count = (key: "nst" | "nfe" | "nje") => n(live[key][i]!) + versus(live[key][i] === scipy[key][i], n(scipy[key][i]!));
+  return {
+    t: `${when(t[at]!)} s`,
+    method:
+      method(live.mused[i]!, live.nqu[i]!) +
+      versus(live.mused[i] === scipy.mused[i] && live.nqu[i] === scipy.nqu[i], method(scipy.mused[i]!, scipy.nqu[i]!)),
+    hu:
+      `${sci(live.hu[i]!, 3)} s` +
+      (du === 0 ? versus(true, "") : `<small class="ref">${du < 1e6 ? `within ${n(du)} ulp of SciPy’s` : `SciPy ${sig(scipy.hu[i]!, digits)}, here ${sig(live.hu[i]!, digits)}`}</small>`),
+    nst: count("nst"),
+    nfe: count("nfe"),
+    nje: count("nje"),
+  };
+}
+
+/**
+ * What the comparisons found, one chip each. Each states one agreement the run shows; a comparison
+ * that does not hold here is left to the read-outs, which put SciPy's value beside this tab's at
+ * every output.
+ */
+export function lsodaVerdicts(live: Run, scipy: Run, native: Run, outputs: number, rhsCalls: number, ms: number) {
+  const v: Verdict[] = [];
+  const sw = live.mused.indexOf(2);
+  if (firstDiff(live.mused, scipy.mused) < 0) v.push({ tone: "ok", html: `<b>Method</b> SciPy’s at all ${n(outputs)} outputs` });
+  if (sw > 0 && sw === scipy.mused.indexOf(2)) v.push({ tone: "ok", html: `<b>Switch</b> to BDF at t = ${sig(live.tsw[sw]!, 2)} s, as SciPy does` });
+  const counts = [firstDiff(live.nst, scipy.nst), firstDiff(live.nfe, scipy.nfe), firstDiff(live.nje, scipy.nje)];
+  if (counts.every((d) => d < 0)) v.push({ tone: "ok", html: `<b>Counts</b> SciPy’s at all ${n(outputs)} outputs` });
+  if (sameBits(live.y, scipy.y).all) v.push({ tone: "ok", html: `<b>Values</b> all ${n(live.y.length)} SciPy’s bits` });
+  const nativeSame =
+    sameBits(live.y, native.y).all &&
+    sameBits(live.hu, native.hu).all &&
+    sameBits(live.tcur, native.tcur).all &&
+    sameBits(live.tsw, native.tsw).all &&
+    ["nst", "nfe", "nje", "nqu", "mused"].every((key) => firstDiff(live[key as "nst"], native[key as "nst"]) < 0);
+  if (nativeSame) v.push({ tone: "ok", html: "<b>Native arm64</b> the same bits, every value and counter" });
+  v.push({ tone: "info", html: `${n(rhsCalls)} right-hand-side calls in ${ms.toFixed(1)} ms` });
+  return v;
+}
 
 export default async function mount(root: HTMLElement) {
   const plot = $(root, "[data-plot]");
@@ -61,17 +127,7 @@ export default async function mount(root: HTMLElement) {
   const [rec, nat] = await Promise.all([recorded<Rec>("ports-lsoda"), recorded<any>("ports-native")]);
   const t = rec.t;
   const outputs = t.length - 1;
-  const scipy: Run = {
-    y: doubles(rec.y),
-    hu: doubles(rec.hu),
-    tcur: doubles(rec.tcur),
-    tsw: doubles(rec.tsw),
-    nst: rec.nst,
-    nfe: rec.nfe,
-    nje: rec.nje,
-    nqu: rec.nqu,
-    mused: rec.mused,
-  };
+  const scipy = fromRecord(rec);
   const native = fromReply(nat.lsoda);
   const reply = await call("ports.lsoda", { t });
   if (!reply.ok) {
@@ -88,7 +144,7 @@ export default async function mount(root: HTMLElement) {
 
   function draw() {
     const w = Math.max(300, plot.clientWidth);
-    const h = w < 600 ? 330 : 410;
+    const h = lsodaPlot(w);
     const L = 46;
     const R = 12;
     const T = 12;
@@ -191,26 +247,10 @@ export default async function mount(root: HTMLElement) {
   let placeCursor = () => {};
 
   /* ---------- Reading one output ---------- */
-  /** A time as the read-outs show it: plain below 10⁵ s, a power of ten above. */
-  const when = (v: number) => (v < 1e5 ? sig(v, 4) : sci(v, 4));
-  const method = (m: number, q: number) => (m === 2 ? `BDF ${q}` : m === 1 ? `Adams ${q}` : "–");
   function select(k: number) {
     at = Math.min(outputs, Math.max(1, Math.round(k)));
     const i = at - 1;
-    reads.t!.innerHTML = `${when(t[at]!)} s`;
-    reads.method!.innerHTML =
-      method(live.mused[i]!, live.nqu[i]!) +
-      versus(live.mused[i] === scipy.mused[i] && live.nqu[i] === scipy.nqu[i], method(scipy.mused[i]!, scipy.nqu[i]!));
-    // Steps that differ only in their last bits print alike, so say how far apart they are instead.
-    const du = ulps(live.hu[i]!, scipy.hu[i]!);
-    let digits = 4;
-    while (digits < 17 && sig(live.hu[i]!, digits) === sig(scipy.hu[i]!, digits)) digits++;
-    reads.hu!.innerHTML =
-      `${sci(live.hu[i]!, 3)} s` +
-      (du === 0 ? versus(true, "") : `<small class="ref">${du < 1e6 ? `within ${n(du)} ulp of SciPy’s` : `SciPy ${sig(scipy.hu[i]!, digits)}, here ${sig(live.hu[i]!, digits)}`}</small>`);
-    for (const key of ["nst", "nfe", "nje"] as const) {
-      reads[key]!.innerHTML = n(live[key][i]!) + versus(live[key][i] === scipy[key][i], n(scipy[key][i]!));
-    }
+    for (const [key, html] of Object.entries(lsodaReads(live, scipy, t, at))) reads[key]!.innerHTML = html;
     placeCursor();
     tip.textContent = `t = ${when(t[at]!)} s · ${method(live.mused[i]!, live.nqu[i]!).replace(" ", ", order ")}`;
     tip.hidden = false;
@@ -272,22 +312,5 @@ export default async function mount(root: HTMLElement) {
   plot.dataset.live = "";
 
   /* ---------- What the comparisons found ---------- */
-  // Each chip states one agreement the run shows; a comparison that does not hold here is left to
-  // the read-outs, which put SciPy's value beside this tab's at every output.
-  const v: Verdict[] = [];
-  const sw = live.mused.indexOf(2);
-  if (firstDiff(live.mused, scipy.mused) < 0) v.push({ tone: "ok", html: `<b>Method</b> SciPy’s at all ${n(outputs)} outputs` });
-  if (sw > 0 && sw === scipy.mused.indexOf(2)) v.push({ tone: "ok", html: `<b>Switch</b> to BDF at t = ${sig(live.tsw[sw]!, 2)} s, as SciPy does` });
-  const counts = [firstDiff(live.nst, scipy.nst), firstDiff(live.nfe, scipy.nfe), firstDiff(live.nje, scipy.nje)];
-  if (counts.every((d) => d < 0)) v.push({ tone: "ok", html: `<b>Counts</b> SciPy’s at all ${n(outputs)} outputs` });
-  if (sameBits(live.y, scipy.y).all) v.push({ tone: "ok", html: `<b>Values</b> all ${n(live.y.length)} SciPy’s bits` });
-  const nativeSame =
-    sameBits(live.y, native.y).all &&
-    sameBits(live.hu, native.hu).all &&
-    sameBits(live.tcur, native.tcur).all &&
-    sameBits(live.tsw, native.tsw).all &&
-    ["nst", "nfe", "nje", "nqu", "mused"].every((key) => firstDiff(live[key as "nst"], native[key as "nst"]) < 0);
-  if (nativeSame) v.push({ tone: "ok", html: "<b>Native arm64</b> the same bits, every value and counter" });
-  v.push({ tone: "info", html: `${n(reply.rhs_calls)} right-hand-side calls in ${reply.ms.toFixed(1)} ms` });
-  verdicts(list, v);
+  verdicts(list, lsodaVerdicts(live, scipy, native, outputs, reply.rhs_calls, reply.ms));
 }

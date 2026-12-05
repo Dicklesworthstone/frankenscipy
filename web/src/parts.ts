@@ -172,6 +172,64 @@ export function figure(o: {
 <figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
 }
 
+/* ---------- Room for what a figure's script draws ---------- */
+const held: string[] = [];
+/** The rules `hold` gathered while the chapters rendered, appended to the home stylesheet. */
+export const heldRules = () => held.join("\n");
+const px = (v: number) => `${Number(v.toFixed(3))}px`;
+
+/**
+ * Gives a drawing the height its figure's script will draw it at, from the first paint, so that
+ * nothing below it moves when the script runs. `height(w)` is that height at width w, where w is
+ * the rounded clientWidth of `box`, the width the script reads. A container query sees `box`'s
+ * content box, so `pad` is its horizontal padding in px, if any: the drawing then spans the content
+ * box and is drawn w wide, so it shows at height × content / w. The build evaluates `height` at
+ * every whole width and writes one container query per run of equal heights. The rules hold while
+ * the figure is not ready, and every figure that uses them draws before it is. `media` limits them
+ * to a media query, for a drawing whose height also depends on the page's layout there. Once they
+ * stop holding, the page is what it was without them.
+ */
+export function hold(o: { fig: string; box: string; drawing: string; height: (w: number) => number; media?: string; pad?: number }) {
+  // Below the narrowest width a figure draws at, it draws at that width; the first run extends down.
+  const FROM = 100;
+  const TO = 1600;
+  const scope = `.js #fig-${o.fig}:not([data-ready])`;
+  const target = `${scope} ${o.box} ${o.drawing}`;
+  const pad = o.pad ?? 0;
+  // Runs of the content box's width, w, where the script reads w + pad.
+  const runs: [from: number, to: number, h: number][] = [];
+  for (let w = FROM; w <= TO; w++) {
+    const h = o.height(w + pad);
+    const last = runs.at(-1);
+    if (last && last[2] === h) last[1] = w;
+    else runs.push([w, w, h]);
+  }
+  // tan(atan2(a, b)) is a / b for two lengths, which calc() cannot divide directly.
+  const tall = (h: number) => (pad ? `calc(${px(h)} * tan(atan2(100cqw, 100cqw + ${px(pad)})))` : px(h));
+  let css: string;
+  if (runs.length === 1 && !pad) css = `${target}{height:${px(runs[0]![2])}}`;
+  else {
+    // A width of w.5 or more rounds up to w + 1, so each run starts half a pixel below its first width.
+    css = `${scope} ${o.box}{container-type:inline-size}`;
+    for (const [i, [from, to, h]] of runs.entries()) {
+      const q = [i ? `(width >= ${from - 0.5}px)` : "", i < runs.length - 1 ? `(width < ${to + 0.5}px)` : ""].filter(Boolean).join(" and ");
+      css += q ? `@container ${q}{${target}{height:${tall(h)}}}` : `${target}{height:${tall(h)}}`;
+    }
+  }
+  held.push(o.media ? `@media ${o.media}{${css}}` : css);
+}
+
+/**
+ * The inside of a line that a figure writes once its engine answers: `now`, shown meanwhile, over
+ * `then`, the words the figure will write, laid out unseen so the line keeps their room (home.css
+ * `.later`). The figure's write replaces both. `then` comes from the same code the figure uses, run
+ * on the recordings the figure compares against.
+ */
+export const later = (now: string, then: string) => `<span class="now">${now}</span><span class="later" aria-hidden="true">${then}</span>`;
+/** The same for a list: the item shown meanwhile, then the items to come, each as [class, html]. */
+export const laterItems = ([cls, html]: [string, string], then: [cls: string, html: string][]) =>
+  `<li class="${cls} now">${html}</li>${then.map(([c, h]) => `<li class="${c} later" aria-hidden="true">${h}</li>`).join("")}`;
+
 export const seg = (name: string, label: string, options: [value: string, text: string][], on: string) =>
   `<div class="seg" role="group" aria-label="${escape(label)}" data-seg="${name}">${options
     .map(([v, text]) => `<button type="button" data-v="${v}" aria-pressed="${v === on}">${escape(text)}</button>`)

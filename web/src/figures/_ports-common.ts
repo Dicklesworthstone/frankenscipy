@@ -21,6 +21,17 @@ export function verdicts(list: HTMLElement, items: Verdict[]) {
 export const versus = (same: boolean, theirs: string) =>
   same ? `<i class="vs" aria-label="the same as SciPy’s">✓</i>` : `<small class="ref">SciPy ${theirs}</small>`;
 
+/**
+ * The heights the LSODA and QUADPACK plots are drawn at, at the width they are shown: shorter on a
+ * phone. The QUADPACK plot is the integrand above and its panels ranked by error below. The build
+ * keeps the same heights for them until they are drawn.
+ */
+export const lsodaPlot = (w: number) => (w < 600 ? 330 : 410);
+export const quadPlot = (w: number) => {
+  const ph = w < 600 ? 230 : 290;
+  return { ph, h: ph + (w < 600 ? 92 : 104) };
+};
+
 /** A whole number with grouping. */
 export const n = (v: number) => fmt(v);
 

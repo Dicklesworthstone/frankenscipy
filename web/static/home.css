@@ -728,6 +728,28 @@ svg.chart {
   color: var(--soft);
   font-size: 0.9rem;
 }
+/* A line or a list that a figure writes once its engine answers (parts.ts `later`). Until then the
+   words it will hold are laid out unseen, so it keeps their room, and what shows meanwhile sits over
+   them at its start. Writing it replaces both. Without scripts nothing writes it, so only what
+   shows meanwhile is there. */
+.js .fig :has(> .later) {
+  position: relative;
+}
+.js .fig :has(> .later) > .now {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+.later {
+  visibility: hidden;
+}
+/* The words lie directly in the line, as the figure will write them, so they wrap and flow alike. */
+span.later {
+  display: contents;
+}
+html:not(.js) .later {
+  display: none;
+}
 
 
 

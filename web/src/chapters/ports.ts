@@ -2,8 +2,13 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { repoRoot } from "../data";
 import { blob, escape, repo } from "../layout";
-import { chapterClose, chapterOpen, copy, deep, embed, figure, icon, range, section, seg, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, later, laterItems, range, section, seg, type Chapter } from "../parts";
 import { drawLineage, LANG_COLOUR, type LinPort } from "../figures/_ports-lineage";
+import { lsodaPlot, quadPlot, type Verdict } from "../figures/_ports-common";
+import { fromRecord, fromReply, lsodaReads, lsodaVerdicts } from "../figures/ports-lsoda";
+import { liveOf, optimizeReads, optimizeVerdicts } from "../figures/ports-optimize";
+import { quadReads, quadVerdicts, toRun } from "../figures/ports-quad";
+import { exact } from "../figures/lib";
 
 /* ---------- Facts read when the page is built ---------- */
 const dataDir = resolve(import.meta.dir, "../../static/data");
@@ -24,6 +29,31 @@ const same = (a: unknown, b: unknown): boolean =>
 /* LSODA: the outputs where it used SciPy's method, and how far the step counts equal SciPy's. */
 const methodSame = (scipyLsoda.mused as number[]).filter((m, i) => m === native.lsoda.mused[i]).length;
 const firstSplit = (scipyLsoda.nst as number[]).findIndex((n, i) => n !== native.lsoda.nst[i]);
+
+/*
+ * What the live figures write once the engine answers, written here unseen so their read-outs and
+ * chips keep that room (parts.ts `later`). The native run stands in for this tab's: the figures show
+ * the two carry the same bits. An engine call's time varies; a time of one digit stands in for it.
+ */
+const SOME_MS = 1;
+const LSODA_AT = 60;
+const lsodaNative = fromReply(native.lsoda);
+const lsodaScipy = fromRecord(scipyLsoda);
+const lsodaRead = lsodaReads(lsodaNative, lsodaScipy, scipyLsoda.t, LSODA_AT);
+const lsodaChips = lsodaVerdicts(lsodaNative, lsodaScipy, lsodaNative, outputs, native.lsoda.rhs_calls, SOME_MS);
+const OPT_METHOD = "nelder-mead";
+const OPT_START = [-1.2, 1];
+const optLive = liveOf(native.minimize[OPT_METHOD]);
+const optRead = optimizeReads(optLive, scipyMin.runs[OPT_METHOD], OPT_START);
+const optChips = optimizeVerdicts(optLive, scipyMin.runs[OPT_METHOD], native.minimize[OPT_METHOD].path, SOME_MS);
+const QUAD_FIRST = "inv_sqrt";
+const quadNative = toRun(native.quad[QUAD_FIRST]);
+const quadScipy = toRun(scipyQuad.cases[QUAD_FIRST]);
+const quadRead = quadReads(quadNative, quadScipy);
+const quadChips = quadVerdicts(quadNative, quadScipy, quadNative, SOME_MS);
+/** A read-out cell: its label, and the value the figure writes, unseen until then. */
+const readCell = (key: string, label: string, value: string) => `<div><dt>${label}</dt><dd data-r="${key}">${later("–", value)}</dd></div>`;
+const chips = (running: string, v: Verdict[]) => laterItems(["wait", running], v.map((c) => [c.tone, c.html]));
 
 /* Minimizers: methods whose whole path (every iterate after the start) carries SciPy's bits. */
 const METHOD_NAMES: Record<string, string> = {
@@ -294,13 +324,12 @@ const lsoda = () =>
         todo: `Drag along the run to read any of its ${outputs} outputs`,
         kind: "live",
         source: ["integrate", "scipy", "native"],
-        room: [860, 760, 700],
         body: `<div class="ls">
 <ul class="legend ls-legend" aria-hidden="true"><li class="k-a">A</li><li class="k-b">B × 10⁴</li><li class="k-c">C</li><li class="k-adams">Adams</li><li class="k-bdf">BDF</li><li class="k-ring">SciPy’s steps</li></ul>
 <div class="ls-plot" data-plot tabindex="0" aria-label="Robertson’s species, LSODA’s method and its step size against log time. Use the slider or the arrow keys to move along the run."><svg data-svg aria-hidden="true"></svg><p class="ls-tip num" data-tip hidden></p></div>
-<div class="ls-strip">${range("at", "Output", 1, outputs, 1, 60, "60")}
-<dl class="ls-read" data-read><div><dt>t</dt><dd data-r="t">–</dd></div><div><dt>Method, order</dt><dd data-r="method">–</dd></div><div><dt>Step</dt><dd data-r="hu">–</dd></div><div><dt>Steps</dt><dd data-r="nst">–</dd></div><div><dt>RHS calls</dt><dd data-r="nfe">–</dd></div><div><dt>Jacobians</dt><dd data-r="nje">–</dd></div></dl></div>
-<ul class="ls-verdicts" data-verdicts aria-live="polite"><li class="wait">Running fsci-integrate…</li></ul>
+<div class="ls-strip">${range("at", "Output", 1, outputs, 1, LSODA_AT, String(LSODA_AT))}
+<dl class="ls-read" data-read>${readCell("t", "t", lsodaRead.t)}${readCell("method", "Method, order", lsodaRead.method)}${readCell("hu", "Step", lsodaRead.hu)}${readCell("nst", "Steps", lsodaRead.nst)}${readCell("nfe", "RHS calls", lsodaRead.nfe)}${readCell("nje", "Jacobians", lsodaRead.nje)}</dl></div>
+<ul class="ls-verdicts" data-verdicts aria-live="polite">${chips("Running fsci-integrate…", lsodaChips)}</ul>
 </div>`,
       }) +
       deep(
@@ -325,15 +354,14 @@ const optimize = () =>
         todo: "Pick a method; click the map to start elsewhere",
         kind: "live",
         source: ["opt", "scipy", "native"],
-        room: [1100, 820, 600],
         body: `<div class="po">
 <div class="po-map" data-map tabindex="0" role="application" aria-label="Contour map of Rosenbrock’s function from x = −2 to 2 and y = −1 to 3. Click to start the minimizer at that point; arrow keys move the start."><canvas data-canvas aria-hidden="true"></canvas><svg data-svg aria-hidden="true"></svg></div>
 <div class="po-side">
 <p class="micro">Method</p>${seg("method", "Minimization method", METHODS, "nelder-mead")}
 <div class="po-key"><span class="k-path">fsci-opt, this tab</span><span class="k-scipy">SciPy 1.17.1</span><span class="k-eval">evaluations</span></div>
-<dl class="po-read" data-read><div><dt>Start</dt><dd data-r="x0">(−1.2, 1)</dd></div><div><dt>Iterations</dt><dd data-r="nit">–</dd></div><div><dt>Evaluations</dt><dd data-r="nfev">–</dd></div><div><dt>Ends at</dt><dd data-r="x">–</dd></div><div><dt>f there</dt><dd data-r="fun">–</dd></div></dl>
-<p class="po-msg" data-msg></p>
-<ul class="ls-verdicts" data-verdicts aria-live="polite"><li class="wait">Running fsci-opt…</li></ul>
+<dl class="po-read" data-read><div><dt>Start</dt><dd data-r="x0">${optRead.x0}</dd></div>${readCell("nit", "Iterations", optRead.nit)}${readCell("nfev", "Evaluations", optRead.nfev)}${readCell("x", "Ends at", optRead.x)}${readCell("fun", "f there", optRead.fun)}</dl>
+<p class="po-msg" data-msg>${later("", optRead.msg)}</p>
+<ul class="ls-verdicts" data-verdicts aria-live="polite">${chips("Running fsci-opt…", optChips)}</ul>
 <button type="button" class="btn sm" data-reset hidden>${icon("redo")}Back to (−1.2, 1)</button>
 </div></div>`,
       }) +
@@ -344,11 +372,14 @@ const optimize = () =>
   });
 
 /* ---------- quad ---------- */
-const INTEGRANDS: [id: string, label: string, formula: string][] = [
-  ["inv_sqrt", "1/√x", "1/√x"],
-  ["peak", "A sharp peak", "1/((x − 0.3)² + 10⁻⁴)"],
-  ["kink", "A kink", "√|x − 1/3|"],
+/** Each integrand, and its exact integral over [0, 1], worked by hand, for the reader. */
+const INTEGRANDS: [id: string, label: string, formula: string, exact: number][] = [
+  ["inv_sqrt", "1/√x", "1/√x", 2],
+  ["peak", "A sharp peak", "1/((x − 0.3)² + 10⁻⁴)", 100 * (Math.atan(70) + Math.atan(30))],
+  ["kink", "A kink", "√|x − 1/3|", (2 / 3) * ((1 / 3) ** 1.5 + (2 / 3) ** 1.5)],
 ];
+/** The line above the plot, as the figure writes it for an integrand; the first is in the page from the start. */
+const formulaLine = ([, , formula, value]: (typeof INTEGRANDS)[number]) => `f(x) = <b>${escape(formula)}</b> on [0, 1] · exact <b>${exact(value)}</b>`;
 const quad = () =>
   section({
     id: "quad",
@@ -363,21 +394,20 @@ const quad = () =>
         todo: "Pick an integrand; point at a panel or its bar",
         kind: "live",
         source: ["integrate", "scipy", "native"],
-        room: [900, 780, 700],
         body: `<div class="pq">
 <div class="pq-top">${seg(
           "integrand",
           "Integrand",
           INTEGRANDS.map(([id, label]) => [id, label]),
           "inv_sqrt",
-        )}<p class="pq-formula" data-formula></p></div>
+        )}<p class="pq-formula" data-formula>${formulaLine(INTEGRANDS[0]!)}</p></div>
 <div class="pq-plot" data-plot><svg data-svg role="img" aria-label="The integrand over 0 to 1 with QUADPACK’s panels shaded by their error estimates, and below it the panels ranked by error"></svg><p class="ls-tip num" data-tip hidden></p></div>
-<dl class="ls-read pq-read" data-read><div><dt>Integral</dt><dd data-r="value">–</dd></div><div><dt>Error estimate</dt><dd data-r="abserr">–</dd></div><div><dt>Evaluations</dt><dd data-r="neval">–</dd></div><div><dt>Panels</dt><dd data-r="last">–</dd></div></dl>
-<ul class="ls-verdicts" data-verdicts aria-live="polite"><li class="wait">Running fsci-integrate…</li></ul>
+<dl class="ls-read pq-read" data-read>${readCell("value", "Integral", quadRead.value)}${readCell("abserr", "Error estimate", quadRead.abserr)}${readCell("neval", "Evaluations", quadRead.neval)}${readCell("last", "Panels", quadRead.last)}</dl>
+<ul class="ls-verdicts" data-verdicts aria-live="polite">${chips("Running fsci-integrate…", quadChips)}</ul>
 <details class="deep pq-deep"><summary>Every panel, exactly</summary><div class="pq-table-wrap"><table class="data pq-table"><caption class="sr">QUADPACK’s panels, largest error first</caption><thead><tr><th scope="col">Rank</th><th scope="col">Panel</th><th scope="col">Integral over it</th><th scope="col">Error estimate</th><th scope="col">vs SciPy</th></tr></thead><tbody data-rows></tbody></table></div></details>
 </div>${embed(
           "ports-integrands",
-          INTEGRANDS.map(([id, label, formula]) => ({ id, label, formula })),
+          INTEGRANDS.map(([id, label, formula, value]) => ({ id, label, formula, exact: value })),
         )}`,
       }) +
       deep(
@@ -432,4 +462,10 @@ ${embed("ports-lineage", { ports: linPorts, cards: PORTS.map(card) })}`,
   });
 };
 
-export const renderPorts = () => chapterOpen(ports) + lsoda() + optimize() + quad() + lineage() + chapterClose;
+export const renderPorts = () => {
+  // The plots keep the height they are drawn at; the lineage graph's height depends only on its rows.
+  hold({ fig: "ports-lsoda", box: ".ls-plot", drawing: "svg", height: (w) => lsodaPlot(Math.max(300, w)) });
+  hold({ fig: "ports-quad", box: ".pq-plot", drawing: "svg", height: (w) => quadPlot(Math.max(300, w)).h });
+  hold({ fig: "ports-lineage", box: ".pl-graph", drawing: "svg", height: () => drawLineage(linPorts, 900, 0).height });
+  return chapterOpen(ports) + lsoda() + optimize() + quad() + lineage() + chapterClose;
+};

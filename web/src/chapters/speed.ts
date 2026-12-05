@@ -1,7 +1,7 @@
 import { drawBoard, drawLoop, factor, type LoopCase } from "../figures/_speed-draw";
 import { GROUPS, loopSources, rows, type Row } from "../figures/_speed-board";
 import { blob, escape } from "../layout";
-import { chapterClose, chapterOpen, copy, deep, embed, figure, section, spell, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, deep, embed, figure, hold, section, spell, type Chapter } from "../parts";
 
 const find = (id: string) => {
   const r = rows.find((r) => r.id === id);
@@ -73,7 +73,6 @@ function board() {
         todo: "Pick a row to see what was timed and where it is recorded",
         kind: "repo",
         source: ["repo"],
-        room: [700, 740, 460],
         note: `Bars are SciPy’s time over FrankenSciPy’s on a log scale; whiskers show the bootstrap 95% interval where the ledger gives one. The dashed line is the ledger’s ${DURABLE}× bar for a durable win. Both sides of each row ran in the same invocation, on the same machine.`,
         body: `<div class="sbc"><div class="sbc-chart"><svg class="sbc-svg" viewBox="0 0 ${chart.width} ${chart.height}" role="listbox" aria-label="${rows.length} same-run wins over SciPy 1.17.1, from ${factor(best.ratio)} to ${factor(rows.at(-1)!.ratio)} faster. Arrow keys move between rows.">${chart.svg.replace('aria-selected="false" tabindex="-1"', 'aria-selected="true" tabindex="0"')}</svg></div><aside class="sbc-panel" aria-label="The selected row"><div class="sbc-head">${first.head}</div><div class="sbc-body">${first.body}</div></aside></div>
 ${embed("speed-board", boardRows)}`,
@@ -141,7 +140,6 @@ const loop = () =>
         todo: "Follow one change through the six steps",
         kind: "example",
         source: ["repo"],
-        room: [420, 420, 420],
         note: `Profiled 2026-08-01, re-measured 2026-08-19: [the ledger entry](${loopSources.kept}).`,
         body: `<div class="lp">${tracks.map(track).join("")}</div>
 ${embed(
@@ -160,4 +158,10 @@ ${embed(
       ),
   });
 
-export const renderSpeed = () => chapterOpen(speed) + board() + loop() + chapterClose;
+export const renderSpeed = () => {
+  // The scoreboard and each change's path keep the height they are drawn at. A change is drawn as
+  // wide as its card's clientWidth, padding (2rem) included, and shown inside the padding.
+  hold({ fig: "speed-board", box: ".sbc-chart", drawing: ".sbc-svg", height: (w) => drawBoard(boardRows, w).height });
+  for (const t of tracks) hold({ fig: "speed-loop", box: `.lp-case.${t.id}`, drawing: ".lp-svg", pad: 32, height: (w) => drawLoop(t, w).height });
+  return chapterOpen(speed) + board() + loop() + chapterClose;
+};

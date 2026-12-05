@@ -322,6 +322,14 @@
     left: 0.4rem;
   }
 }
+/* Anchored by its right edge, the label would move as the engine's words replace SciPy's. Until
+   then it is as wide as those words, --live characters of the monospace face with their spacing,
+   beside the dot, the gap, the padding and the border. */
+@media (min-width: 1080px) {
+  .js .hero:not([data-live]) .ridge-live {
+    min-width: calc(var(--live) * (1ch + 0.02em) + 0.95rem + 1.4rem + 2px);
+  }
+}
 
 /* One value pinned while the ridges rest: SciPy's answer and FrankenSciPy's, digit by digit. */
 .ridge-pin {
