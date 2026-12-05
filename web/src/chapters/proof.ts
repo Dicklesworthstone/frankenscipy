@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { facts, grouped, repoRoot } from "../data";
 import { blob, escape, repo } from "../layout";
 import { viridis } from "../figures/lib";
-import { diffFrame, flow, gauntletFrame, histogram, lanes, ledger, type Claim as Bar, type Lane, type Step } from "../figures/_proof-draw";
-import { backing, chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, range, section, seg, type Chapter } from "../parts";
+import { diffFrame, diffVerdict, flow, gauntletFrame, histogram, lanes, ledger, SOME_DIFFERENCE, type Claim as Bar, type Lane, type Step } from "../figures/_proof-draw";
+import { backing, chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, later, range, section, seg, type Chapter } from "../parts";
 
 /* ---------- Facts read from the repository ---------- */
 const testsDir = join(repoRoot, "crates/fsci-conformance/tests");
@@ -156,7 +156,7 @@ const diffFigure = () => {
       })
       .join("")}</div>
 <div class="df-run">
-<div class="df-runhead"><button type="button" class="btn go sm" data-run>${icon("play")}Run the eight cases</button><p class="df-verdict" data-verdict aria-live="polite">SciPy’s answers are recorded.</p></div>
+<div class="df-runhead"><button type="button" class="btn go sm" data-run>${icon("play")}Run the eight cases</button><p class="df-verdict" data-verdict aria-live="polite">${later("SciPy’s answers are recorded.", diffVerdict(true, caseIds.length, caseIds.length, SOME_DIFFERENCE))}</p></div>
 <svg class="df-chart" data-chart viewBox="0 0 600 ${caseIds.length * 26 + 52}" role="img" aria-label="Each case’s difference from SciPy against the tolerance, after a run"></svg>
 <p class="df-ledger num" data-ledger data-pending aria-live="polite">${[...arms].map(([fn, n]) => `<span>${fn} <b>${n}/${n}</b></span>`).join("")}<span class="ok-text">finish(${fewest}) passes</span></p>
 ${deep(

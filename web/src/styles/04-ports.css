@@ -361,7 +361,8 @@
   font: 400 0.76rem/1.5 var(--mono);
   color: var(--muted);
 }
-.po-msg:empty {
+.po-msg:empty,
+html:not(.js) .po-msg:has(> .later) {
   display: none;
 }
 @media (max-width: 999px) {

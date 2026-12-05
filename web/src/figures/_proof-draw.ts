@@ -78,6 +78,17 @@ export function diffFrame(clientWidth: number, cases: number) {
   return { W, narrow, L: narrow ? 8 : 122, R: narrow ? 8 : 16, top, rowH, H: top + cases * rowH + 30 };
 }
 
+/** The run's verdict as the figure writes it: every case passing, with the largest difference, or how many failed. */
+export const diffVerdict = (ok: boolean, passed: number, total: number, largest: string) =>
+  ok
+    ? `<b class="ok-text">${passed} of ${total} pass.</b> Largest difference ${largest} of the scale.`
+    : `<b class="no-text">${total - passed} case(s) failed.</b> The test would report this.`;
+/**
+ * The largest difference in the form sci() writes the ones a run finds, digit for digit, for the
+ * room the verdict keeps until the run knows its own; it is never shown.
+ */
+export const SOME_DIFFERENCE = "0.0 × 10⁻⁰⁰";
+
 /* ---------- The battery: a strip per function ---------- */
 /** The battery's frame at the width it is shown: on a phone each name and verdict sit on a line above a full-width strip. */
 export function gauntletFrame(clientWidth: number, rows: number) {

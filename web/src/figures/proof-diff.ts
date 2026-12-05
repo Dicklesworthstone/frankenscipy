@@ -5,8 +5,8 @@
  */
 import { recorded } from "../client/data";
 import { call, decode } from "../client/engine";
-import { $, $$, embedded, exact, reduced, sci } from "./lib";
-import { diffFrame, flow, type Step } from "./_proof-draw";
+import { $, $$, embedded, exact, later, reduced, sci } from "./lib";
+import { diffFrame, diffVerdict, flow, SOME_DIFFERENCE, type Step } from "./_proof-draw";
 
 interface Case {
   case_id: string;
@@ -118,14 +118,27 @@ export default async function mount(root: HTMLElement) {
 
   /* ---------- FrankenSciPy's side, live ---------- */
   const wait = (ms: number) => new Promise((r) => setTimeout(r, reduced ? 0 : ms));
-  async function run() {
+  // From 1000px the step's code sits beside the run (02-proof.css); below that it sits above it.
+  const beside = matchMedia("(min-width: 1000px)");
+  /**
+   * Runs the eight cases, stepping the code through the steps they reach as they go. The run that
+   * starts by itself steps only where the code sits beside it: in one column each step changes the
+   * height of the code above the chart, which would move everything below under a reader who may be
+   * scrolling past. A run the reader starts always steps.
+   */
+  async function run(byItself = false) {
+    const step = (i: number) => {
+      if (!byItself || beside.matches) show(i);
+    };
     runButton.disabled = true;
     // The ledger keeps its line, unseen, while the cases run, so nothing below it moves when it is written.
     ledger.dataset.pending = "";
     results = [];
     drawChart();
-    show(2);
-    verdict.textContent = "Running fsci-special on the eight cases…";
+    step(2);
+    // The verdict keeps the room of the one the run will write, so the line does not grow when it does.
+    const running = "Running fsci-special on the eight cases…";
+    verdict.innerHTML = later(running, diffVerdict(true, cases.length, cases.length, SOME_DIFFERENCE));
     const reply = await call("proof.scaled_bessel", {
       cases: rec.cases.map(({ function: f, order, z_re, z_im }) => ({ function: f, order, z_re, z_im })),
     });
@@ -134,7 +147,7 @@ export default async function mount(root: HTMLElement) {
       runButton.disabled = false;
       return;
     }
-    show(3);
+    step(3);
     // One ledger arm per function, as the test declares them.
     const arms = new Map<string, { compared: number; failed: number; cases: number }>();
     let worst = 0;
@@ -164,20 +177,22 @@ export default async function mount(root: HTMLElement) {
       results.push({ id: c.case_id, rel: diff / scale, pass });
       if (row) $(row, "[data-f]").textContent = complex(re, im);
     }
+    const min = Math.min(...[...arms.values()].map((a) => a.cases));
+    const ok = [...arms.values()].every((a) => a.compared >= min && a.failed === 0);
+    const said = diffVerdict(ok, passed, rec.cases.length, sci(worst));
+    // Now the run knows its own verdict, the unseen room takes its exact words.
+    const room = verdict.querySelector(".later");
+    if (room) room.innerHTML = said;
     for (let i = 1; i <= results.length; i++) {
       drawChart(i);
       await wait(110);
     }
-    show(4);
-    const min = Math.min(...[...arms.values()].map((a) => a.cases));
-    const ok = [...arms.values()].every((a) => a.compared >= min && a.failed === 0);
+    step(4);
     ledger.innerHTML =
       [...arms.entries()].map(([name, a]) => `<span>${name} <b>${a.compared}/${a.cases}</b></span>`).join("") +
       `<span class="${ok ? "ok-text" : "no-text"}">finish(${min}) ${ok ? "passes" : "fails"}</span>`;
     delete ledger.dataset.pending;
-    verdict.innerHTML = ok
-      ? `<b class="ok-text">${passed} of ${rec.cases.length} pass.</b> Largest difference ${sci(worst)} of the scale.`
-      : `<b class="no-text">${rec.cases.length - passed} case(s) failed.</b> The test would report this.`;
+    verdict.innerHTML = said;
     runButton.disabled = false;
     runButton.lastChild!.textContent = "Run again";
   }
@@ -199,7 +214,7 @@ export default async function mount(root: HTMLElement) {
     (entries) => {
       if (!entries.some((e) => e.isIntersecting)) return;
       watch.disconnect();
-      if (!runButton.disabled && !results.length) void run();
+      if (!runButton.disabled && !results.length) void run(true);
     },
     { rootMargin: "0px 0px -25% 0px", threshold: 0 },
   );

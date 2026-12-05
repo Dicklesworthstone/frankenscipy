@@ -176,7 +176,6 @@ const install = () =>
         todo: "Tick crates to build the command; dashed tiles come along as dependencies",
         kind: "repo",
         source: ["repo", "census"],
-        room: [1000, 920, 700],
         note: `Area is \`wc -l\` over each crate’s \`src/\`; crates under ${SMALL / 1000}k lines sit in the strip, not to scale. Colour is the census share of a crate’s SciPy names compared live; grey crates have none of their own. The toolchain line names the pinned nightly whenever a ticked crate builds on it. \`fsci-conformance\` is the test harness, so it stays out of your dependencies.`,
         body: `<div class="ci">
 <div class="ci-pick"><div class="ci-legend" aria-hidden="true"><span>Area: lines of source</span><span class="ci-grad"><span>${S0 * 100}%</span><i></i><span>${S1 * 100}% compared live</span></span></div>

@@ -18,6 +18,15 @@ export function embedded<T>(root: ParentNode, name: string): T {
   return JSON.parse($(root, `script[data-embed="${name}"]`).textContent!) as T;
 }
 
+/**
+ * The inside of a line that a figure writes once its engine answers: `now`, shown meanwhile, over
+ * `then`, the words the figure will write, laid out unseen so the line keeps their room (home.css
+ * `.later`). The figure's next write replaces both. The build writes the first state with `then`
+ * from the same code the figure uses, run on the recordings the figure compares against, or in the
+ * same form with a stand-in where only the engine can give a number.
+ */
+export const later = (now: string, then: string) => `<span class="now">${now}</span><span class="later" aria-hidden="true">${then}</span>`;
+
 /* ---------- Numbers ---------- */
 /** Grouped, with a true minus sign. */
 export const fmt = (v: number, digits = 0) =>

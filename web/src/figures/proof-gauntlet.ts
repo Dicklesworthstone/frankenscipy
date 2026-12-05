@@ -33,7 +33,16 @@ const bucket = (u: number) => (u === 0 ? 0 : u <= 4 ? 1 : u <= 256 ? 2 : 3);
 const CLOSE = 1e-14;
 /** SciPy's call, short enough for the strip's label: "gamma(x)", "t.cdf(x, 5)". */
 const short = (py: string) => py.replace(/^scipy\.(special|stats)\./, "");
-const time = (us: number) => (us >= 1000 ? `${(us / 1000).toFixed(2)} ms` : `${us < 10 ? us.toFixed(1) : Math.round(us)} µs`);
+/**
+ * A time as the read-out writes it, rounded to at most three figures so it is never wider than
+ * "999 µs": a slower device's time then cannot push the read-outs onto a second row on a phone.
+ */
+function time(us: number) {
+  if (Number(us.toFixed(1)) < 10) return `${us.toFixed(1)} µs`;
+  if (Math.round(us) < 1000) return `${Math.round(us)} µs`;
+  const ms = us / 1000;
+  return Number(ms.toFixed(1)) < 10 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`;
+}
 /** How closely a finished strip agrees: "same bits", "15 digits", or its ulps where a value sits at zero. */
 const verdict = (d: Done, n: number) =>
   d.same === n ? "same bits" : Number.isFinite(d.rel) ? `${Math.min(16, Math.floor(-Math.log10(d.rel)))} digits` : `≤ ${fmt(d.max)} ulp`;

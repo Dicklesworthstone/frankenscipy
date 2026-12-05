@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { later } from "./figures/lib";
 import { escape } from "./layout";
 
 /**
@@ -219,13 +220,8 @@ export function hold(o: { fig: string; box: string; drawing: string; height: (w:
   held.push(o.media ? `@media ${o.media}{${css}}` : css);
 }
 
-/**
- * The inside of a line that a figure writes once its engine answers: `now`, shown meanwhile, over
- * `then`, the words the figure will write, laid out unseen so the line keeps their room (home.css
- * `.later`). The figure's write replaces both. `then` comes from the same code the figure uses, run
- * on the recordings the figure compares against.
- */
-export const later = (now: string, then: string) => `<span class="now">${now}</span><span class="later" aria-hidden="true">${then}</span>`;
+/** A line a figure writes once its engine answers (figures/lib.ts `later`), written here for its first state. */
+export { later };
 /** The same for a list: the item shown meanwhile, then the items to come, each as [class, html]. */
 export const laterItems = ([cls, html]: [string, string], then: [cls: string, html: string][]) =>
   `<li class="${cls} now">${html}</li>${then.map(([c, h]) => `<li class="${c} later" aria-hidden="true">${h}</li>`).join("")}`;
