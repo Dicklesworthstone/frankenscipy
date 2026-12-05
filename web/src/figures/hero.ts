@@ -248,9 +248,10 @@ export default async function mount(root: HTMLElement) {
     const card = $(pin, ".pin-card");
     const [w, h] = [card.offsetWidth, card.offsetHeight];
     const flip = left > at.width * 0.6;
-    // Above the point if that stays in the picture and clear of the page's header, else below it,
-    // else (a small picture on a phone) level with it, wherever it fits.
-    const minTop = Math.max(-16, 72 - at.top);
+    // Above the point if that stays in the picture, else below it, else (a small picture on a phone)
+    // level with it, wherever it fits. Only the picture's own geometry decides, so the card lands in
+    // the same place whatever the scroll position when the engine answers.
+    const minTop = -16;
     const above = top - 30 - h >= minTop;
     const below = !above && top + 30 + h <= at.height + 8;
     const cy = above ? -30 - h : below ? 30 : Math.max(minTop - top, Math.min(at.height - top - h, -h / 2));
