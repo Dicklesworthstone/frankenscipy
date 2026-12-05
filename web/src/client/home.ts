@@ -67,18 +67,24 @@ const shown = new IntersectionObserver(
 );
 for (const el of document.querySelectorAll(".reveal, .fig")) shown.observe(el);
 
-// Marks the chapter being read in the header.
+// Marks the chapter being read in the header: the one whose box crosses a line 42% of the way down
+// the window. The observer's root is that line, a band of no height, so the browser reports each
+// chapter reaching or leaving it as it lays out the frame, and nothing here measures the page.
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];
 const chapters = [...document.querySelectorAll<HTMLElement>("[data-chapter]")];
+const crossing = new Set<Element>();
 let current = "";
-let queued = 0;
-const spy = () => {
-  queued = 0;
-  const line = innerHeight * 0.42;
-  const hit = chapters.find((c) => {
-    const box = c.getBoundingClientRect();
-    return box.top <= line && box.bottom > line;
-  });
+function note(entries: IntersectionObserverEntry[]) {
+  for (const e of entries) {
+    if (e.isIntersecting) crossing.add(e.target);
+    else crossing.delete(e.target);
+  }
+}
+function mark() {
+  // Where one chapter ends on the line and the next begins there, both touch it. The line belongs
+  // to the later one, since a box's bottom edge is not part of it.
+  let hit: HTMLElement | undefined;
+  for (const c of chapters) if (crossing.has(c)) hit = c;
   const id = hit?.dataset.chapter ?? "";
   if (id === current) return;
   current = id;
@@ -86,6 +92,38 @@ const spy = () => {
     if (a.dataset.spy === id) a.setAttribute("aria-current", "true");
     else a.removeAttribute("aria-current");
   }
-};
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(spy)), { passive: true });
-spy();
+}
+// The mark moves only with the scroll. A chapter that slides under the line while the page stands
+// still (a font arriving, a figure growing above it) is marked at the next scroll, as it always was.
+// So a report counts while the page scrolls and in the frame after the last scrolled one, by which
+// time the observer has seen that frame; takeRecords collects its report if the callback is still
+// to come. The first two frames count too, for the position the page opens at.
+let scrolling = true;
+let scrolled = true;
+let tick = 0;
+const spy = new IntersectionObserver(
+  (entries) => {
+    note(entries);
+    if (scrolling) mark();
+  },
+  { rootMargin: "-42% 0px -58% 0px" },
+);
+for (const c of chapters) spy.observe(c);
+function follow() {
+  tick = 0;
+  note(spy.takeRecords());
+  mark();
+  if (scrolled) {
+    scrolled = false;
+    tick = requestAnimationFrame(follow);
+  } else scrolling = false;
+}
+addEventListener(
+  "scroll",
+  () => {
+    scrolling = scrolled = true;
+    tick ||= requestAnimationFrame(follow);
+  },
+  { passive: true },
+);
+tick = requestAnimationFrame(follow);
