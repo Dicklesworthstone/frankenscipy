@@ -18,7 +18,12 @@ import { chromium, type Page } from "playwright-core";
 
 const root = resolve(import.meta.dir, "..");
 const dir = join(root, ".perf/golden");
-const [mode, a, b] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+// --setup "<js>" runs once in the page after every figure has mounted, before any photograph: a
+// verification capture can put a figure into a chosen state, such as a tab the reader would pick.
+const setupAt = argv.indexOf("--setup");
+const setup = setupAt >= 0 ? argv.splice(setupAt, 2)[1] : undefined;
+const [mode, a, b] = argv;
 const WIDTHS = [1440, 390];
 
 /** Mounts every figure, then fixes the text that depends on this machine's speed. */
@@ -70,6 +75,10 @@ async function capture(name: string, url: string) {
       const page = await browser.newPage({ viewport: { width, height: 900 }, deviceScaleFactor: 1, reducedMotion: "reduce" });
       await page.goto(url, { waitUntil: "load" });
       await settle(page);
+      if (setup) {
+        await page.evaluate(setup);
+        await page.waitForTimeout(800);
+      }
       const parts = await page.$$eval("main > section, main > .overview > section, main .chapter > section, footer.end", (els) =>
         els.map((e, i) => {
           const id = e.id || (e.querySelector("[id]") as HTMLElement | null)?.id || `part${i}`;
