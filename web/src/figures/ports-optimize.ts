@@ -88,6 +88,10 @@ export default async function mount(root: HTMLElement) {
   let start: [number, number] = [...X0];
   let busy = false;
   let queued = false;
+  // A drag asks for a run from the next animation frame; `again` marks a frame that found a run
+  // still going, so the next frame after that run ends starts one from the newest start.
+  let frame = 0;
+  let again = false;
   const atDefault = () => start[0] === X0[0] && start[1] === X0[1];
 
   function draw(live: Result & { evals: number[][] }) {
@@ -180,8 +184,25 @@ export default async function mount(root: HTMLElement) {
     }
     if (queued) {
       queued = false;
+      again = false;
       void run();
+    } else if (again) {
+      again = false;
+      soon();
     }
+  }
+  /**
+   * Runs from the next animation frame. A drag can move the start many times while one run goes
+   * on; this keeps a single run in flight and starts the next one a frame after the last ends, so
+   * the map redraws at most once a frame and the newest start is always the one that runs.
+   */
+  function soon() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (busy) again = true;
+      else void run();
+    });
   }
 
   seg(root, "method", (m) => {
@@ -192,24 +213,58 @@ export default async function mount(root: HTMLElement) {
     start = [...X0];
     void run();
   });
-  const moveTo = (event: PointerEvent) => {
+
+  /*
+   * Pointing. A mouse or a pen drags the start from the moment it goes down. A finger is left to
+   * the browser for vertical scrolling (`touch-action: pan-y` in 04-ports.css), so a swipe over the
+   * map scrolls the page instead of re-running the minimizer under it. A tap sets the start, and a
+   * drag that begins sideways, which the browser leaves to the page, moves it as a mouse does. On a
+   * touch screen the browser applies the same rule to a pen, so a pen stroke that begins up or
+   * down may scroll the page after setting the start where the pen touched.
+   */
+  const SLOP = 10;
+  // The map's rectangle is read at every event, not kept for a whole drag: the figure slides in
+  // when it is revealed, which moves the map without any scroll or resize to say so.
+  const place = (event: PointerEvent) => {
     const box = map.getBoundingClientRect();
     const fx = (event.clientX - box.left) / box.width;
     const fy = (event.clientY - box.top) / box.height;
-    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return;
+    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return false;
     const round = (v: number) => Math.round(v * 100) / 100;
     start = [round(DOMAIN.x0 + fx * (DOMAIN.x1 - DOMAIN.x0)), round(DOMAIN.y1 - fy * (DOMAIN.y1 - DOMAIN.y0))];
-    void run();
+    return true;
+  };
+  const end = () => {
+    dragging = false;
+    finger = null;
   };
   let dragging = false;
+  // A finger that is down and not yet known to be a tap or a sideways drag.
+  let finger: { id: number; x: number; y: number } | null = null;
   map.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "touch") {
+      if (e.isPrimary) finger = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      return;
+    }
     dragging = true;
     map.setPointerCapture(e.pointerId);
-    moveTo(e);
+    if (place(e)) void run();
   });
-  map.addEventListener("pointermove", (e) => dragging && moveTo(e));
-  map.addEventListener("pointerup", () => (dragging = false));
-  map.addEventListener("pointercancel", () => (dragging = false));
+  map.addEventListener("pointermove", (e) => {
+    if (!dragging && finger?.id === e.pointerId) {
+      const dx = Math.abs(e.clientX - finger.x);
+      if (dx <= SLOP || dx <= Math.abs(e.clientY - finger.y)) return;
+      dragging = true;
+    }
+    if (dragging && place(e)) soon();
+  });
+  map.addEventListener("pointerup", (e) => {
+    const tap = !dragging && finger?.id === e.pointerId && Math.hypot(e.clientX - finger.x, e.clientY - finger.y) <= SLOP;
+    end();
+    if (tap && place(e)) void run();
+  });
+  // The browser took the touch for a scroll or a pinch: the start stays where it was.
+  map.addEventListener("pointercancel", end);
   map.addEventListener("keydown", (e) => {
     const step = e.shiftKey ? 0.5 : 0.1;
     const keys: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };

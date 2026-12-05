@@ -329,6 +329,7 @@ export default async function mount(root: HTMLElement) {
     svg.classList.toggle("focus", i !== null);
     for (const g of $$<SVGGElement>(svg, "g.rg")) g.classList.toggle("hot", Number(g.dataset.i) === i);
   };
+  let tipHtml = "";
   svg.addEventListener("pointermove", (event) => {
     // Values are read only from the exact ridges, never from a frame of the flow.
     if (!drawn || !still) {
@@ -357,7 +358,12 @@ export default async function mount(root: HTMLElement) {
     } else {
       lines.push(`<span>SciPy</span> ${exact(s)}`);
     }
-    tip.innerHTML = lines.join("<br>");
+    // Rebuilt only when the value under the pointer changes; moves within one value only place it.
+    const html = lines.join("<br>");
+    if (html !== tipHtml) {
+      tip.innerHTML = html;
+      tipHtml = html;
+    }
     tip.hidden = false;
     pin.hidden = true;
     const tx = event.clientX - box.left;

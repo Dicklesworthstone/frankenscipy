@@ -63,6 +63,9 @@ export default async function mount(root: HTMLElement) {
   const cache = new Map<string, Surface>();
   let current: { s: Surface; structure: string } | null = null;
   let at = -1;
+  // The sample whose crosshair is drawn and announced, or -1 after a redraw or an unannounced one:
+  // a pointer that stays on it has nothing new to draw.
+  let said = -1;
   let token = 0;
 
   async function load(structure: string) {
@@ -174,12 +177,14 @@ export default async function mount(root: HTMLElement) {
     g += `<line x1="${L}" x2="${W - R}" y1="${LOSS_TOP - 14}" y2="${LOSS_TOP - 14}" stroke="${ACTION.SVDFallback.colour}" stroke-dasharray="6 5" stroke-width="2"/><text class="off" x="${W - R}" y="${LOSS_TOP - 20}" text-anchor="end">SVD: ${svdMin.toFixed(1)} to ${svdMax.toFixed(1)}, off the scale ↑</text>`;
     g += `<g data-cross></g><rect data-hit x="${L}" y="${LOSS_TOP - 20}" width="${W - L - R}" height="${POST_BOT - LOSS_TOP + 20}" fill="transparent"/>`;
     svg.innerHTML = g;
+    said = -1;
     svg.querySelector("[data-hit]")!.addEventListener("pointermove", (e) => {
       if (!current) return;
       const box = svg.getBoundingClientRect();
       const vx = (((e as PointerEvent).clientX - box.left) / box.width) * W;
       const lg = XMIN + ((vx - L) / (W - L - R)) * (XMAX - XMIN);
-      point(Math.round(((lg - XMIN) / (XMAX - XMIN)) * (current.s.logs.length - 1)), true);
+      const i = Math.max(0, Math.min(current.s.logs.length - 1, Math.round(((lg - XMIN) / (XMAX - XMIN)) * (current.s.logs.length - 1))));
+      if (i !== said) point(i, true);
     });
   }
 
@@ -210,6 +215,7 @@ export default async function mount(root: HTMLElement) {
       chip(cx + (flip ? -10 : 10), POST_TOP + 15, post, side, "cval post", 6.3) +
       chip(Math.max(L + 40, Math.min(W - R - 40, cx)), POST_BOT + 20, `rcond ${power(10 ** lg, 2)}`, "middle", "cval axis", 6.9);
     if (announce) read.textContent = `rcond ${power(10 ** lg, 2)}: picks ${ACTION[pick].short}. ${dots.map(([a, l]) => `${ACTION[a].short} ${l.toFixed(3)}`).join(", ")}. ${post}.`;
+    said = announce ? at : -1;
   }
 
   svg.setAttribute("tabindex", "0");

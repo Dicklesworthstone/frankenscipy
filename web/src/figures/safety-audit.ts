@@ -241,6 +241,7 @@ export default async function mount(root: HTMLElement) {
   }
 
   /* An event's JSON line, on hover. */
+  let tipHtml = "";
   plot.addEventListener("pointermove", (e) => {
     if (!now) return;
     const b = svg.getBoundingClientRect();
@@ -252,7 +253,12 @@ export default async function mount(root: HTMLElement) {
       tip.hidden = true;
       return;
     }
-    tip.innerHTML = `<code>${jsonLine(now.events[r.i])}</code>`;
+    // Rebuilt only when the event under the pointer changes, so moves within one row write nothing.
+    const html = `<code>${jsonLine(now.events[r.i])}</code>`;
+    if (html !== tipHtml) {
+      tip.innerHTML = html;
+      tipHtml = html;
+    }
     tip.hidden = false;
     const tw = tip.offsetWidth;
     tip.style.left = `${clamp(r.x + r.w - tw, 4, width - tw - 4)}px`;

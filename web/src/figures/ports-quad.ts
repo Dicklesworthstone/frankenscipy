@@ -197,6 +197,7 @@ export default async function mount(root: HTMLElement) {
     for (const r of $$<SVGRectElement>(svg, ".pq-panel, .pq-bar")) r.classList.toggle("hot", Number(r.dataset.i) === i);
     for (const r of $$(rows, "tr")) r.classList.toggle("hot", Number(r.dataset.i) === i);
   };
+  let tipHtml = "";
   svg.addEventListener("pointermove", (event) => {
     const target = (event.target as Element).closest<SVGRectElement>(".pq-panel, .pq-bar");
     if (!target || !live) {
@@ -207,7 +208,13 @@ export default async function mount(root: HTMLElement) {
     const i = Number(target.dataset.i);
     highlight(i);
     const rank = live.iord.indexOf(i) + 1;
-    tip.innerHTML = `<b>[${exact(live.alist[i]!)}, ${exact(live.blist[i]!)}]</b><br><span>integral</span> ${exact(live.rlist[i]!)}<br><span>error</span> ${sci(live.elist[i]!, 3)}<br><span>rank</span> ${rank} of ${live.last}`;
+    // Rebuilt only when the panel under the pointer changes; moves within one panel only place it,
+    // so the reads below find the layout already done.
+    const html = `<b>[${exact(live.alist[i]!)}, ${exact(live.blist[i]!)}]</b><br><span>integral</span> ${exact(live.rlist[i]!)}<br><span>error</span> ${sci(live.elist[i]!, 3)}<br><span>rank</span> ${rank} of ${live.last}`;
+    if (html !== tipHtml) {
+      tip.innerHTML = html;
+      tipHtml = html;
+    }
     tip.hidden = false;
     const box = plot.getBoundingClientRect();
     const tx = event.clientX - box.left;

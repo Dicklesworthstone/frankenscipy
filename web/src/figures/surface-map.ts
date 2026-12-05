@@ -131,6 +131,7 @@ export default async function mount(root: HTMLElement) {
     const hit = cellAt(m, ((e.clientX - box.left) * m.width) / box.width, ((e.clientY - box.top) * m.height) / box.height);
     return hit ? order[hit.block.m]![hit.j]! : null;
   };
+  let tipHtml = "";
   svg.addEventListener("pointermove", (e) => {
     if (e.pointerType === "touch") return;
     const r = rowAt(e);
@@ -139,7 +140,12 @@ export default async function mount(root: HTMLElement) {
       ring();
     }
     if (!r || r === held) return void (tip.hidden = true);
-    tip.innerHTML = `<b>${esc(r[1])}</b><span class="${r[2]}">${esc(STATUS[r[2]].short)}</span>`;
+    // Rebuilt only when the name under the pointer changes; moves within one square only place it.
+    const html = `<b>${esc(r[1])}</b><span class="${r[2]}">${esc(STATUS[r[2]].short)}</span>`;
+    if (html !== tipHtml) {
+      tip.innerHTML = html;
+      tipHtml = html;
+    }
     tip.hidden = false;
     const box = chart.getBoundingClientRect();
     tip.style.left = `${clamp(e.clientX - box.left + 14, 4, box.width - tip.offsetWidth - 4)}px`;

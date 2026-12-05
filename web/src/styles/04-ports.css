@@ -259,7 +259,9 @@
   border-radius: 1rem;
   overflow: hidden;
   cursor: crosshair;
-  touch-action: none;
+  /* A finger swiping up or down over the map scrolls the page; ports-optimize.ts sets the start
+     on a tap or a sideways drag, which the browser leaves to the page. */
+  touch-action: pan-y;
   background: #0b1320;
 }
 .po-map canvas,

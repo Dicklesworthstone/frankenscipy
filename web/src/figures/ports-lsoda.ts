@@ -214,9 +214,12 @@ export default async function mount(root: HTMLElement) {
     placeCursor();
     tip.textContent = `t = ${when(t[at]!)} s · ${method(live.mused[i]!, live.nqu[i]!).replace(" ", ", order ")}`;
     tip.hidden = false;
+    placeTip();
+    if (slider.value !== at) slider.set(at);
+  }
+  function placeTip() {
     const cx = geom.x(at);
     tip.style.left = `${Math.min(Math.max(8, cx - tip.offsetWidth / 2), geom.w - tip.offsetWidth - 8)}px`;
-    if (slider.value !== at) slider.set(at);
   }
 
   const slider = range(root, "at", (v) => String(v), (v) => select(v));
@@ -232,7 +235,10 @@ export default async function mount(root: HTMLElement) {
         best = k;
       }
     }
-    select(best);
+    // Every redraw selects `at` again, so the read-outs, cursor and tip already show it: a pointer
+    // that stays on the same output only re-places the tip, without rewriting the read-outs.
+    if (best !== at) select(best);
+    else placeTip();
   };
   let dragging = false;
   plot.addEventListener("pointerdown", (e) => {
