@@ -76,8 +76,9 @@ function asset(file: string) {
 }
 
 /* ---------- Scripts ---------- */
-// The engine runs in a worker of its own (client/engine-worker.ts), a classic script so that every
-// browser with WebAssembly can start it. It is bundled first, so the page can be given its hashed name.
+// The engine runs in a worker of its own (client/engine-worker.ts), a classic script, since some
+// browsers took years longer to start module workers. It is bundled first, so the page can be given
+// its hashed name.
 const workerBundle = await Bun.build({
   entrypoints: [join(root, "src/client/engine-worker.ts")],
   target: "browser",

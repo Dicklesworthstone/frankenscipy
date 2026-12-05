@@ -31,7 +31,7 @@ to run under any other version.
 | `src/figures/<chapter>-<name>.ts` | One module per figure, `export default function mount(root)`; `lib.ts` holds shared helpers |
 | `src/styles/NN-<chapter>.css` | One stylesheet per chapter, appended to `static/home.css` |
 | `src/data.ts` | Facts read from the repository at build time: counts of crates, tests, diff files, tolerances, the census |
-| `src/client/` | The page script: figure loading, the WASI shim, the engine bridge, recorded-data fetches |
+| `src/client/` | The page script: figure loading, the engine bridge, the worker that runs the engine through the WASI shim, recorded-data fetches |
 | `engine/` | `fsci-web`, a WASI command over the real crates: one JSON request on stdin, one reply on stdout. One cargo feature and one module per chapter (`src/<chapter>.rs`) |
 | `tools/rec_<chapter>.py` | What SciPy returns for each figure's inputs, written to `static/data/<name>.json` |
 | `static/` | `site.css` and `site.js` (every page), `home.css` (shared components), the icon, recorded data |
