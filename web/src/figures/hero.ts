@@ -298,6 +298,46 @@ export default async function mount(root: HTMLElement) {
     false,
   );
 
+  /* ---------- The live dot ---------- */
+  // The dot beside "Live" pulses through its box-shadow, which the browser works out and repaints on
+  // the main thread in every frame, on screen or not, so a page scrolled far below the hero went on
+  // drawing frames for it. Once the label is above the window the pulse is paused, and when the
+  // label comes back the pulse is given back its own start time, so every frame shows what it would
+  // have shown had the pulse never stopped. The check runs in the scroll event, ahead of the frame it
+  // decides, and reads layout that site.js's scroll handler has already brought up to date; it runs
+  // on a resize too, since a new width can move the label without a scroll.
+  if (!reduced) {
+    const label = liveLabel.parentElement!;
+    const dot = $(label, "i");
+    const held = new WeakMap<Animation, CSSNumberish>();
+    let above = false;
+    const pulse = () => {
+      for (const a of dot.getAnimations()) {
+        if (above) {
+          if (a.playState !== "running" || a.startTime === null) continue;
+          held.set(a, a.startTime);
+          a.pause();
+        } else if (held.has(a)) {
+          const start = held.get(a)!;
+          held.delete(a);
+          a.play();
+          a.startTime = start;
+        }
+      }
+    };
+    const look = (again = false) => {
+      const now = label.getBoundingClientRect().bottom < 0;
+      if (now === above && !again) return;
+      above = now;
+      pulse();
+    };
+    addEventListener("scroll", () => look(), { passive: true });
+    addEventListener("resize", () => look());
+    // A pulse that starts while the label is out of sight (the engine answered after the reader
+    // scrolled on, or the hero mounted as the reader came back up the page) is paused as it starts.
+    dot.addEventListener("animationstart", () => look(true));
+  }
+
   pause.addEventListener("click", () => {
     userPaused = !userPaused;
     pause.setAttribute("aria-pressed", String(userPaused));
