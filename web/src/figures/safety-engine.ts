@@ -3,7 +3,7 @@
  * engine reports, a pulse along it for each call, and a strip of live numbers: size on the wire,
  * compile time, and the calls the page has made.
  */
-import { call, engineUrl, onCall, stats } from "../client/engine";
+import { call, engineEntry, onCall, stats } from "../client/engine";
 import { $, failed, fmt, reduced } from "./lib";
 
 const kb = (bytes: number) => (bytes >= 1024 * 1024 ? `${fmt(bytes / 1024 / 1024, 2)} MB` : `${fmt(bytes / 1024, bytes < 100 * 1024 ? 1 : 0)} KB`);
@@ -126,11 +126,11 @@ export default async function mount(root: HTMLElement) {
   }
 
   // Resource Timing knows what the engine cost on the wire: encodedBodySize is the bytes as sent
-  // (brotli on the real site), decodedBodySize the module after decompression. On the last try,
-  // a number the browser did not report shows as a dash rather than an ellipsis forever.
+  // (brotli on the real site), decodedBodySize the module after decompression. The engine's worker
+  // fetched it, so the entry comes from the worker (engineEntry). On the last try, a number the
+  // browser did not report shows as a dash rather than an ellipsis forever.
   const sizes = (last: boolean) => {
-    const url = new URL(engineUrl(), location.href).href;
-    const entry = performance.getEntriesByName(url)[0] as PerformanceResourceTiming | undefined;
+    const entry = engineEntry();
     if (entry?.encodedBodySize) {
       const compressed = entry.encodedBodySize < entry.decodedBodySize;
       set("size", kb(entry.encodedBodySize), compressed ? `Compressed over the network: ${Math.round((100 * entry.encodedBodySize) / entry.decodedBodySize)}% of the module’s size` : "Sent uncompressed");

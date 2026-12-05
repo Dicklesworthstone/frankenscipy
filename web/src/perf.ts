@@ -157,6 +157,16 @@ async function load(context: BrowserContext, d: Device) {
       heapMB: (performance as any).memory ? (performance as any).memory.usedJSHeapSize / 1048576 : null,
     };
   });
+  // The engine is fetched by its worker, so its Resource Timing entry is in the worker's timeline.
+  for (const w of page.workers()) {
+    const res = await w
+      .evaluate(() => (performance.getEntriesByType("resource") as PerformanceResourceTiming[]).map((r) => ({ name: r.name, size: r.transferSize || r.encodedBodySize, ms: r.responseEnd - r.startTime })))
+      .catch(() => []);
+    for (const r of res.filter((r) => /\.wasm/.test(r.name))) {
+      m.bytes.wasm = (m.bytes.wasm ?? 0) + r.size;
+      m.wasmMs ??= r.ms;
+    }
+  }
   await cdp.detach();
   await page.close();
   return m;

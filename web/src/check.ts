@@ -1,6 +1,7 @@
 /**
- * Checks a build in out/: every internal link and anchor resolves, ids are unique, each page has one
- * h1 and a described share card, and every recorded dataset was produced by the pinned SciPy.
+ * Checks a build in out/: every internal link and anchor resolves, every file the scripts name was
+ * written, ids are unique, each page has one h1 and a described share card, and every recorded
+ * dataset was produced by the pinned SciPy.
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -77,6 +78,18 @@ for (const [from, { links }] of pages) {
 }
 assert.deepEqual([...new Set(missing)], [], "Broken internal links");
 
+// The scripts name files that no page links to: the engine, the worker that runs it, the recorded data.
+let named = 0;
+const unbuilt: string[] = [];
+for (const path of new Bun.Glob("assets/*.js").scanSync({ cwd: out })) {
+  for (const [ref] of readFileSync(join(out, path), "utf8").matchAll(/\/(?:assets|wasm|data)\/[\w.-]+\.(?:js|wasm|json)\b/g)) {
+    if (!statSync(join(out, ref), { throwIfNoEntry: false })?.isFile()) unbuilt.push(`/${path} → ${ref}`);
+    named++;
+  }
+}
+assert.deepEqual(unbuilt, [], "Scripts name files the build did not write");
+assert(named > 0, "The scripts name no engine, worker or data files");
+
 // Every recorded dataset says which SciPy produced it, and it is the pinned pair.
 let datasets = 0;
 for (const file of readdirSync(join(root, "static/data")).filter((f) => f.endsWith(".json"))) {
@@ -84,4 +97,4 @@ for (const file of readdirSync(join(root, "static/data")).filter((f) => f.endsWi
   assert(p && p.scipy === "1.17.1" && p.numpy === "2.4.3", `${file} was not recorded with SciPy 1.17.1 / NumPy 2.4.3`);
   datasets++;
 }
-console.log(`Checked ${pages.size} pages, ${checked} internal references and ${datasets} recorded datasets.`);
+console.log(`Checked ${pages.size} pages, ${checked} internal references, ${named} files named by scripts and ${datasets} recorded datasets.`);

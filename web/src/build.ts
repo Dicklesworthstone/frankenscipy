@@ -76,6 +76,19 @@ function asset(file: string) {
 }
 
 /* ---------- Scripts ---------- */
+// The engine runs in a worker of its own (client/engine-worker.ts), a classic script so that every
+// browser with WebAssembly can start it. It is bundled first, so the page can be given its hashed name.
+const workerBundle = await Bun.build({
+  entrypoints: [join(root, "src/client/engine-worker.ts")],
+  target: "browser",
+  format: "iife",
+  minify: true,
+  naming: "[name]-[hash].[ext]",
+});
+if (!workerBundle.success || workerBundle.outputs.length !== 1) throw new AggregateError(workerBundle.logs, "The engine's worker did not bundle");
+const engineWorker = `/assets/${workerBundle.outputs[0]!.path.replace(/^\.?\//, "")}`;
+emit(engineWorker, new Uint8Array(await workerBundle.outputs[0]!.arrayBuffer()));
+
 // Every module in src/figures/ with a default export draws the figure of the same name; lib.ts,
 // files whose names start with an underscore, and helpers without a default export are left out.
 // With ONLY set, the hero's figures and that chapter's are bundled.
@@ -105,7 +118,7 @@ const bundle = await Bun.build({
   splitting: true,
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
-  define: { FSCI_WEB_WASM: JSON.stringify(wasm), FSCI_DATA: JSON.stringify(data) },
+  define: { FSCI_WEB_WASM: JSON.stringify(wasm), FSCI_ENGINE_WORKER: JSON.stringify(engineWorker), FSCI_DATA: JSON.stringify(data) },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
 let client = "";
