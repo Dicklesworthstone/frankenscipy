@@ -1,0 +1,695 @@
+@font-face {
+  font-family: Inter;
+  src: url(/fonts/inter-latin.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC,
+    U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: Inter;
+  src: url(/fonts/inter-greek.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0370-03FF;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url(/fonts/mono-latin.woff2) format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC,
+    U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url(/fonts/mono-greek.woff2) format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+0370-03FF;
+}
+
+:root {
+  color-scheme: dark;
+  --ink: #05080c;
+  --raise: #090e15;
+  --panel: #0c131c;
+  --panel-2: #101925;
+  --line: rgb(190 210 230 / 0.09);
+  --line-2: rgb(190 210 230 / 0.17);
+  --line-3: rgb(190 210 230 / 0.3);
+  --text: #e9eef5;
+  --soft: #c3ccd8;
+  --muted: #94a1b2;
+  --faint: #7a8799;
+  /* Viridis, matplotlib's default colormap, brightened to read on the dark page. The chapters
+     walk along it from blue to yellow, and every sequential map on the page uses it. */
+  --v-blue: #6f9ce8;
+  --v-cyan: #3cc4d2;
+  --v-teal: #2fd0a4;
+  --v-green: #63d97e;
+  --v-lime: #a6dd3c;
+  --v-yellow: #fde725;
+  --viridis: linear-gradient(90deg, #46327e, #365c8d 18%, #277f8e 36%, #1fa187 54%, #4ac16d 72%, #a0da39 88%, #fde725);
+  --accent: #c8e04a;
+  /* What happened to a value, a check or a claim. */
+  --ok: #5fd38d;
+  --warn: #f6c453;
+  --refuse: #ff6b81;
+  --chapter: #c8e04a;
+  --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans Math", sans-serif;
+  --mono:
+    "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans Math", monospace;
+  --gutter: max(clamp(1rem, 4vw, 2rem), env(safe-area-inset-left), env(safe-area-inset-right));
+  --wide: 84rem;
+  --inset: clamp(1.1rem, 2.6vw, 2.1rem);
+  --radius: 1.25rem;
+  --ease: cubic-bezier(0.19, 1, 0.22, 1);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+html {
+  background: var(--ink);
+  scroll-padding-top: 6rem;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  scrollbar-color: rgb(130 150 180 / 0.35) transparent;
+}
+/* On a very large screen everything grows together, so the page still fills it. */
+@media (min-width: 1921px) {
+  html {
+    font-size: min(0.8334vw, 1.4rem);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:focus-within {
+    scroll-behavior: smooth;
+  }
+}
+body {
+  margin: 0;
+  min-height: 100svh;
+  background: var(--ink);
+  color: var(--text);
+  font: 400 1rem/1.65 var(--sans);
+  font-optical-sizing: auto;
+  font-feature-settings: "cv11", "ss03", "calt";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  overflow-x: clip;
+}
+/* A little film grain keeps the large dark fields from banding. */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  pointer-events: none;
+  opacity: 0.035;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+/* Not on phones: Safari would take the grain for the top of the page and leave text showing behind the clock. */
+@media (max-width: 899px) {
+  body::after {
+    content: none;
+  }
+}
+h1,
+h2,
+h3,
+h4,
+h5,
+p,
+figure,
+ul,
+ol,
+dl,
+dd,
+blockquote,
+pre {
+  margin: 0;
+}
+ul,
+ol {
+  padding: 0;
+  list-style: none;
+}
+img,
+svg,
+canvas {
+  display: block;
+  max-width: 100%;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+[hidden] {
+  display: none !important;
+}
+::selection {
+  background: rgb(47 208 164 / 0.32);
+}
+:focus-visible {
+  outline: 2px solid var(--v-yellow);
+  outline-offset: 3px;
+  border-radius: 0.5rem;
+}
+:focus:not(:focus-visible) {
+  outline: none;
+}
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.wrap {
+  width: 100%;
+  max-width: calc(var(--wide) + 2 * var(--gutter));
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+/* ---------- Type ---------- */
+.d1,
+.d2,
+.d3 {
+  font-weight: 800;
+  text-wrap: balance;
+  color: #fff;
+}
+.d1 {
+  font-size: clamp(3rem, 7.3vw, 7rem);
+  line-height: 0.94;
+  letter-spacing: -0.052em;
+}
+.d2 {
+  font-size: clamp(2.5rem, 5.6vw, 5rem);
+  line-height: 0.97;
+  letter-spacing: -0.047em;
+}
+.d3 {
+  font-size: clamp(1.9rem, 3.4vw, 3rem);
+  line-height: 1.03;
+  letter-spacing: -0.04em;
+}
+em.g {
+  font-style: normal;
+  color: var(--accent);
+}
+/* slop-ok(S2): the hero's one gradient phrase is viridis itself, the colormap the page is built on. */
+.d1 em.g {
+  background: linear-gradient(96deg, #6f9ce8 0%, #2fc6b0 36%, #8fdc52 70%, #fde725 100%);
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  padding-bottom: 0.09em;
+  margin-bottom: -0.09em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.lede {
+  font-size: clamp(1.06rem, 1.45vw, 1.28rem);
+  line-height: 1.62;
+  color: var(--soft);
+  text-wrap: pretty;
+}
+.micro {
+  font: 500 0.6875rem/1.4 var(--mono);
+  letter-spacing: 0.17em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.micro.asis {
+  text-transform: none;
+  letter-spacing: 0.03em;
+  font-size: 0.75rem;
+}
+.num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.txt {
+  color: #8ee0c4;
+  text-decoration: underline;
+  text-decoration-color: rgb(142 224 196 / 0.35);
+  text-underline-offset: 0.22em;
+  text-decoration-thickness: 1px;
+  transition: text-decoration-color 0.2s;
+}
+.txt:hover {
+  text-decoration-color: #8ee0c4;
+}
+code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+}
+
+/* ---------- Buttons ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  min-height: 3rem;
+  padding: 0.65rem 1.3rem;
+  border-radius: 1rem;
+  border: 1px solid var(--line-2);
+  background: rgb(255 255 255 / 0.03);
+  color: #fff;
+  font-weight: 700;
+  font-size: 0.95rem;
+  letter-spacing: -0.01em;
+  transition:
+    background-color 0.25s,
+    border-color 0.25s,
+    transform 0.35s var(--ease),
+    box-shadow 0.35s;
+}
+.btn svg {
+  width: 1.05em;
+  height: 1.05em;
+  flex: none;
+}
+.btn:hover {
+  border-color: var(--line-3);
+  background: rgb(255 255 255 / 0.06);
+  transform: translateY(-1px);
+}
+.btn.go {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #111603;
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.1) inset,
+    0 10px 44px -8px rgb(200 224 74 / 0.4);
+}
+.btn.go:hover {
+  background: #d8ec5c;
+  border-color: #d8ec5c;
+}
+.btn.ghost {
+  background: none;
+}
+.btn.sm {
+  min-height: 2.5rem;
+  padding: 0.4rem 0.9rem;
+  border-radius: 0.8rem;
+  font-size: 0.85rem;
+}
+.btn:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+/* ---------- Header ---------- */
+/* Shared by the home page, the library and the error page. */
+.kick {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin-bottom: 1.2rem;
+  font: 500 0.72rem/1.4 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--soft);
+}
+.cta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1.9rem;
+}
+.skip {
+  position: fixed;
+  z-index: 120;
+  top: 0.6rem;
+  left: 0.6rem;
+  padding: 0.6rem 1rem;
+  border-radius: 0.8rem;
+  background: var(--accent);
+  color: #111603;
+  font-weight: 700;
+  transform: translateY(-5rem);
+}
+.skip:focus {
+  transform: none;
+}
+/* Edge to edge, so that a phone's status bar takes its color and the brand stands on the page's left edge. */
+.top {
+  position: fixed;
+  z-index: 80;
+  inset: 0 0 auto;
+  padding-top: env(safe-area-inset-top);
+  border-bottom: 1px solid transparent;
+  transition:
+    background-color 0.3s,
+    border-color 0.3s;
+}
+.scrolled .top,
+.solid .top {
+  background: rgb(6 9 14 / 0.94);
+  border-color: var(--line);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+}
+.bar {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: calc(var(--wide) + 2 * var(--gutter));
+  min-height: 4.25rem;
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+.brand {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex: none;
+  font-weight: 800;
+  font-size: 0.98rem;
+  letter-spacing: -0.025em;
+  color: #fff;
+}
+.brand .mark {
+  margin-left: -0.4rem;
+  width: 2.1rem;
+  height: 1.7rem;
+  overflow: visible;
+}
+.mark .br {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.mark .wv {
+  fill: none;
+  stroke-width: 2.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.chapters {
+  grid-column: 2;
+  display: flex;
+  justify-content: center;
+  gap: 0.1rem;
+  min-width: 0;
+}
+.chapters a {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 0.8rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--muted);
+  white-space: nowrap;
+  transition:
+    color 0.2s,
+    background-color 0.2s;
+}
+.chapters a:hover {
+  color: #fff;
+  background: rgb(255 255 255 / 0.04);
+}
+.chapters a[aria-current] {
+  color: #fff;
+  background: rgb(255 255 255 / 0.065);
+}
+.chapters .num {
+  font-size: 0.68rem;
+  color: var(--faint);
+}
+.joint {
+  position: relative;
+  flex: none;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  border: 1.5px solid var(--chapter);
+  opacity: 0.55;
+  transition:
+    opacity 0.3s,
+    box-shadow 0.3s;
+}
+.joint::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  background: var(--chapter);
+}
+a:hover > .joint,
+[aria-current] > .joint,
+.joint.on {
+  opacity: 1;
+  box-shadow: 0 0 14px color-mix(in srgb, var(--chapter) 70%, transparent);
+}
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  grid-column: 3;
+  justify-self: end;
+}
+kbd {
+  font: 500 0.68rem/1 var(--mono);
+  padding: 0.28rem 0.4rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.4rem;
+  color: var(--muted);
+  background: rgb(255 255 255 / 0.03);
+}
+.progress {
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.4s;
+}
+.scrolled .progress {
+  opacity: 1;
+}
+.progress i {
+  display: block;
+  height: 100%;
+  transform-origin: left;
+  transform: scaleX(0);
+  /* How far down the page: along the colormap the chapters are coloured from. */
+  background: var(--viridis);
+}
+.tools .crates {
+  white-space: nowrap;
+}
+.tools .crates svg {
+  color: var(--muted);
+}
+/* Seven chapter links: the nav takes what the brand and the tools leave, at every width. */
+.bar {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.chapters {
+  gap: 0.1rem;
+}
+.chapters a {
+  gap: 0.42rem;
+  padding-inline: 0.6rem;
+  font-size: 0.82rem;
+}
+@media (max-width: 1279px) {
+  .tools .crates {
+    display: none;
+  }
+  .chapters a {
+    padding-inline: 0.45rem;
+    font-size: 0.78rem;
+  }
+}
+.menu {
+  display: none;
+}
+/* Seven chapters fit the bar from 1000px; below that the menu holds them. */
+@media (max-width: 999px) {
+  .chapters {
+    display: none;
+  }
+  .scrolled .top,
+  .solid .top {
+    background: #070b11;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .bar {
+    grid-template-columns: 1fr auto;
+    min-height: 3.6rem;
+  }
+  .tools {
+    grid-column: 2;
+  }
+  .menu {
+    display: block;
+  }
+  .menu summary {
+    display: grid;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    margin-right: -0.6rem;
+    border-radius: 0.85rem;
+    color: #fff;
+    cursor: pointer;
+    list-style: none;
+  }
+  .menu summary::-webkit-details-marker {
+    display: none;
+  }
+  .menu summary svg {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+  .menu nav {
+    position: absolute;
+    inset: 100% 0 auto;
+    display: grid;
+    max-height: calc(100svh - 4rem);
+    padding: 0.4rem var(--gutter) 1.2rem;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border-bottom: 1px solid var(--line-2);
+    background: #070b11;
+    box-shadow: 0 40px 60px -20px rgb(0 0 0 / 0.8);
+  }
+  .top:has(.menu[open]) {
+    background: #070b11;
+  }
+  .menu nav a:not(.btn) {
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    min-height: 3.1rem;
+    border-bottom: 1px solid var(--line);
+    font-size: 1.06rem;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+  .menu nav .btn {
+    margin-top: 1.1rem;
+  }
+}
+@media (max-width: 599px) {
+  .tools > .btn {
+    display: none;
+  }
+}
+/* ---------- Footer ---------- */
+footer.end {
+  position: relative;
+  border-top: 1px solid var(--line);
+  padding: clamp(2.8rem, 5vw, 4rem) 0 calc(2.6rem + env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.015), transparent 60%);
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+/* The colormap the chapters walk along, once more, across the foot of the page. */
+footer.end::before {
+  content: "";
+  position: absolute;
+  inset: -1px 0 auto;
+  height: 1px;
+  background: var(--viridis);
+  opacity: 0.6;
+}
+.end-grid {
+  display: grid;
+  gap: 2rem 3rem;
+  grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 899px) {
+  .end-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .end-brand {
+    grid-column: 1 / -1;
+  }
+}
+.end-brand p {
+  max-width: 24rem;
+  margin-top: 0.9rem;
+  line-height: 1.6;
+}
+.end .brand {
+  font-size: 0.98rem;
+}
+.end-col .micro {
+  margin-bottom: 0.8rem;
+  color: var(--faint);
+}
+.end-col ul {
+  display: grid;
+  gap: 0.15rem;
+}
+.end-col a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 2rem;
+  color: var(--soft);
+  transition: color 0.2s;
+}
+.end-col a:hover {
+  color: #fff;
+}
+.end-col .joint {
+  width: 0.55rem;
+  height: 0.55rem;
+}
+.end-build dl {
+  display: grid;
+  gap: 0.5rem;
+}
+.end-build dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+.end-build dt {
+  color: var(--faint);
+}
+.end-build dd {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--soft);
+  text-align: right;
+}
+

@@ -1,0 +1,483 @@
+/* ---------- 06 Speed: the scoreboard ---------- */
+.sbc {
+  display: grid;
+  gap: 1.1rem;
+}
+@media (min-width: 1000px) {
+  .sbc {
+    grid-template-columns: minmax(0, 1fr) 19.5rem;
+    gap: 1.9rem;
+  }
+}
+.sbc-chart {
+  min-width: 0;
+}
+.sbc-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.sbc-svg:focus {
+  outline: none;
+}
+.sbc-side.win {
+  fill: rgb(122 209 81 / 0.035);
+}
+.sbc-side.loss {
+  fill: rgb(255 107 129 / 0.045);
+}
+.sbc-grid {
+  stroke: rgb(190 210 230 / 0.09);
+}
+.sbc-grid.one {
+  stroke: rgb(230 236 245 / 0.6);
+  stroke-width: 1.5;
+}
+.sbc-grid.bar3 {
+  stroke: color-mix(in srgb, var(--chapter) 60%, transparent);
+  stroke-dasharray: 3 4;
+}
+.sbc-tick {
+  fill: var(--faint);
+}
+.sbc-tick.one {
+  fill: var(--soft);
+}
+.sbc-tick.bar3 {
+  fill: var(--chapter);
+}
+.sbc-dir {
+  font-family: var(--sans);
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+.sbc-dir.win {
+  fill: #b5e86a;
+}
+.sbc-dir.loss {
+  fill: #ff8c9e;
+}
+.sbc-row {
+  cursor: pointer;
+  outline: none;
+}
+.sbc-hit {
+  fill: transparent;
+  transition: fill 0.2s;
+}
+.sbc-row:hover .sbc-hit {
+  fill: rgb(255 255 255 / 0.035);
+}
+.sbc-row[aria-selected="true"] .sbc-hit {
+  fill: rgb(255 255 255 / 0.075);
+  stroke: color-mix(in srgb, var(--chapter) 38%, transparent);
+}
+.sbc-row:focus-visible .sbc-hit {
+  stroke: var(--v-yellow);
+  stroke-width: 2;
+}
+/* A halo in the page's colour, so the gridlines pass behind the words rather than through them. */
+.sbc-name,
+.sbc-val:not(.in) {
+  paint-order: stroke;
+  stroke: #080d16;
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+.sbc-name {
+  fill: var(--soft);
+}
+.sbc-row[aria-selected="true"] .sbc-name {
+  fill: #fff;
+  font-weight: 650;
+}
+.sbc-val {
+  font-weight: 650;
+}
+.win .sbc-val {
+  fill: #c6ef8f;
+}
+.loss .sbc-val {
+  fill: #ff9aab;
+}
+.sbc-val.in {
+  fill: #05080c;
+}
+.sbc-ci {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.85);
+  stroke-width: 1.3;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sbc-svg.grow .sbc-fill {
+    transform: scaleX(0);
+    transform-box: fill-box;
+    transition: transform 0.9s var(--ease) calc(var(--i) * 35ms);
+  }
+  .sbc-svg.grow .win .sbc-fill {
+    transform-origin: left center;
+  }
+  .sbc-svg.grow .loss .sbc-fill {
+    transform-origin: right center;
+  }
+  .sbc-svg.grow.grown .sbc-fill {
+    transform: none;
+  }
+  .sbc-svg.grow :is(.sbc-val, .sbc-ci) {
+    opacity: 0;
+    transition: opacity 0.4s ease calc(0.55s + var(--i) * 35ms);
+  }
+  .sbc-svg.grow.grown :is(.sbc-val, .sbc-ci) {
+    opacity: 1;
+  }
+}
+
+/* The panel: what was timed, the factor, then the setup and the source. */
+.sbc-panel {
+  position: relative;
+  min-width: 0;
+}
+.sbc-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.15rem 1rem;
+}
+.sbc-k {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin-bottom: 0.3rem;
+  font-size: 0.72rem;
+  white-space: nowrap;
+  color: var(--faint);
+}
+.sbc-grp {
+  padding: 0.1rem 0.5rem;
+  border-radius: 0.4rem;
+  background: rgb(255 255 255 / 0.06);
+  font: 600 0.64rem/1.5 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--soft);
+}
+.sbc-what {
+  grid-column: 1;
+  min-width: 0;
+}
+.sbc-what code {
+  display: block;
+  font: 650 0.95rem/1.3 var(--mono);
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+.sbc-what small {
+  display: block;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+.sbc-big {
+  grid-column: 2;
+  grid-row: 2;
+  display: grid;
+  justify-items: end;
+  text-align: right;
+}
+.sbc-big b {
+  font-size: 2rem;
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+.sbc-big.win b {
+  color: #b5e86a;
+}
+.sbc-big.loss b {
+  color: #ff8c9e;
+}
+.sbc-big span {
+  margin-top: 0.25rem;
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+.sbc-body {
+  display: grid;
+  gap: 0.55rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.sbc-body code {
+  font-size: 0.8rem;
+}
+.sbc-read {
+  color: var(--muted);
+}
+.sbc-src {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.9rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.76rem;
+  color: var(--faint);
+}
+@media (min-width: 1000px) {
+  .sbc-panel {
+    align-self: start;
+    padding: 1.05rem 1.15rem 1.1rem;
+    border: 1px solid var(--line-2);
+    border-radius: 1.05rem;
+    background: rgb(9 14 24 / 0.94);
+    box-shadow: 0 18px 40px -18px rgb(0 0 0 / 0.7);
+    transform: translateY(var(--y, 0px));
+    transition: transform 0.5s var(--ease);
+  }
+  /* The notch, level with the picked row. */
+  .sbc-panel::before {
+    content: "";
+    position: absolute;
+    top: calc(var(--n, 2rem) - 0.4rem);
+    left: -0.43rem;
+    width: 0.8rem;
+    height: 0.8rem;
+    border: solid var(--line-2);
+    border-width: 0 0 1px 1px;
+    background: rgb(9 14 24);
+    transform: rotate(45deg);
+    transition: top 0.5s var(--ease);
+  }
+  .sbc-body {
+    margin-top: 0.85rem;
+  }
+}
+/* Below that, the chart takes the width and the panel's top half rides the foot of the screen. */
+@media (max-width: 999px) {
+  .sbc-panel {
+    display: contents;
+  }
+  .sbc-head {
+    position: sticky;
+    bottom: 0.6rem;
+    z-index: 2;
+    padding: 0.65rem 0.85rem 0.7rem;
+    border: 1px solid color-mix(in srgb, var(--chapter) 28%, var(--line-2));
+    border-radius: 0.95rem;
+    background: rgb(9 14 24 / 0.93);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    box-shadow: 0 -10px 30px -8px rgb(0 0 0 / 0.6);
+  }
+  .sbc-big b {
+    font-size: 1.6rem;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sbc-panel,
+  .sbc-panel::before {
+    transition: none;
+  }
+}
+
+/* ---------- 06 Speed: the loop ---------- */
+.lp {
+  display: grid;
+  gap: 1.1rem 1.4rem;
+}
+@media (min-width: 900px) {
+  .lp {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.lp-case {
+  min-width: 0;
+  padding: 0.95rem 1rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.2);
+}
+.lp-case.kept {
+  border-color: rgb(122 209 81 / 0.2);
+}
+.lp-case.reverted {
+  border-color: rgb(255 107 129 / 0.2);
+}
+.lp-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.65rem;
+  margin-bottom: 0.7rem;
+}
+.lp-head b {
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.lp-head .txt {
+  margin-left: auto;
+  font-size: 0.8rem;
+}
+.lp-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  font-family: var(--sans);
+}
+.lp-zone.up {
+  fill: rgb(122 209 81 / 0.05);
+}
+.lp-zone.down {
+  fill: rgb(255 107 129 / 0.055);
+}
+.lp-guide {
+  stroke: rgb(190 210 230 / 0.08);
+  stroke-dasharray: 2 4;
+}
+.lp-one {
+  stroke: rgb(230 236 245 / 0.5);
+  stroke-width: 1.2;
+}
+.lp-zl {
+  font-weight: 650;
+}
+.lp-zl.up {
+  fill: #a8de70;
+}
+.lp-zl.down {
+  fill: #ff8c9e;
+}
+.lp-path {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+.lp-pt {
+  stroke: #070b14;
+  stroke-width: 2.5;
+}
+.lp-pt.bad {
+  fill: var(--refuse);
+}
+.lp-pt.good {
+  fill: #7ad151;
+}
+.lp-num {
+  font-family: var(--mono);
+  font-weight: 750;
+  letter-spacing: -0.03em;
+}
+.lp-num.bad {
+  fill: #ff8c9e;
+}
+.lp-num.good {
+  fill: #b5e86a;
+}
+.lp-word {
+  fill: var(--muted);
+}
+.lp-rail {
+  stroke: var(--line-3);
+  stroke-width: 2;
+}
+.lp-stop {
+  fill: #0b111b;
+  stroke: var(--line-3);
+  stroke-width: 1.5;
+}
+.lp-stop.bad {
+  stroke: var(--refuse);
+}
+.lp-stop.ok {
+  stroke: var(--ok);
+}
+.lp-stop.good {
+  stroke: #7ad151;
+}
+.lp-stop.last.good {
+  fill: #7ad151;
+  stroke: none;
+}
+.lp-stop.last.bad {
+  fill: var(--refuse);
+  stroke: none;
+}
+.lp-n {
+  font: 650 9.5px var(--mono);
+  fill: var(--soft);
+}
+.lp-glyph {
+  fill: none;
+  stroke: #05080c;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.lp-step {
+  fill: var(--faint);
+  font-weight: 600;
+}
+.lp-tok {
+  font-family: var(--mono);
+  font-weight: 650;
+  fill: #fff;
+}
+.lp-tok.bad {
+  fill: #ff8c9e;
+}
+.lp-tok.ok {
+  fill: var(--ok);
+}
+.lp-tok.good {
+  fill: #b5e86a;
+}
+.lp-cap {
+  margin-top: 0.6rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lp-svg.grow .lp-path {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    transition: stroke-dashoffset 1.2s var(--ease) 0.25s;
+  }
+  .lp-svg.grow.grown .lp-path {
+    stroke-dashoffset: 0;
+  }
+  .lp-svg.grow .lp-p.to {
+    opacity: 0;
+    transition: opacity 0.45s ease 1.15s;
+  }
+  .lp-svg.grow.grown .lp-p.to {
+    opacity: 1;
+  }
+}
+
+/* Every step as the ledger records it, in the disclosure under the figure. */
+.lt-full {
+  display: grid;
+  gap: 1rem 2rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+}
+.lt-full .micro {
+  margin-bottom: 0.4rem;
+}
+.lt-full ol {
+  display: grid;
+  gap: 0.45rem;
+}
+.lt-full b {
+  color: #fff;
+  font-weight: 600;
+}

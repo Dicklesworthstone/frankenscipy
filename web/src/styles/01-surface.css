@@ -1,0 +1,523 @@
+/* Chapter 01, the surface: the module map and its lookup (cv-, lk-), and the Rosetta board (ro-). */
+
+/* The four statuses, shared by the map, its key and the lookup. Compared names take viridis' bright
+   end and implemented ones its middle, so the more checked a name is, the brighter it reads. */
+.cvmap {
+  --st-c: #b5de2b;
+  --st-r: #2a788e;
+  --st-m: var(--refuse);
+  --st-n: rgb(190 210 230 / 0.42);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.1rem;
+}
+/* .fig-body spaces its children; the map spaces its own. */
+.fig-body > .cvmap > * + * {
+  margin: 0;
+}
+
+/* ---------- The lookup, above the map ---------- */
+.cv-find {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem 1rem;
+  scroll-margin-top: 7rem;
+}
+.lk-field {
+  position: relative;
+  display: block;
+  flex: 1 1 17rem;
+  max-width: 25rem;
+}
+.lk-field svg {
+  position: absolute;
+  left: 0.95rem;
+  top: 50%;
+  width: 1.1rem;
+  height: 1.1rem;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.fig .lk-field input {
+  width: 100%;
+  min-height: 2.9rem;
+  padding: 0.55rem 1rem 0.55rem 2.75rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.95rem;
+  background: rgb(0 0 0 / 0.35);
+  font: 500 1rem/1.3 var(--mono);
+  color: #fff;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.fig .lk-field input::placeholder {
+  color: var(--faint);
+}
+.fig .lk-field input:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--chapter) 75%, transparent);
+  outline-offset: 1px;
+}
+.lk-field input:disabled {
+  opacity: 0.6;
+}
+.lk-chips .tag {
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 500 0.78rem/1.2 var(--mono);
+  color: var(--soft);
+  transition:
+    border-color 0.2s,
+    color 0.2s,
+    background-color 0.2s;
+}
+.lk-chips .tag[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
+  background: color-mix(in srgb, var(--chapter) 12%, transparent);
+}
+.cv-results .lk-count {
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.cv-results .lk-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));
+  gap: 0.5rem;
+  margin-top: 0.6rem;
+}
+.lk-row {
+  padding: 0.6rem 0.85rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.22);
+  min-width: 0;
+  transition: border-color 0.2s;
+}
+.lk-row:hover {
+  border-color: var(--line-3);
+}
+.lk-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.2rem 0.8rem;
+}
+.lk-head code {
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.lk-head code b {
+  font-weight: 650;
+  color: #fff;
+}
+.lk-st {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font: 600 0.64rem/1.5 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.lk-st::before {
+  content: "";
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 2px;
+}
+.lk-st.c {
+  color: var(--st-c);
+}
+.lk-st.c::before {
+  background: var(--st-c);
+}
+.lk-st.r {
+  color: #5fb8c9;
+}
+.lk-st.r::before {
+  background: var(--st-r);
+}
+.lk-st.m {
+  color: var(--st-m);
+}
+.lk-st.m::before {
+  background: var(--st-m);
+}
+.lk-st.n {
+  color: var(--muted);
+}
+.lk-st.n::before {
+  box-shadow: inset 0 0 0 1px var(--st-n);
+}
+.lk-rs,
+.lk-files,
+.lk-why {
+  margin-top: 0.25rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.lk-rs code {
+  font-size: 0.78rem;
+  color: #8ee0c4;
+}
+.lk-files .txt {
+  font-family: var(--mono);
+  font-size: 0.74rem;
+}
+.lk-why {
+  color: var(--muted);
+}
+
+/* ---------- The map ---------- */
+.cv-chart {
+  position: relative;
+}
+.cv-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  cursor: pointer;
+}
+.cv-svg .c {
+  fill: var(--st-c);
+}
+.cv-svg .r {
+  fill: var(--st-r);
+}
+.cv-svg .m {
+  fill: var(--st-m);
+}
+.cv-svg .n {
+  fill: none;
+  stroke: var(--st-n);
+}
+.cv-mod path {
+  transition: opacity 0.3s;
+}
+.cv-svg.dim .cv-mod path {
+  opacity: 0.16;
+}
+.cv-lit rect {
+  stroke: rgb(255 255 255 / 0.75);
+  stroke-width: 1;
+}
+.cv-ring rect {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2;
+}
+.cv-crate {
+  font: 650 11.5px var(--mono);
+  fill: #e9eef5;
+}
+.cv-count {
+  font: 500 10.5px var(--mono);
+  fill: var(--st-c);
+}
+.cv-modname {
+  font: 500 10.5px var(--mono);
+  fill: var(--faint);
+}
+.cv-tip {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.55rem;
+  background: rgb(6 10 15 / 0.95);
+  font: 500 0.76rem/1.3 var(--mono);
+  color: #fff;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.cv-tip span {
+  font: 600 0.68rem/1 var(--sans);
+  color: var(--muted);
+}
+.cv-tip span.c {
+  color: var(--st-c);
+}
+.cv-tip span.m {
+  color: var(--st-m);
+}
+/* A selected square's card, beside the square. */
+.cv-card {
+  position: absolute;
+  z-index: 6;
+  width: min(21rem, 100%);
+  padding: 0.75rem 0.9rem 0.8rem;
+  border: 1px solid var(--line-3);
+  border-radius: 0.9rem;
+  background: rgb(8 12 18 / 0.97);
+  box-shadow: 0 18px 44px -18px #000;
+}
+.cv-card .lk-head {
+  padding-right: 2rem;
+}
+.cv-x {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.35rem;
+  display: grid;
+  place-items: center;
+  width: 2.2rem;
+  height: 2.2rem;
+  border-radius: 0.6rem;
+  font-size: 1.15rem;
+  line-height: 1;
+  color: var(--muted);
+}
+.cv-x:hover {
+  background: rgb(255 255 255 / 0.06);
+  color: #fff;
+}
+
+/* ---------- The key, which also lights a status ---------- */
+.cv-key {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+.cv-key button {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: baseline;
+  gap: 0.1rem 0.55rem;
+  width: 100%;
+  height: 100%;
+  padding: 0.55rem 0.8rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.2);
+  text-align: left;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s;
+}
+.cv-key button:not(:disabled):hover {
+  border-color: var(--line-3);
+}
+.cv-key button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
+}
+.cv-key i {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 2px;
+}
+.cv-key .c i {
+  background: var(--st-c);
+}
+.cv-key .r i {
+  background: var(--st-r);
+}
+.cv-key .m i {
+  background: var(--st-m);
+}
+.cv-key .n i {
+  box-shadow: inset 0 0 0 1px var(--st-n);
+}
+.cv-key b {
+  font: 600 1.15rem/1.1 var(--mono);
+  letter-spacing: -0.03em;
+  color: #fff;
+}
+.cv-key span {
+  grid-column: 2;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  color: var(--muted);
+}
+@media (max-width: 720px) {
+  .cv-key {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+.cv-missing {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.7rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.cv-missing code {
+  margin-right: 0.4rem;
+  font-size: 0.78rem;
+  color: var(--soft);
+}
+.cv-missing b {
+  color: #fff;
+}
+
+/* ---------- Same call, same answer ---------- */
+.ro {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+.fig-body > .ro > * + * {
+  margin: 0;
+}
+.k-zero {
+  --k: transparent;
+}
+.ro-key .k-zero::before {
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+.ro-board {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+@media (max-width: 1099px) {
+  .ro-board {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.ro-tile {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 0.95rem;
+  background: rgb(0 0 0 / 0.22);
+  text-align: left;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s;
+}
+.ro-tile:hover {
+  border-color: var(--line-3);
+}
+.ro-tile[aria-selected="true"] {
+  border-color: color-mix(in srgb, var(--chapter) 70%, transparent);
+  background: color-mix(in srgb, var(--chapter) 9%, transparent);
+}
+.ro-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.ro-svg rect {
+  transition: fill 0.3s;
+}
+.ro-svg rect.wait {
+  fill: rgb(255 255 255 / 0.1);
+}
+.ro-svg rect.zero {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.4;
+}
+.ro-t {
+  font: 650 12.5px var(--mono);
+  fill: #fff;
+}
+.ro-o {
+  font: 500 10.5px var(--mono);
+  fill: var(--soft);
+}
+.ro-n {
+  font: 600 10.5px var(--mono);
+  fill: #9fe07a;
+}
+.ro-s {
+  font: 600 11px var(--mono);
+  fill: #fde725;
+}
+.ro-s.wait {
+  fill: var(--faint);
+}
+.ro-ms {
+  font: 500 10.5px var(--mono);
+  fill: var(--faint);
+}
+.ro-panel {
+  min-width: 0;
+}
+.ro-code {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.7rem 1rem;
+}
+.ro-code > * {
+  min-width: 0;
+}
+@media (min-width: 760px) {
+  .ro-code {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.ro-code .code {
+  font-size: 0.76rem;
+  min-height: calc(100% - 1.4rem);
+}
+.ro-note {
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--soft);
+}
+.ro-in {
+  grid-column: 1 / -1;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.ro-in summary {
+  display: inline-flex;
+  gap: 0.55rem;
+  min-height: 2.2rem;
+  align-items: center;
+  font: 600 0.72rem/1 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+}
+.ro-in summary::-webkit-details-marker {
+  display: none;
+}
+/* A chevron, so the label reads as something that opens. */
+.ro-in summary::before {
+  content: "";
+  width: 0.42rem;
+  height: 0.42rem;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  transition: transform 0.25s var(--ease);
+}
+.ro-in[open] summary::before {
+  transform: rotate(45deg);
+}
+.ro-in summary:hover {
+  color: #fff;
+}
+.ro-in p.num {
+  margin-top: 0.4rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  background: rgb(0 0 0 / 0.25);
+  font-size: 0.74rem;
+  line-height: 1.6;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.ro-in b {
+  color: #fff;
+  font-weight: 600;
+}

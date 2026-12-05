@@ -1,0 +1,194 @@
+/**
+ * Builds the static site into out/: the home page, one page per chapter (the same document opened
+ * at that chapter, with its own title and share card), the 404 page, the engine and the recorded
+ * data, every asset content-hashed.
+ *
+ *   bun src/build.ts                 everything
+ *   ONLY=casp bun src/build.ts       the hero and one chapter, for working on that chapter alone
+ *   OUT_DIR=out-casp                 another output directory, so two builds don't clear each other's
+ *   ENGINE_DIST=engine/dist-casp     another engine build (engine/build.sh's DIST)
+ */
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { brotliCompressSync } from "node:zlib";
+import { facts } from "./data";
+import { chapters, home, homeNav, only } from "./home";
+import { origin, shell, type Shell } from "./layout";
+import { icon } from "./parts";
+
+const root = resolve(import.meta.dir, "..");
+const out = resolve(root, process.env.OUT_DIR ?? "out");
+rmSync(out, { recursive: true, force: true });
+
+function emit(path: string, data: string | Uint8Array) {
+  const dest = join(out, path);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, data);
+}
+const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
+
+/* ---------- The engine ---------- */
+// Built by `bun run wasm` (engine/build.sh). Content-hashed so that a deploy never mixes two versions.
+const engines = resolve(root, process.env.ENGINE_DIST ?? "engine/dist");
+const wasmFile = join(engines, "fsci-web.wasm");
+if (!existsSync(wasmFile)) throw Error(`${wasmFile} is missing: run \`bun run wasm\` first.`);
+const wasmBytes = readFileSync(wasmFile);
+const wasm = `/wasm/fsci-web.${hash(wasmBytes)}.wasm`;
+emit(wasm, wasmBytes);
+// Brotli at its highest setting, served by worker.js to browsers that accept it: smaller than the
+// compression a CDN applies on the fly, and the size the page reports is the size that is sent.
+const wasmBr = brotliCompressSync(wasmBytes);
+emit(`${wasm}.br`, wasmBr);
+
+/* ---------- Recorded data ---------- */
+// tools/record.py writes what SciPy returned for the figures' inputs; each file is fetched by name.
+const dataDir = join(root, "static/data");
+const data: Record<string, string> = {};
+for (const file of existsSync(dataDir) ? readdirSync(dataDir).filter((f) => f.endsWith(".json")) : []) {
+  const bytes = readFileSync(join(dataDir, file));
+  const name = file.slice(0, -5);
+  data[name] = `/data/${name}.${hash(bytes)}.json`;
+  emit(data[name]!, bytes);
+}
+
+/* ---------- Styles ---------- */
+// The shared components, then one file per chapter, so that chapters can be written independently.
+const styles = join(root, "src/styles");
+const css = [
+  readFileSync(join(root, "static/home.css"), "utf8"),
+  ...readdirSync(styles)
+    .filter((f) => f.endsWith(".css"))
+    .sort()
+    .map((f) => `/* ---------- ${f} ---------- */\n` + readFileSync(join(styles, f), "utf8")),
+].join("\n");
+const homeCss = `/home.${hash(css)}.css`;
+emit(homeCss, css);
+
+const versions = new Map<string, string>();
+/** A static file's address, with its content hash. */
+function asset(file: string) {
+  if (!versions.has(file)) versions.set(file, `${file}?v=${hash(readFileSync(join(root, "static", file)))}`);
+  return versions.get(file)!;
+}
+
+/* ---------- Scripts ---------- */
+// Every module in src/figures/ with a default export draws the figure of the same name; lib.ts,
+// files whose names start with an underscore, and helpers without a default export are left out.
+// With ONLY set, the hero's figures and that chapter's are bundled.
+const figureDir = join(root, "src/figures");
+const figureNames = readdirSync(figureDir)
+  .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && !f.startsWith("_") && f !== "lib.ts")
+  .filter((f) => /^export default /m.test(readFileSync(join(figureDir, f), "utf8")))
+  .map((f) => f.slice(0, -3))
+  .filter((n) => !only || n === "hero" || n.startsWith("hero-") || n.startsWith(`${only}-`))
+  .sort();
+const figuresModule = `export const figures = {\n${figureNames
+  .map((n) => `  ${JSON.stringify(n)}: () => import(${JSON.stringify(join(figureDir, `${n}.ts`))}),`)
+  .join("\n")}\n};\n`;
+const bundle = await Bun.build({
+  plugins: [
+    {
+      name: "figures",
+      setup(b) {
+        b.onResolve({ filter: /^virtual:figures$/ }, () => ({ path: "virtual:figures", namespace: "figures" }));
+        b.onLoad({ filter: /.*/, namespace: "figures" }, () => ({ contents: figuresModule, loader: "js" }));
+      },
+    },
+  ],
+  entrypoints: [join(root, "src/client/home.ts")],
+  target: "browser",
+  format: "esm",
+  splitting: true,
+  minify: true,
+  naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
+  define: { FSCI_WEB_WASM: JSON.stringify(wasm), FSCI_DATA: JSON.stringify(data) },
+});
+if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
+let client = "";
+for (const file of bundle.outputs) {
+  const path = `/assets/${file.path.replace(/^\.?\//, "")}`;
+  if (file.kind === "entry-point") client = path;
+  emit(path, new Uint8Array(await file.arrayBuffer()));
+}
+
+/* ---------- Pages ---------- */
+function share(name: string, alt: string): Shell["share"] {
+  const file = (n: string) => {
+    const path = `/media/share/${n}.jpg`;
+    const disk = join(root, path);
+    return existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : undefined;
+  };
+  return { src: file(name) ?? file("home") ?? "/media/share/home.jpg", wide: file(`${name}-wide`) ?? file("home-wide"), alt };
+}
+const js = `<script>document.documentElement.classList.add("js")</script>`;
+const head = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`;
+const footer: Shell["footer"] = {
+  chapters: chapters.map((c) => [c.id, c.label, c.colour]),
+  commit: facts.commit,
+  date: facts.date,
+  engineKB: Math.round(wasmBr.length / 1024),
+};
+const page = (o: Omit<Shell, "version" | "release">) =>
+  emit(`${o.path}index.html`, shell({ ...o, version: asset, release: facts.version, footer }));
+const plain = (s: string) => s.replace(/\*|`/g, "").replace(/\[(.+?)\]\(.+?\)/g, "$1");
+const body = home();
+const homeAlt =
+  "Twenty Bessel functions drawn as stacked ridges in the viridis colors, beside the headline: SciPy’s math, without the Python.";
+page({ path: "/", share: share("home", homeAlt), title: "FrankenSciPy · SciPy’s math, without the Python", body, nav: homeNav, head });
+for (const c of chapters) {
+  page({
+    path: `/${c.id}/`,
+    share: share(c.id, `${c.number} ${c.label}: ${plain(c.card?.headline ?? c.title)}`),
+    title: c.label,
+    description: c.blurb,
+    body,
+    nav: homeNav,
+    head,
+    start: c.id,
+  });
+}
+emit(
+  "404.html",
+  shell({
+    path: "/404/",
+    share: share("home", homeAlt),
+    title: "Page not found",
+    body: `<section class="missing"><div class="wrap"><p class="kick"><span class="joint on" aria-hidden="true"></span>LinalgError::IncompatibleShapes</p><h1 class="d2">This page is <em class="g">out of bounds</em>.</h1><p class="lede">Nothing at this address. Nothing was changed, and the fix is one step back.</p><div class="cta"><a class="btn go" href="/">Go to the overview${icon("right")}</a></div></div></section>`,
+    head: `${js}<link rel="stylesheet" href="${homeCss}">`,
+    solid: true,
+    version: asset,
+    release: facts.version,
+    footer,
+  }),
+);
+
+/* ---------- Files ---------- */
+cpSync(join(root, "static"), out, {
+  recursive: true,
+  filter: (from) => !from.endsWith("home.css") && !from.includes(`${join(root, "static", "data")}`),
+});
+if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true });
+for (const [font, pkg, file] of [
+  ["inter-latin", "inter", "inter-latin-opsz-normal"],
+  ["inter-greek", "inter", "inter-greek-opsz-normal"],
+  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
+  ["mono-greek", "jetbrains-mono", "jetbrains-mono-greek-wght-normal"],
+] as const) {
+  const dir = join(root, "node_modules/@fontsource-variable", pkg);
+  emit(`fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
+  if (!existsSync(join(out, `fonts/${pkg}-license.txt`))) emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
+}
+emit(
+  "sitemap.xml",
+  `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${["/", ...chapters.map((c) => `/${c.id}/`)]
+    .map((p) => `<url><loc>${origin}${p}</loc></url>`)
+    .join("")}</urlset>`,
+);
+emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
+emit(
+  "_headers",
+  ["/assets/*", "/fonts/*", "/wasm/*", "/data/*", "/home.*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
+);
+console.log(
+  `Built ${out}${only ? ` (hero + ${only} only)` : ""}: engine ${wasm} (${Math.round(wasmBytes.length / 1024)} KB), ${Object.keys(data).length} recorded datasets, ${figureNames.length} figures, client ${client}.`,
+);

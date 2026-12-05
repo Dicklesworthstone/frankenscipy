@@ -1,0 +1,684 @@
+/* ---------- 07 Get started: install ---------- */
+.ci {
+  display: grid;
+  gap: 1.4rem 1.8rem;
+}
+@media (min-width: 1000px) {
+  .ci {
+    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+.ci-pick {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+.ci-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.35rem 1rem;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.ci-grad {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.ci-grad i {
+  width: 6.5rem;
+  height: 0.45rem;
+  border-radius: 99rem;
+  background: var(--viridis);
+}
+/* The map: tiles drawn in SVG, and over each one a label that holds its checkbox and its numbers. */
+.ci-map {
+  position: relative;
+  aspect-ratio: 1000 / 640;
+}
+.ci-svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.ci-svg.t {
+  display: none;
+}
+.ci-tile {
+  position: absolute;
+  left: var(--x);
+  top: var(--y);
+  width: var(--w);
+  height: var(--h);
+  container-type: size;
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 6px;
+  overflow: hidden;
+  transition:
+    background-color 0.2s,
+    box-shadow 0.2s;
+}
+.ci-tile.light {
+  color: #fff;
+}
+.ci-tile.dark {
+  color: #05080c;
+}
+.picking .ci-tile,
+.picking .ci-chip {
+  cursor: pointer;
+}
+.picking .ci-tile:not(.on, .dep) {
+  background: rgb(5 8 12 / 0.34);
+}
+.picking .ci-tile:hover {
+  background: rgb(255 255 255 / 0.1);
+}
+.ci-tile.on {
+  box-shadow: inset 0 0 0 3px #fff;
+}
+.ci-tile.dep {
+  outline: 1.5px dashed rgb(255 255 255 / 0.75);
+  outline-offset: -4px;
+}
+.ci-tile:has(input:focus-visible),
+.ci-chip:has(input:focus-visible) {
+  outline: 2px solid var(--v-yellow);
+  outline-offset: -2px;
+}
+.ci-tile input,
+.ci-chip input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.ci-tick {
+  display: none;
+  place-items: center;
+  flex: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  border: 1.5px solid currentColor;
+  border-radius: 0.32rem;
+  opacity: 0.75;
+}
+.ci-tile .ci-tick {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+}
+.picking .ci-tick {
+  display: grid;
+}
+.ci-tick svg {
+  width: 0.75rem;
+  height: 0.75rem;
+  stroke-width: 3;
+  opacity: 0;
+}
+.on .ci-tick {
+  border-color: #fff;
+  background: #fff;
+  color: #05080c;
+  opacity: 1;
+}
+.on .ci-tick svg {
+  opacity: 1;
+}
+.ci-tile .ci-tn {
+  padding-right: 1.3rem;
+  font-size: 0.95rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  hyphens: auto;
+  overflow-wrap: anywhere;
+}
+.ci-pre {
+  font-weight: 500;
+  opacity: 0.62;
+}
+.ci-tm,
+.ci-tl {
+  font-size: 0.72rem;
+  line-height: 1.3;
+  opacity: 0.86;
+}
+.ci-tm b {
+  font-size: 0.95rem;
+  font-weight: 750;
+}
+/* The tile's words give way as it shrinks: first the prefix and the units, then the size, then the box. */
+@container (min-width: 13rem) and (min-height: 8rem) {
+  .ci-tile .ci-tn {
+    font-size: 1.3rem;
+  }
+  .ci-tm b {
+    font-size: 1.45rem;
+  }
+}
+@container (max-width: 7.5rem) {
+  .ci-pre,
+  .ci-tw {
+    display: none;
+  }
+}
+@container (max-height: 4.2rem) {
+  .ci-tl {
+    display: none;
+  }
+}
+@container (max-height: 2.2rem) {
+  .ci-tm {
+    display: none;
+  }
+}
+@container (max-width: 4.6rem) {
+  .ci-tile .ci-tn {
+    padding-right: 0;
+    font-size: 0.74rem;
+    letter-spacing: -0.03em;
+  }
+  .ci-tm b {
+    font-size: 0.8rem;
+  }
+  .ci-tile .ci-tick {
+    display: none;
+  }
+}
+/* The crates too small to draw to scale. */
+.ci-small {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.ci-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.2rem;
+  padding: 0.3rem 0.65rem 0.3rem 0.5rem;
+  border: 1px solid var(--line-2);
+  border-left: 3px solid var(--c);
+  border-radius: 0.6rem;
+  background: rgb(255 255 255 / 0.025);
+  color: var(--soft);
+  transition:
+    background-color 0.2s,
+    border-color 0.2s;
+}
+.ci-chip .ci-tn {
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: #fff;
+}
+.ci-cm {
+  font-size: 0.72rem;
+  color: var(--faint);
+}
+.ci-chip.on {
+  border-color: #fff;
+  border-left-color: var(--c);
+  background: rgb(255 255 255 / 0.08);
+}
+.ci-chip.dep {
+  border-style: dashed;
+  border-color: rgb(255 255 255 / 0.65);
+  border-left: 3px solid var(--c);
+}
+.ci-read {
+  min-height: 3em;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.ci-read b {
+  font-weight: 650;
+  color: #fff;
+}
+.ci-read code {
+  font-size: 0.76rem;
+}
+@media (max-width: 639px) {
+  .ci-map {
+    aspect-ratio: 600 / 820;
+  }
+  .ci-svg.w {
+    display: none;
+  }
+  .ci-svg.t {
+    display: block;
+  }
+  .ci-tile {
+    left: var(--tx);
+    top: var(--ty);
+    width: var(--tw);
+    height: var(--th);
+    padding: 0.4rem 0.45rem;
+  }
+}
+
+/* The command, the Cargo.toml lines and the toolchain, beside the map. */
+.ci-out {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 1.05rem 1.1rem 1.15rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.05rem;
+  background: rgb(0 0 0 / 0.26);
+}
+@media (min-width: 1000px) {
+  .ci-out {
+    position: sticky;
+    top: 6.5rem;
+  }
+}
+.ci-out .micro:not(:first-child) {
+  margin-top: 0.65rem;
+}
+.ci-cmd {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.45rem 0.45rem 0.45rem 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 30%, transparent);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.35);
+  font: 500 0.86rem/1.4 var(--mono);
+  color: #fff;
+}
+.ci-cmd code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ci-cmd code::before {
+  content: "$ ";
+  color: var(--faint);
+}
+.ci .copy:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ci-pulls,
+.ci-tc {
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.ci-pulls code,
+.ci-tc code {
+  font-size: 0.76rem;
+  color: var(--soft);
+}
+.ci-pulls code {
+  white-space: nowrap;
+}
+.ci-toml {
+  padding: 0.75rem 0.9rem;
+  font-size: 0.78rem;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+/* ---------- 07 Get started: migrate ---------- */
+.mg {
+  display: grid;
+  gap: 1.3rem 2rem;
+}
+@media (min-width: 1000px) {
+  .mg {
+    grid-template-columns: 21rem minmax(0, 1fr);
+    align-items: start;
+  }
+}
+.mg-side {
+  min-width: 0;
+}
+.mgp {
+  display: block;
+  width: 100%;
+  max-width: 26rem;
+  height: auto;
+  overflow: visible;
+  font-family: var(--sans);
+}
+.mgp:focus {
+  outline: none;
+}
+.mgp-h {
+  font: 600 9.5px var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  fill: var(--faint);
+}
+.mgp-row {
+  cursor: pointer;
+  outline: none;
+}
+.mgp-hit {
+  fill: transparent;
+  transition: fill 0.2s;
+}
+.mgp-row:hover .mgp-hit {
+  fill: rgb(255 255 255 / 0.04);
+}
+.mgp-row[aria-checked="true"] .mgp-hit {
+  fill: color-mix(in srgb, var(--chapter) 11%, transparent);
+}
+.mgp-row:focus-visible .mgp-hit {
+  stroke: var(--v-yellow);
+  stroke-width: 1.5;
+}
+.mgp-mark {
+  fill: transparent;
+}
+.mgp-row[aria-checked="true"] .mgp-mark {
+  fill: var(--chapter);
+}
+.mgp-l {
+  font-size: 13px;
+  font-weight: 550;
+  fill: var(--soft);
+}
+.mgp-row[aria-checked="true"] .mgp-l {
+  font-weight: 700;
+  fill: #fff;
+}
+.mgp-m {
+  fill: rgb(255 107 129 / 0.6);
+}
+.mgp-r {
+  fill: #21918c;
+}
+.mgp-c {
+  fill: #c8e04a;
+}
+.mgp-n {
+  font: 500 11px var(--mono);
+  fill: var(--faint);
+}
+.mgp-nb {
+  font-weight: 650;
+  fill: #fff;
+}
+.mg-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1rem;
+  margin: 0.6rem 0 0 0.7rem;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.mg-key li::before {
+  content: "";
+  display: inline-block;
+  width: 0.65rem;
+  height: 0.42rem;
+  margin-right: 0.4rem;
+  border-radius: 99rem;
+  background: var(--k);
+}
+.mg-key .c {
+  --k: #c8e04a;
+}
+.mg-key .r {
+  --k: #21918c;
+}
+.mg-key .m {
+  --k: rgb(255 107 129 / 0.6);
+}
+.mg-panels {
+  min-width: 0;
+}
+.mg-panel + .mg-panel {
+  margin-top: 1.8rem;
+}
+/* Where scripts run, only the first area shows from the first paint, so nothing moves when the figure starts. */
+.js .mg-panel[data-later] {
+  display: none;
+}
+.js .picking .mg-panel:not([hidden]) {
+  display: block;
+}
+.picking .mg-panel + .mg-panel {
+  margin-top: 0;
+}
+.mg-title {
+  margin-bottom: 0.6rem;
+  font-size: 1rem;
+  font-weight: 650;
+  color: #fff;
+}
+.js .mg-title {
+  display: none;
+}
+.mg-use {
+  padding: 0.6rem 0.85rem;
+  font-size: 0.74rem;
+  line-height: 1.6;
+  white-space: pre;
+  color: var(--soft);
+}
+.mg-diff {
+  display: grid;
+  gap: 0.65rem;
+  margin-top: 0.75rem;
+}
+/* A pair reads as a diff: the SciPy line, then the Rust that replaces it. */
+.mg-pair {
+  display: grid;
+  grid-template-columns: minmax(100%, max-content);
+  padding: 0.3rem 0;
+  font-size: 0.78rem;
+  line-height: 1.7;
+  white-space: pre;
+}
+.mg-l {
+  position: relative;
+  padding: 0 0.9rem 0 2.5rem;
+}
+.mg-l.py {
+  background: rgb(111 156 232 / 0.07);
+}
+.mg-l.rs {
+  background: rgb(240 164 90 / 0.075);
+}
+.mg-l i {
+  position: absolute;
+  left: 0.75rem;
+  font: 650 0.62rem/2.15 var(--mono);
+  font-style: normal;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.mg-l.py i {
+  color: #6f9ce8;
+}
+.mg-l.rs i {
+  color: #f0a45a;
+}
+.mg-note {
+  margin-top: 0.3rem;
+  padding-left: 0.2rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.mg-note code {
+  font-size: 0.76rem;
+  color: var(--soft);
+}
+@media (max-width: 699px) {
+  .mg-pair,
+  .mg-use {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .mg-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mg-l {
+    padding: 0.05rem 0.7rem 0.05rem 2.2rem;
+  }
+  .mg-l i {
+    left: 0.6rem;
+  }
+}
+
+/* The three patterns, in the disclosure under the figure. */
+.rules {
+  display: grid;
+  gap: 1rem 1.6rem;
+}
+@media (min-width: 1000px) {
+  .rules {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.rules > li {
+  display: flex;
+  gap: 0.9rem;
+  min-width: 0;
+}
+.rules > li > div {
+  min-width: 0;
+}
+.rule-n {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 1.9rem;
+  height: 1.9rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 45%, transparent);
+  border-radius: 50%;
+  font-size: 0.78rem;
+  color: var(--chapter);
+}
+.rules h4 {
+  font-size: 0.95rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.4;
+  color: #fff;
+}
+.rule-code {
+  margin-top: 0.7rem;
+  font-size: 0.72rem;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 07 Get started: fit ---------- */
+.fit {
+  display: grid;
+  gap: 0.9rem;
+}
+@media (min-width: 640px) {
+  .fit {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.fit-col {
+  padding: 1rem 1.05rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 1.1rem;
+}
+.fit-col.yes {
+  border-color: rgb(95 211 141 / 0.22);
+  background: linear-gradient(180deg, rgb(95 211 141 / 0.05), transparent 10rem);
+}
+.fit-col.no {
+  border-color: rgb(246 196 83 / 0.22);
+  background: linear-gradient(180deg, rgb(246 196 83 / 0.045), transparent 10rem);
+}
+.fit-col h4 {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.fit-mark {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 50%;
+}
+.fit-col.yes .fit-mark {
+  background: rgb(95 211 141 / 0.14);
+  box-shadow: inset 0 0 0 1px rgb(95 211 141 / 0.4);
+  color: var(--ok);
+}
+.fit-col.no .fit-mark {
+  background: rgb(246 196 83 / 0.12);
+  box-shadow: inset 0 0 0 1px rgb(246 196 83 / 0.38);
+  color: var(--warn);
+}
+.fit-mark svg {
+  width: 0.95rem;
+  height: 0.95rem;
+  stroke-width: 2.4;
+}
+.fit-col ul {
+  margin-top: 0.6rem;
+}
+.fit-col li {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--line);
+}
+.fit-col li:first-child {
+  border-top: 0;
+}
+.fit-ic {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.55rem;
+}
+.fit-ic svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+.fit-col.yes .fit-ic {
+  background: rgb(95 211 141 / 0.1);
+  color: var(--ok);
+}
+.fit-col.no .fit-ic {
+  background: rgb(246 196 83 / 0.09);
+  color: var(--warn);
+}
+.fit-col li p {
+  font-size: 0.9rem;
+  line-height: 1.35;
+  color: var(--soft);
+}
+.fit-col li code {
+  font-size: 0.82rem;
+}
+.fit-more {
+  margin-top: 1rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}

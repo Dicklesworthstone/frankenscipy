@@ -1,0 +1,53 @@
+[package]
+name = "fsci-web"
+version = "0.0.1"
+edition = "2024"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/frankenscipy"
+description = "The website's in-browser engine: FrankenSciPy crates compiled to a WASI command that reads one JSON request on stdin and writes one JSON reply on stdout. It exists to run the real library in a page; it is not part of the product."
+publish = false
+
+# A workspace of its own: the engine is not a member of the product workspace, its gates,
+# its CI or its release, and it is built only for wasm32-wasip1 (and natively, to record
+# reference outputs). Cargo.lock started as a copy of the product's, so the crates compile
+# against the same dependency versions.
+[workspace]
+
+# One feature per chapter of the site, each gating that chapter's module of ops
+# (src/<chapter>.rs). The release build enables all of them; a chapter can be built alone
+# (`FEATURES=<chapter> bash engine/build.sh`) while another chapter's module is being edited.
+[features]
+default = ["hero", "coverage", "proof", "casp", "ports", "safety"]
+hero = []
+coverage = []
+proof = []
+casp = []
+ports = []
+safety = []
+
+[[bin]]
+name = "fsci-web"
+path = "src/main.rs"
+
+[dependencies]
+fsci-runtime = { path = "../../crates/fsci-runtime" }
+fsci-linalg = { path = "../../crates/fsci-linalg" }
+fsci-special = { path = "../../crates/fsci-special" }
+fsci-stats = { path = "../../crates/fsci-stats" }
+fsci-integrate = { path = "../../crates/fsci-integrate" }
+fsci-opt = { path = "../../crates/fsci-opt" }
+fsci-fft = { path = "../../crates/fsci-fft" }
+fsci-signal = { path = "../../crates/fsci-signal" }
+fsci-sparse = { path = "../../crates/fsci-sparse", default-features = false }
+fsci-interpolate = { path = "../../crates/fsci-interpolate" }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

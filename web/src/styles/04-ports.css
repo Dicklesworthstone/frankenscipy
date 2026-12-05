@@ -1,0 +1,721 @@
+/* ---------- 04 The algorithms ---------- */
+
+/* Shared: compact read-outs with SciPy's value beside them, and the comparisons as chips. */
+.ls-read,
+.po-read {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.6rem), 1fr));
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.24);
+  overflow: hidden;
+}
+.ls-read > div,
+.po-read > div {
+  min-width: 0;
+  padding: 0.45rem 0.7rem 0.5rem;
+  box-shadow:
+    -1px 0 0 var(--line),
+    0 -1px 0 var(--line);
+}
+.ls-read dt,
+.po-read dt {
+  font-size: 0.7rem;
+  color: var(--faint);
+  white-space: nowrap;
+}
+.ls-read dd,
+.po-read dd {
+  font: 500 0.86rem/1.35 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+.ls-read dd small,
+.po-read dd small {
+  display: block;
+  font: 500 0.68rem/1.3 var(--sans);
+  letter-spacing: 0;
+}
+[data-chapter="ports"] .vs {
+  margin-left: 0.35rem;
+  font-style: normal;
+  font-family: var(--sans);
+  font-weight: 700;
+  color: var(--ok);
+  cursor: help;
+}
+[data-chapter="ports"] small.same,
+[data-chapter="ports"] span.same {
+  color: var(--ok);
+}
+[data-chapter="ports"] small.diff,
+[data-chapter="ports"] span.diff {
+  color: var(--warn);
+}
+.ls-verdicts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.ls-verdicts li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.28rem 0.7rem 0.3rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--k, var(--faint)) 32%, transparent);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--k, var(--faint)) 8%, transparent);
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--soft);
+}
+.ls-verdicts li[title] {
+  cursor: help;
+}
+.ls-verdicts li::before {
+  content: "";
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--k, var(--faint));
+}
+.ls-verdicts li.ok {
+  --k: var(--ok);
+}
+.ls-verdicts li.warn {
+  --k: var(--warn);
+}
+.ls-verdicts li.bad {
+  --k: var(--refuse);
+}
+.ls-verdicts li.info {
+  --k: var(--v-cyan);
+}
+.ls-verdicts li.wait {
+  color: var(--faint);
+}
+.ls-verdicts b {
+  color: #fff;
+  font-weight: 650;
+}
+.ls-verdicts code {
+  font-size: 0.82em;
+  color: #fff;
+}
+.ls-tip {
+  position: absolute;
+  z-index: 3;
+  top: 0.3rem;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.6rem;
+  background: rgb(6 10 15 / 0.94);
+  box-shadow: 0 14px 30px -12px #000;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: var(--soft);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.ls-tip b {
+  color: #fff;
+  font-weight: 600;
+}
+.ls-tip span {
+  display: inline-block;
+  min-width: 3.6rem;
+  color: var(--faint);
+}
+
+/* ---------- LSODA ---------- */
+.ls,
+.pq {
+  display: grid;
+  gap: 0.9rem;
+  min-width: 0;
+}
+.ls-legend .k-a {
+  --k: #6f9ce8;
+}
+.ls-legend .k-b {
+  --k: #2fd0a4;
+}
+.ls-legend .k-c {
+  --k: #c8e04a;
+}
+.ls-legend .k-adams {
+  --k: #3cc4d2;
+}
+.ls-legend .k-bdf {
+  --k: #a6dd3c;
+}
+.ls-legend .k-ring::before {
+  background: none;
+  border: 1.5px solid rgb(255 255 255 / 0.55);
+  border-radius: 50%;
+}
+.ls-plot {
+  position: relative;
+  min-height: 340px;
+  border-radius: 0.9rem;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.ls-plot:focus-visible {
+  outline-offset: 4px;
+}
+.ls-plot svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.ls-plot .g {
+  stroke: var(--line);
+}
+.ls-plot .ax,
+.pq-plot .ax {
+  font: 500 10.5px var(--mono);
+  fill: var(--faint);
+}
+.ls-plot .ax.lbl,
+.pq-plot .ax.lbl {
+  fill: var(--muted);
+}
+.ls-plot .band {
+  opacity: 0.7;
+}
+.ls-plot .bandl {
+  font: 700 9.5px var(--sans);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  fill: #061006;
+  pointer-events: none;
+}
+.ls-plot .sw {
+  stroke: #fff;
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+  opacity: 0.55;
+}
+.ls-plot .swl {
+  font: 600 11px var(--sans);
+  fill: #fff;
+}
+.ls-plot .sp {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+.ls-plot .hl {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.28);
+  stroke-width: 1;
+}
+.ls-plot .hs {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.5);
+  stroke-width: 1;
+}
+.ls-plot .hf {
+  fill: var(--v-lime);
+}
+.ls-plot .cur line {
+  stroke: #fff;
+  stroke-width: 1;
+  opacity: 0.6;
+}
+.ls-plot .cur circle {
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+.ls-plot .cur .hc {
+  fill: #fff;
+}
+/* The slider and the six read-outs as one strip under the plot. */
+.ls-strip {
+  display: grid;
+  gap: 0.35rem;
+}
+.ls-strip .ls-read {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.2rem), 1fr));
+}
+
+/* ---------- Minimizers ---------- */
+.po {
+  display: grid;
+  gap: 1.4rem 2rem;
+}
+@media (min-width: 1000px) {
+  .po {
+    grid-template-columns: minmax(0, 30rem) minmax(0, 1fr);
+    align-items: start;
+  }
+  /* Beside the section's heading the figure is narrower: the map and the controls share it evenly. */
+  .split .po {
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
+    gap: 1.2rem;
+  }
+}
+.po-map {
+  position: relative;
+  width: 100%;
+  max-width: 30rem;
+  aspect-ratio: 1;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+  background: #0b1320;
+}
+.po-map canvas,
+.po-map svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.po-min circle {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+.po-min text {
+  font: 600 11px var(--mono);
+  fill: #fff;
+}
+.po-evals circle {
+  fill: rgb(255 255 255 / 0.32);
+}
+.po-scipy {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.75);
+  stroke-width: 1.4;
+  stroke-dasharray: 4 4;
+  vector-effect: non-scaling-stroke;
+}
+.po-scipy-dots circle {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.7);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.po-path {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 4px rgb(200 224 74 / 0.5));
+}
+.po-dots circle {
+  fill: var(--accent);
+}
+.po-start {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.po-end {
+  fill: #fff;
+}
+.po-side {
+  display: grid;
+  gap: 0.85rem;
+  min-width: 0;
+}
+.po-side > .micro {
+  margin-bottom: -0.4rem;
+}
+.po-side .btn {
+  justify-self: start;
+}
+.po-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.po-key span::before {
+  content: "";
+  display: inline-block;
+  width: 1.1rem;
+  height: 0;
+  margin-right: 0.45rem;
+  vertical-align: 0.25em;
+  border-top: 2px solid var(--accent);
+}
+.po-key .k-scipy::before {
+  border-top: 1.5px dashed rgb(255 255 255 / 0.75);
+}
+.po-key .k-eval::before {
+  width: 0.35rem;
+  height: 0.35rem;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.45);
+  vertical-align: 0.1em;
+}
+.po-msg {
+  display: grid;
+  gap: 0.2rem;
+  font: 400 0.76rem/1.5 var(--mono);
+  color: var(--muted);
+}
+.po-msg:empty {
+  display: none;
+}
+@media (max-width: 999px) {
+  .po-map {
+    max-width: none;
+  }
+}
+
+/* ---------- Quadrature ---------- */
+.pq-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.2rem;
+}
+.pq-formula {
+  font: 400 0.86rem/1.4 var(--mono);
+  color: var(--muted);
+}
+.pq-formula b {
+  color: #fff;
+  font-weight: 500;
+}
+.pq-plot {
+  position: relative;
+  min-height: 320px;
+}
+.pq-plot svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.pq-panel {
+  opacity: 0.3;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+  transition: opacity 0.2s;
+}
+.pq-panel.hot {
+  opacity: 0.75;
+}
+.pq-curve {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.pq-bar {
+  opacity: 0.8;
+  transition: opacity 0.2s;
+}
+.pq-bar.hot {
+  opacity: 1;
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+.pq-base {
+  stroke: var(--line-2);
+}
+.pq-vs {
+  font: 700 12px var(--sans);
+  pointer-events: none;
+}
+.pq-vs.same {
+  fill: var(--ok);
+}
+.pq-vs.diff {
+  fill: var(--warn);
+}
+.pq-read {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+}
+.pq-table-wrap {
+  overflow-x: auto;
+}
+.pq-table td {
+  white-space: nowrap;
+}
+.pq-table tr.hot td {
+  color: #fff;
+  background: rgb(255 255 255 / 0.05);
+}
+.pq-table td:last-child {
+  font-family: var(--sans);
+}
+
+/* ---------- Lineage: the port map, drawn ---------- */
+.pl {
+  display: grid;
+  gap: 1.2rem 1.8rem;
+  min-width: 0;
+}
+@media (min-width: 1000px) {
+  .pl {
+    grid-template-columns: minmax(0, 1fr) minmax(17rem, 21rem);
+    align-items: start;
+  }
+}
+.pl-graph {
+  min-width: 0;
+  border-radius: 0.8rem;
+}
+.pl-graph:focus-visible {
+  outline-offset: 6px;
+}
+.pl-graph svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.pl-graph .pl-col {
+  font: 600 10px var(--mono);
+  letter-spacing: 0.12em;
+  fill: var(--faint);
+}
+.pl-graph .pl-grp {
+  font: 650 10px var(--mono);
+  letter-spacing: 0.1em;
+}
+.pl-graph .pl-crate {
+  fill: color-mix(in srgb, var(--chapter) 70%, #fff);
+  letter-spacing: 0.02em;
+}
+.pl-graph .pl-hit {
+  fill: transparent;
+  stroke: transparent;
+  stroke-width: 12;
+  cursor: pointer;
+}
+.pl-graph path.pl-hit {
+  fill: none;
+}
+.pl-graph .pl-curve {
+  fill: none;
+  stroke-width: 1.7;
+  opacity: 0.6;
+  pointer-events: none;
+  transition:
+    opacity 0.2s,
+    stroke-width 0.2s;
+}
+.pl-graph .on .pl-curve {
+  stroke-width: 3;
+  opacity: 1;
+}
+.pl-graph .off .pl-curve {
+  opacity: 0.3;
+}
+.pl-graph .pl-name {
+  font: 650 12.5px var(--sans);
+  letter-spacing: -0.01em;
+  fill: #fff;
+  pointer-events: none;
+}
+.pl-graph .pl-from,
+.pl-graph .pl-file {
+  font: 400 10.5px var(--mono);
+  fill: var(--faint);
+  pointer-events: none;
+}
+.pl-graph .pl-file {
+  font-size: 11.5px;
+  fill: #dbe6d9;
+}
+.pl-graph .pl-row,
+.pl-graph .pl-dot {
+  transition: opacity 0.2s;
+}
+.pl-graph .pl-row.off {
+  opacity: 0.66;
+}
+.pl-graph .pl-dot {
+  stroke: var(--ink);
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+.pl-graph .pl-a {
+  fill: var(--ok);
+}
+.pl-graph .pl-m {
+  fill: var(--v-cyan);
+}
+.pl-graph .pl-tag {
+  font: 500 9.5px var(--mono);
+}
+.pl-graph .pl-tag.own {
+  fill: var(--warn);
+}
+.pl-graph .pl-tag.same {
+  fill: var(--v-cyan);
+}
+@media (max-width: 639px) {
+  .pl-graph .pl-name {
+    font-size: 11.5px;
+  }
+  .pl-graph .pl-from {
+    font-size: 9.5px;
+  }
+  .pl-graph .pl-file {
+    font-size: 10.5px;
+  }
+}
+/* The lit port's evidence. */
+.pl-card {
+  min-width: 0;
+  padding: 1rem 1.1rem 1.1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background:
+    radial-gradient(16rem 9rem at 0% 0%, color-mix(in srgb, var(--chapter) 8%, transparent), transparent 70%),
+    rgb(0 0 0 / 0.26);
+}
+.pl-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.7rem;
+}
+.pl-title b {
+  font-size: 1.12rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #fff;
+}
+.pl-kind {
+  font: 600 0.66rem/1.4 var(--mono);
+  letter-spacing: 0.04em;
+  color: var(--chapter);
+}
+.pl-kind.own {
+  color: var(--warn);
+}
+.pl-kind.same {
+  color: var(--v-cyan);
+}
+.pl-does {
+  margin-top: 0.3rem;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--soft);
+}
+.pl-card dl,
+.pl-all dl {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 0.8rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+.pl-card dl > div,
+.pl-all dl > div {
+  display: grid;
+  grid-template-columns: 5.6rem minmax(0, 1fr);
+  gap: 0.6rem;
+}
+.pl-card dt,
+.pl-all dt {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  color: var(--faint);
+}
+.pl-card dd,
+.pl-all dd {
+  min-width: 0;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.pl-card code,
+.pl-all code {
+  font-size: 0.92em;
+}
+.pl-ka,
+.pl-km {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  background: var(--ok);
+  border-radius: 50%;
+}
+.pl-km {
+  background: var(--v-cyan);
+  border-radius: 1px;
+  transform: rotate(45deg) scale(0.85);
+}
+.pl-lang {
+  display: inline-block;
+  padding: 0 0.4rem;
+  border-radius: 0.35rem;
+  background: color-mix(in srgb, var(--l) 14%, transparent);
+  font: 600 0.68rem/1.5 var(--mono);
+  color: color-mix(in srgb, var(--l) 70%, #fff);
+  cursor: help;
+}
+.pl-legend .k-port::before {
+  height: 2px;
+  width: 1.1rem;
+  border-radius: 0;
+  background: var(--soft);
+  vertical-align: 0.25em;
+}
+.pl-legend .k-own::before,
+.pl-legend .k-same::before {
+  height: 0;
+  width: 1.1rem;
+  border-radius: 0;
+  background: none;
+  border-top: 2px dashed var(--warn);
+  vertical-align: 0.25em;
+}
+.pl-legend .k-same::before {
+  border-top: 2px dotted var(--v-cyan);
+}
+.pl-legend .k-a::before {
+  border-radius: 50%;
+  background: var(--ok);
+  width: 0.55rem;
+  height: 0.55rem;
+}
+.pl-legend .k-m::before {
+  border-radius: 1px;
+  background: var(--v-cyan);
+  width: 0.5rem;
+  height: 0.5rem;
+  transform: rotate(45deg);
+}
+.pl-all {
+  display: grid;
+  gap: 1rem;
+}
+.pl-all > li {
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line);
+}
+.pl-all dl {
+  margin-top: 0.4rem;
+}
+@media (max-width: 599px) {
+  /* On a phone the read-outs under the plot say the same, and the tip would cover the curves. */
+  .ls-plot .ls-tip {
+    display: none;
+  }
+  .pl-card dl > div,
+  .pl-all dl > div {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+}

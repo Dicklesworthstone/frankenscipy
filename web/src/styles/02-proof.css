@@ -1,0 +1,594 @@
+/* ---------- 02 Checked against SciPy ---------- */
+
+/* ----- diff: one test, stepped through and run ----- */
+.df,
+.gt,
+.ex,
+.ctl,
+.rt,
+.df-split {
+  grid-template-columns: minmax(0, 1fr);
+}
+.df > *,
+.df-split > *,
+.rt > * {
+  min-width: 0;
+}
+.df {
+  display: grid;
+  gap: 1.2rem;
+}
+.fig-body > .df > * + * {
+  margin: 0;
+}
+.df-flow,
+.df-chart,
+.gt-svg,
+.ex-svg,
+.rt-svg,
+.ctl-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+/* The five steps: a node per step, an arrow between, the chosen one lit. */
+.df-node {
+  cursor: pointer;
+  outline: none;
+}
+.df-box {
+  fill: rgb(0 0 0 / 0.22);
+  stroke: var(--line-2);
+  transition:
+    fill 0.2s,
+    stroke 0.2s;
+}
+.df-node:hover .df-box {
+  stroke: var(--line-3);
+}
+.df-node:focus-visible .df-box {
+  stroke: #fff;
+  stroke-width: 2;
+}
+.df-node.on .df-box {
+  fill: color-mix(in srgb, var(--chapter) 9%, transparent);
+  stroke: color-mix(in srgb, var(--chapter) 70%, transparent);
+}
+.df-dot {
+  fill: var(--ink);
+  stroke: var(--line-3);
+}
+.df-node.done .df-dot {
+  stroke: var(--chapter);
+}
+.df-node.on .df-dot {
+  fill: var(--chapter);
+  stroke: var(--chapter);
+}
+.df-num {
+  font: 600 11px var(--mono);
+  fill: var(--soft);
+}
+.df-node.on .df-num {
+  fill: #041314;
+}
+.df-who {
+  font: 500 10px var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  fill: var(--faint);
+}
+.df-what {
+  font: 650 15px var(--sans);
+  letter-spacing: -0.015em;
+  fill: #fff;
+}
+.df-line {
+  font: 400 12px var(--sans);
+  fill: var(--muted);
+}
+.df-arrow {
+  fill: none;
+  stroke: var(--line-3);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* The step's code beside the run. */
+.df-split {
+  display: grid;
+  gap: 1.2rem 1.6rem;
+}
+@media (min-width: 1000px) {
+  .df-split {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+    align-items: start;
+  }
+}
+.stepped .df-panel:not(.on) {
+  display: none;
+}
+.df-panel + .df-panel {
+  margin-top: 1.2rem;
+}
+.stepped .df-panel + .df-panel {
+  margin-top: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .stepped .df-panel.on {
+    animation: df-in 0.45s var(--ease);
+  }
+}
+@keyframes df-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.df-code {
+  max-height: 21rem;
+  font-size: 0.76rem;
+}
+.df-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+  font-size: 0.72rem;
+  color: var(--faint);
+}
+.df-src svg {
+  width: 0.8rem;
+  height: 0.8rem;
+}
+.df-src:hover {
+  color: var(--chapter);
+}
+.df-run {
+  display: grid;
+  gap: 0.8rem;
+  min-width: 0;
+}
+.df-runhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+}
+.df-verdict {
+  flex: 1 1 14rem;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.df-fail {
+  fill: rgb(255 107 129 / 0.06);
+}
+.df-chart .grid {
+  stroke: var(--line);
+}
+.df-ax {
+  font: 500 10.5px var(--sans);
+  fill: var(--faint);
+}
+.df-tolline {
+  stroke: var(--warn);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+.df-tolt {
+  font: 600 10.5px var(--sans);
+  fill: var(--warn);
+}
+.df-id {
+  font: 500 11px var(--mono);
+  fill: var(--soft);
+}
+.df-track {
+  stroke: var(--line-2);
+}
+.df-dot.ok {
+  fill: #5ec962;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+.df-dot.bad {
+  fill: var(--refuse);
+}
+.df-v {
+  font: 600 10.5px var(--sans);
+  fill: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.df-err {
+  font: 600 10.5px var(--mono);
+  fill: var(--refuse);
+}
+.df-ledger {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1.1rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+.df-ledger b {
+  color: #fff;
+  font-weight: 600;
+}
+.df-ledger:empty {
+  display: none;
+}
+.df-table,
+.gt-table {
+  width: 100%;
+  margin-top: 0.4rem;
+  border-collapse: collapse;
+  font-size: 0.74rem;
+}
+.df-table th,
+.df-table td,
+.gt-table th,
+.gt-table td {
+  padding: 0.35rem 0.5rem 0.35rem 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.df-table thead th,
+.gt-table thead th {
+  font: 600 0.62rem/1.3 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.df-table tbody th {
+  color: #fff;
+  font-weight: 500;
+}
+.df-table td {
+  color: var(--soft);
+}
+.gt-table code {
+  font-size: 0.72rem;
+  color: var(--soft);
+}
+
+/* ----- gauntlet ----- */
+.gt {
+  display: grid;
+  gap: 1rem;
+}
+.fig-body > .gt > * + * {
+  margin: 0;
+}
+.gt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+}
+.gt-sum {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.8rem 2.4rem;
+}
+.gt-big b {
+  display: block;
+  font: 800 clamp(2.1rem, 4vw, 3rem)/1 var(--sans);
+  letter-spacing: -0.05em;
+  color: #fde725;
+  font-variant-numeric: tabular-nums;
+}
+.gt-big > span {
+  display: block;
+  margin-top: 0.3rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+/* Powers of ten read better in the text face: the mono face spaces superscript digits apart. */
+.gt-reads [data-sum="rel"] {
+  font-family: var(--sans);
+  font-variant-numeric: tabular-nums;
+}
+.gt-reads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.6rem;
+}
+.gt-reads dt {
+  font-size: 0.74rem;
+  color: var(--faint);
+}
+.gt-reads dd {
+  margin: 0.1rem 0 0;
+  font-size: 1.02rem;
+  color: #fff;
+}
+.k-u0 {
+  --k: #fde725;
+}
+.k-u4 {
+  --k: #5ec962;
+}
+.k-u256 {
+  --k: #21918c;
+}
+.k-umore {
+  --k: #3b528b;
+}
+.gt-key .gt-axis {
+  margin-left: auto;
+  color: var(--faint);
+}
+.gt-key .gt-axis::before {
+  content: none;
+}
+@media (max-width: 640px) {
+  .gt-key .gt-axis {
+    margin-left: 0;
+  }
+}
+.gt-name {
+  font: 500 11.5px var(--mono);
+  fill: var(--soft);
+}
+.gt-wait {
+  fill: rgb(255 255 255 / 0.06);
+}
+.gt-same {
+  font: 600 11.5px var(--mono);
+  fill: var(--soft);
+}
+.gt-same.all {
+  fill: #fde725;
+}
+.gt-ulp {
+  font: 500 11px var(--mono);
+  fill: var(--faint);
+}
+.gt-row:hover .gt-name {
+  fill: #fff;
+}
+
+/* ----- exact: the ledger of exact matches ----- */
+.ex {
+  display: grid;
+  gap: 1rem;
+}
+.fig-body > .ex > * + * {
+  margin: 0;
+}
+.k-meas {
+  --k: var(--v-cyan);
+}
+.k-miss {
+  --k: transparent;
+}
+.ex-key .k-miss::before {
+  box-shadow: inset 0 0 0 1.5px var(--refuse);
+}
+.ex-key .ex-under::before {
+  height: 3px;
+  margin-bottom: 0.2rem;
+  vertical-align: middle;
+  background: var(--v-cyan);
+}
+.ex-t {
+  font: 650 13px var(--sans);
+  letter-spacing: -0.01em;
+  fill: #fff;
+}
+.ex-s {
+  font: 500 11.5px var(--sans);
+  fill: var(--muted);
+}
+.ex-a {
+  fill: var(--ok);
+}
+.ex-m {
+  fill: var(--v-cyan);
+}
+.ex-x {
+  fill: none;
+  stroke: var(--refuse);
+  stroke-width: 1.5;
+}
+.ex-mark {
+  fill: var(--v-cyan);
+}
+.ex-l {
+  font: 700 11px var(--sans);
+  fill: #04130f;
+  font-variant-numeric: tabular-nums;
+}
+.ex-how {
+  display: grid;
+  gap: 0.9rem;
+  margin-top: 0.8rem;
+}
+.ex-how dt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+  font-size: 0.9rem;
+  font-weight: 650;
+  color: #fff;
+}
+.ex-how dd {
+  margin-top: 0.3rem;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: var(--soft);
+}
+.ex-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.9rem;
+  margin-top: 0.3rem;
+}
+.ex-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.ex-links a:hover {
+  color: var(--chapter);
+}
+.ex-links svg {
+  flex: none;
+  width: 0.75rem;
+  height: 0.75rem;
+}
+
+/* ----- ratchet ----- */
+.rt {
+  display: grid;
+  gap: 1.4rem 2.2rem;
+}
+@media (min-width: 1000px) {
+  .rt {
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+.rt-hist .micro {
+  margin-bottom: 0.4rem;
+}
+.hg-base {
+  stroke: var(--line-2);
+}
+.hg-bar.hot {
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+.hg-n {
+  font: 500 10.5px var(--mono);
+  fill: var(--soft);
+}
+.hg-x {
+  font: 500 10.5px var(--mono);
+  fill: var(--muted);
+}
+.hg-pin {
+  stroke: #fff;
+  stroke-dasharray: 2 3;
+}
+.hg-pin-t {
+  font: 600 10.5px var(--mono);
+  fill: #fff;
+}
+[data-verdict="fail"] .hg-pin-t {
+  fill: var(--refuse);
+}
+[data-verdict="tight"] .hg-pin-t {
+  fill: var(--ok);
+}
+.rt-sim {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+.rt-const {
+  padding: 0.6rem 0.85rem;
+  font-size: 0.8rem;
+}
+.rt-const [data-tol] {
+  transition: color 0.25s;
+}
+[data-verdict="fail"] .rt-const [data-tol] {
+  color: var(--refuse);
+}
+[data-verdict="tight"] .rt-const [data-tol] {
+  color: var(--ok);
+}
+.rt-term {
+  min-height: 7.6rem;
+  margin: 0;
+  padding: 0.8rem 0.95rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  background: #020406;
+  font: 400 0.72rem/1.6 var(--mono);
+  color: var(--soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.rt-term .c {
+  color: var(--faint);
+}
+.rt-term .bad {
+  color: var(--refuse);
+}
+.rt-term .good {
+  color: var(--ok);
+}
+.rt-sim .seg button {
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  font-weight: 500;
+}
+.rt-deep {
+  grid-column: 1 / -1;
+}
+
+/* ----- the control job ----- */
+.ctl {
+  display: grid;
+  gap: 1rem;
+}
+.fig-body > .ctl > * + * {
+  margin: 0;
+}
+.ctl-n {
+  font: 650 14px var(--sans);
+  letter-spacing: -0.01em;
+  fill: #fff;
+}
+.ctl-sub {
+  font: 400 12px var(--sans);
+  fill: var(--muted);
+}
+.ctl-step rect {
+  fill: var(--ink);
+  stroke: var(--line-2);
+}
+.ctl-step text {
+  font: 500 11.5px var(--mono);
+  fill: var(--soft);
+}
+.ctl-step.pass rect {
+  fill: rgb(95 211 141 / 0.1);
+  stroke: rgb(95 211 141 / 0.55);
+}
+.ctl-step.pass text {
+  font-weight: 650;
+  fill: var(--ok);
+}
+.ctl-step.fail rect {
+  fill: rgb(255 107 129 / 0.1);
+  stroke: rgb(255 107 129 / 0.55);
+}
+.ctl-step.fail text {
+  font-weight: 650;
+  fill: var(--refuse);
+}
+.ctl-arrow {
+  fill: none;
+  stroke: var(--line-3);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ctl .code {
+  font-size: 0.74rem;
+}
+#ratchet .sec-body > .fig + .fig {
+  margin-top: 1.2rem;
+}

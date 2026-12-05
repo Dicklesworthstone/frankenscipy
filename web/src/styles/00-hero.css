@@ -1,0 +1,627 @@
+/* The hero: copy beside the ridgeline, the console under both. */
+.hero {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  padding-top: calc(4.25rem + env(safe-area-inset-top));
+  background:
+    radial-gradient(60rem 38rem at 80% 30%, rgb(33 145 140 / 0.11), transparent 70%),
+    radial-gradient(50rem 34rem at 12% 80%, rgb(59 82 139 / 0.12), transparent 70%),
+    var(--ink);
+}
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgb(190 210 230 / 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(190 210 230 / 0.045) 1px, transparent 1px);
+  background-size: 4.5rem 4.5rem;
+  mask-image: radial-gradient(ellipse 90% 80% at 64% 40%, #000 20%, transparent 78%);
+}
+.hero-grid {
+  position: relative;
+  display: grid;
+  gap: 1rem 2.5rem;
+  align-items: center;
+  padding-top: clamp(2.2rem, 5.5vw, 4.2rem);
+}
+/* On a wide screen the ridges are the larger half and run in under the copy's edge. */
+@media (min-width: 1080px) {
+  .hero-grid {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  }
+  .hero-copy {
+    position: relative;
+    z-index: 2;
+  }
+}
+/*
+ * On a phone the picture comes straight after the headline, so the first screen holds both; the
+ * copy's wrapper steps aside so its parts can be ordered around the ridges.
+ */
+@media (max-width: 1079px) {
+  .hero-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+  .hero-copy {
+    display: contents;
+  }
+  .hero .pill {
+    order: 1;
+    align-self: flex-start;
+  }
+  .hero .d1 {
+    order: 2;
+  }
+  .hero .ridges {
+    order: 3;
+  }
+  .hero-copy .lede {
+    order: 4;
+    margin-top: 0.4rem;
+  }
+  .hero .cta {
+    order: 5;
+  }
+  .hero .install-chip {
+    order: 6;
+    align-self: flex-start;
+  }
+}
+.pill-more {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+}
+@media (max-width: 560px) {
+  .pill .pill-more {
+    display: none;
+  }
+}
+.hero .d1 {
+  font-size: clamp(3rem, 6.1vw, 5.7rem);
+}
+.hero-copy .lede {
+  max-width: 38rem;
+  margin-top: 1.6rem;
+}
+.hero .pill {
+  margin-bottom: 1.6rem;
+}
+.hero .d1 span {
+  display: inline-block;
+}
+.install-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin-top: 1.1rem;
+  padding: 0.3rem 0.3rem 0.3rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.3);
+  font: 400 0.8rem/1.3 var(--mono);
+  color: var(--soft);
+  max-width: 100%;
+}
+.install-chip code {
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.install-chip code::before {
+  content: "$ ";
+  color: var(--faint);
+}
+.copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2rem;
+  padding: 0.25rem 0.6rem;
+  border: 0;
+  border-radius: 0.6rem;
+  background: rgb(255 255 255 / 0.05);
+  font: 600 0.72rem/1 var(--sans);
+  color: var(--soft);
+  transition: background-color 0.2s, color 0.2s;
+}
+.copy svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.copy:hover {
+  background: rgb(255 255 255 / 0.1);
+  color: #fff;
+}
+.copy[data-copied] span {
+  font-size: 0;
+}
+.copy[data-copied] span::after {
+  content: "Copied";
+  font-size: 0.72rem;
+  color: var(--ok);
+}
+
+/* ---------- The ridgeline ---------- */
+.ridges {
+  position: relative;
+  min-width: 0;
+  margin-inline: calc(-1 * var(--gutter) * 0.4);
+}
+.ridges > svg {
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  touch-action: pan-y;
+  /* The ridges come out of the dark at both ends rather than stopping at an edge. */
+  mask-image: linear-gradient(90deg, transparent, #000 5%, #000 94%, transparent);
+}
+.rg .rf {
+  fill: var(--ink);
+  fill-opacity: 0.94;
+}
+.rg .rl {
+  fill: none;
+  stroke: var(--c);
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--c) 45%, transparent));
+  transition: opacity 0.25s, stroke-width 0.25s;
+}
+/* The lines draw themselves in once the script has started; without scripts they stand as drawn. */
+@media (prefers-reduced-motion: no-preference) {
+  .js .ridges .rl {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+  }
+  .js .ridges .rf {
+    opacity: 0;
+  }
+  .js .ridges.drawn .rl {
+    stroke-dashoffset: 0;
+    transition:
+      stroke-dashoffset 1.5s var(--ease) var(--d, 0s),
+      opacity 0.25s,
+      stroke-width 0.25s;
+  }
+  .js .ridges.drawn .rf {
+    opacity: 1;
+    transition: opacity 0.6s var(--d, 0s);
+  }
+  /* If the script never starts, show the drawing anyway. */
+  .js .ridges:not(.drawn) .rl {
+    animation: ridges-late 0.01s 4s forwards;
+  }
+  .js .ridges:not(.drawn) .rf {
+    animation: ridges-late-fill 0.01s 4s forwards;
+  }
+}
+@keyframes ridges-late {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes ridges-late-fill {
+  to {
+    opacity: 1;
+  }
+}
+.ridges svg.focus .rg:not(.hot) .rl {
+  opacity: 0.28;
+}
+.ridges svg .rg.hot .rl {
+  stroke-width: 2.6;
+}
+.ridge-tip {
+  position: absolute;
+  z-index: 4;
+  min-width: 12rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.7rem;
+  background: rgb(6 10 15 / 0.94);
+  box-shadow: 0 18px 40px -12px #000;
+  font-size: 0.74rem;
+  line-height: 1.55;
+  color: var(--soft);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.ridge-tip b {
+  color: #fff;
+  font-weight: 600;
+}
+.ridge-tip span {
+  display: inline-block;
+  min-width: 3.2rem;
+  color: var(--faint);
+}
+.ridge-tip em {
+  font-style: normal;
+  color: var(--warn);
+}
+.ridge-tip em.ok {
+  color: var(--ok);
+}
+/* What the ridges are, under the picker that changes them. */
+.ridge-cap {
+  margin-top: 0.75rem;
+  font: 400 0.76rem/1.5 var(--mono);
+  color: var(--faint);
+}
+/* Four functions on a phone: two rows of two, rather than three and an orphan. */
+@media (max-width: 640px) {
+  .console .seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (max-width: 1079px) {
+  .ridges {
+    margin-top: 0.6rem;
+    margin-inline: calc(-1 * var(--gutter));
+  }
+}
+/* On a wide screen the ridges run off the right edge of the window and fade in under the copy. */
+@media (min-width: 1080px) {
+  .ridges {
+    margin-top: -2.5rem;
+    margin-right: calc(-1 * var(--gutter) - max(0px, (100vw - var(--wide) - 2 * var(--gutter)) / 2));
+    margin-left: -6rem;
+  }
+  .ridges > svg {
+    mask-image: linear-gradient(90deg, transparent, #000 15%, #000 100%);
+  }
+}
+
+/* What is drawing the ridges: SciPy's recording until the engine answers, then the engine. */
+.ridge-live {
+  position: absolute;
+  top: 0.55rem;
+  right: max(3.6rem, calc((100vw - var(--wide)) / 2 + 2.2rem));
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 99rem;
+  background: rgb(6 10 15 / 0.7);
+  font: 500 0.7rem/1 var(--mono);
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  pointer-events: none;
+}
+.ridge-live i {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--faint);
+}
+[data-live] .ridge-live i {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgb(95 211 141 / 0.18);
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-live] .ridge-live i {
+    animation: live-pulse 2.4s ease-in-out infinite;
+  }
+}
+@keyframes live-pulse {
+  50% {
+    box-shadow: 0 0 0 6px rgb(95 211 141 / 0);
+  }
+}
+@media (max-width: 1079px) {
+  .ridge-live {
+    top: 0.4rem;
+    right: auto;
+    left: 0.4rem;
+  }
+}
+
+/* One value pinned while the ridges rest: SciPy's answer and FrankenSciPy's, digit by digit. */
+.ridge-pin {
+  position: absolute;
+  z-index: 3;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.pin-dot {
+  position: absolute;
+  left: -0.4rem;
+  top: -0.4rem;
+  width: 0.8rem;
+  height: 0.8rem;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow:
+    0 0 0 5px rgb(255 255 255 / 0.16),
+    0 0 18px var(--c);
+}
+.pin-lead {
+  position: absolute;
+  left: 4px;
+  top: -32px;
+  width: 28px;
+  height: 28px;
+  overflow: visible;
+  transform-origin: -4px 32px;
+}
+.pin-lead path {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.6);
+  stroke-width: 1.4;
+}
+.ridge-pin.flip .pin-lead {
+  transform: scaleX(-1);
+}
+.ridge-pin.below .pin-lead {
+  transform: scaleY(-1);
+}
+.ridge-pin.flip.below .pin-lead {
+  transform: scale(-1, -1);
+}
+.ridge-pin.level .pin-lead {
+  display: none;
+}
+.pin-card {
+  position: absolute;
+  padding: 0.6rem 0.8rem 0.65rem;
+  border: 1px solid color-mix(in srgb, var(--c) 55%, transparent);
+  border-radius: 0.8rem;
+  background: rgb(6 10 15 / 0.93);
+  box-shadow:
+    0 0 32px color-mix(in srgb, var(--c) 22%, transparent),
+    0 18px 40px -12px #000;
+  font-size: 0.74rem;
+  line-height: 1.55;
+  color: var(--soft);
+  white-space: nowrap;
+}
+.pin-card span {
+  display: inline-block;
+  min-width: 3.2rem;
+  color: var(--faint);
+}
+.pin-card b {
+  color: #fff;
+  font-weight: 500;
+}
+.pin-card i {
+  font-style: normal;
+  color: var(--faint);
+}
+.pin-call {
+  margin-bottom: 0.15rem;
+  color: #fff;
+  font-weight: 600;
+}
+.pin-u {
+  margin-top: 0.2rem;
+  color: var(--warn);
+  font-weight: 600;
+}
+.pin-u.ok {
+  color: var(--ok);
+}
+@media (max-width: 640px) {
+  .pin-card {
+    padding: 0.45rem 0.6rem 0.5rem;
+    font-size: 0.66rem;
+  }
+  .pin-card span {
+    min-width: 2.7rem;
+  }
+  .ridge-live {
+    font-size: 0.64rem;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ridge-pin:not([hidden]) .pin-card,
+  .ridge-pin:not([hidden]) .pin-lead {
+    animation: pin-in 0.45s var(--ease) both;
+  }
+  .ridge-pin:not([hidden]) .pin-dot {
+    animation: pin-dot 0.35s var(--ease) both;
+  }
+}
+@keyframes pin-in {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+  }
+}
+@keyframes pin-dot {
+  from {
+    scale: 0;
+  }
+}
+.ridge-pause {
+  position: absolute;
+  top: 0.4rem;
+  right: max(0.6rem, calc((100vw - var(--wide)) / 2 - 1rem));
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 50%;
+  background: rgb(6 10 15 / 0.7);
+  color: var(--soft);
+  transition:
+    color 0.2s,
+    border-color 0.2s;
+}
+@media (max-width: 1079px) {
+  .ridge-pause {
+    right: 0.4rem;
+  }
+}
+.ridge-pause:hover {
+  color: #fff;
+  border-color: var(--line-3);
+}
+.ridge-pause svg {
+  width: 1rem;
+  height: 1rem;
+}
+.ridge-pause .off,
+.ridge-pause[aria-pressed="true"] .on {
+  display: none;
+}
+.ridge-pause[aria-pressed="true"] .off {
+  display: block;
+}
+
+/* ---------- The console ---------- */
+.console-wrap {
+  position: relative;
+  z-index: 3;
+  padding-block: 1rem 1.6rem;
+}
+.console {
+  position: relative;
+  display: grid;
+  gap: 1.2rem 1.8rem;
+  padding: 1.15rem 1.25rem 1.3rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.4rem;
+  background: linear-gradient(180deg, rgb(13 20 30 / 0.86), rgb(6 10 15 / 0.92));
+  backdrop-filter: blur(18px) saturate(1.3);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 30px 80px -30px #000;
+}
+@media (min-width: 1080px) {
+  .console {
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+.console .seg button {
+  padding-inline: 0.8rem;
+}
+.console .micro {
+  margin-bottom: 0.6rem;
+}
+.console .seg button[aria-pressed="true"] {
+  background: rgb(200 224 74 / 0.14);
+  box-shadow: inset 0 0 0 1px rgb(200 224 74 / 0.45);
+}
+.call {
+  display: grid;
+  grid-template-columns: 4.6rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.6rem;
+  margin-top: 0.35rem;
+}
+.call .lang {
+  margin: 0;
+}
+.call code {
+  display: block;
+  padding: 0.35rem 0.6rem;
+  border-radius: 0.55rem;
+  background: rgb(0 0 0 / 0.32);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: #e6edf5;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.tally {
+  font-size: 0.92rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+.tally b {
+  display: block;
+  margin-bottom: 0.3rem;
+  font: 700 1.9rem/1 var(--sans);
+  letter-spacing: -0.04em;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.ulpbar {
+  display: flex;
+  gap: 2px;
+  height: 0.45rem;
+  margin-top: 0.75rem;
+  border-radius: 99rem;
+  overflow: hidden;
+  background: rgb(255 255 255 / 0.05);
+}
+.ulpbar i {
+  flex: 0 0 0;
+  min-width: 0;
+  transition: flex-grow 0.8s var(--ease);
+}
+.ulpbar [data-bar="0"],
+.ulpkeys .k0::before {
+  background: #fde725;
+}
+.ulpbar [data-bar="4"],
+.ulpkeys .k4::before {
+  background: #5ec962;
+}
+.ulpbar [data-bar="256"],
+.ulpkeys .k256::before {
+  background: #21918c;
+}
+.ulpbar [data-bar="more"],
+.ulpkeys .kmore::before {
+  background: #3b528b;
+}
+.ulpkeys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.9rem;
+  margin-top: 0.55rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+.ulpkeys span::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.35rem;
+  border-radius: 50%;
+}
+.ulpkeys b {
+  color: #fff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.engine-line {
+  margin-top: 0.7rem;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--faint);
+}
+.engine-line b {
+  color: var(--soft);
+  font-weight: 600;
+}
+.console-note {
+  margin-top: 0.85rem;
+  max-width: 62rem;
+  font-size: 0.82rem;
+  line-height: 1.55;
+  color: var(--faint);
+}
+@media (max-width: 400px) {
+  .hero .pill {
+    font-size: 0.6rem;
+    letter-spacing: 0.06em;
+  }
+}

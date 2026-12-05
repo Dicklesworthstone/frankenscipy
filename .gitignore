@@ -232,3 +232,6 @@ rust_out
 
 # Remote-compilation probe binaries. Several exceed GitHub's 100 MB blob limit.
 /rch-probe-bin/
+
+# Local Cloudflare CLI state: account IDs and the signed-in user.
+.cloudflare/
