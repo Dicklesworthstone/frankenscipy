@@ -33,20 +33,21 @@ export default function mount(root: HTMLElement) {
   let value = base;
   let cmd = "lint";
 
+  /** The width the histogram was last drawn at, as the resize observer reads it. */
+  let width = 0;
   /** The histogram, with a pin on the decade the example's tolerance now sits in. */
   const drawHist = () => {
     if (!hist.isConnected) return;
-    const w = Math.max(260, Math.round(hist.parentElement!.clientWidth));
+    width = Math.round(hist.parentElement!.clientWidth);
+    const w = Math.max(260, width);
     const h = histogram(decades, colours, w, Math.floor(Math.log10(value) + 1e-12), name);
     hist.setAttribute("viewBox", `0 0 ${w} ${h.height}`);
     hist.innerHTML = h.svg;
   };
-  // Redrawn when the width changes; height changes (the drawing's own) need nothing.
-  let width = 0;
+  // Redrawn when the width changes; height changes (the drawing's own) need nothing. The first
+  // report finds the width the mount drew at.
   new ResizeObserver(() => {
-    const w = Math.round(hist.parentElement!.clientWidth);
-    if (w === width) return;
-    width = w;
+    if (Math.round(hist.parentElement!.clientWidth) === width) return;
     drawHist();
   }).observe(hist.parentElement!);
 

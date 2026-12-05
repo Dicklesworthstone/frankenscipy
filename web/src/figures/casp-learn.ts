@@ -75,9 +75,13 @@ export default async function mount(root: HTMLElement) {
   }
 
   let last: Step[] = [];
+  /** The plot's width when the chart was last drawn, as the resize observer reads it. */
+  let lastWidth = 0;
   function draw(steps: Step[]) {
     last = steps;
-    W = Math.max(280, Math.round(plot.clientWidth || 640));
+    const shown = plot.clientWidth;
+    lastWidth = Math.round(shown);
+    W = Math.max(280, Math.round(shown || 640));
     const narrow = W < 480;
     L = narrow ? 32 : 44;
     svg.setAttribute("viewBox", `0 0 ${W} ${BOT + 40}`);
@@ -172,13 +176,11 @@ export default async function mount(root: HTMLElement) {
       void run();
     });
   }
-  let lastWidth = 0;
+  // The first report finds the width the first run drew at.
   new ResizeObserver(() => {
     // After a failed load the plot holds the message, and the chart is gone.
     if (!svg.isConnected) return;
-    const w = Math.round(plot.clientWidth);
-    if (!last.length || w === lastWidth) return;
-    lastWidth = w;
+    if (!last.length || Math.round(plot.clientWidth) === lastWidth) return;
     draw(last);
   }).observe(plot);
   await run();

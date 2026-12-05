@@ -51,8 +51,12 @@ export default async function mount(root: HTMLElement) {
       .map((r) => cell(r, "ring", 2.5))
       .join("");
   }
+  /** The width the map was last drawn at, as the resize observer reads it. */
+  let width = 0;
   function draw() {
-    m = mosaic(s, Math.max(280, Math.round(chart.clientWidth)));
+    // Read before the map is written: reading after would lay the page out again just for this.
+    width = Math.round(chart.clientWidth);
+    m = mosaic(s, Math.max(280, width));
     at.clear();
     for (const b of m.blocks) order[b.m]!.forEach((r, j) => at.set(r, [b, j]));
     svg.setAttribute("viewBox", `0 0 ${m.width} ${m.height}`);
@@ -185,14 +189,10 @@ export default async function mount(root: HTMLElement) {
     if (e.key === "Escape" && held) open(null);
   });
 
-  let width = 0;
   new ResizeObserver(() => {
     if (!svg.isConnected) return;
-    const w = Math.round(chart.clientWidth);
-    if (w === width) return;
-    width = w;
+    if (Math.round(chart.clientWidth) === width) return;
     draw();
   }).observe(chart);
   draw();
-  width = Math.round(chart.clientWidth);
 }

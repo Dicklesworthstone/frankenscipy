@@ -115,28 +115,33 @@ export default async function mount(root: HTMLElement) {
     const W = canvas.width;
     const H = canvas.height;
     const img = ctx.createImageData(W, H);
+    // Half a million pixels on a phone: the pixel array, each column's x and each band's colour are
+    // looked up once, outside the loops, and every pixel gets the same arithmetic as before.
+    const data = img.data;
     const bands = new Int16Array(W * H);
+    const xs = new Float64Array(W);
+    for (let i = 0; i < W; i++) xs[i] = DOMAIN.x0 + ((i + 0.5) / W) * (DOMAIN.x1 - DOMAIN.x0);
     for (let j = 0; j < H; j++) {
       const y = DOMAIN.y1 - ((j + 0.5) / H) * (DOMAIN.y1 - DOMAIN.y0);
-      for (let i = 0; i < W; i++) {
-        const x = DOMAIN.x0 + ((i + 0.5) / W) * (DOMAIN.x1 - DOMAIN.x0);
-        bands[j * W + i] = Math.floor(Math.log10(1 + rosen(x, y)) / BAND);
-      }
+      const row = j * W;
+      for (let i = 0; i < W; i++) bands[row + i] = Math.floor(Math.log10(1 + rosen(xs[i]!, y)) / BAND);
     }
-    const cache = new Map<number, number[]>();
+    // Bands are small whole numbers (0 to 13 on this domain), so an array indexed by band holds the colours.
+    const shades: number[][] = [];
     for (let j = 0; j < H; j++) {
+      const row = j * W;
       for (let i = 0; i < W; i++) {
-        const b = bands[j * W + i]!;
-        if (!cache.has(b)) cache.set(b, shade(b));
-        const c = cache.get(b)!;
+        const p = row + i;
+        const b = bands[p]!;
+        const c = (shades[b] ??= shade(b));
         // A contour wherever the band changes from the pixel to its right or below.
-        const edge = (i + 1 < W && bands[j * W + i + 1] !== b) || (j + 1 < H && bands[(j + 1) * W + i] !== b);
-        const k = (j * W + i) * 4;
+        const edge = (i + 1 < W && bands[p + 1] !== b) || (j + 1 < H && bands[p + W] !== b);
+        const k = p * 4;
         const lift = edge ? 34 : 0;
-        img.data[k] = c[0]! + lift;
-        img.data[k + 1] = c[1]! + lift;
-        img.data[k + 2] = c[2]! + lift;
-        img.data[k + 3] = 255;
+        data[k] = c[0]! + lift;
+        data[k + 1] = c[1]! + lift;
+        data[k + 2] = c[2]! + lift;
+        data[k + 3] = 255;
       }
     }
     ctx.putImageData(img, 0, 0);

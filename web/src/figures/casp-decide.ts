@@ -58,6 +58,8 @@ export default async function mount(root: HTMLElement) {
   const state = { family: "randsvd", n: 24, kappa: 10, mode: "strict" };
   let matrix: number[][] = [];
   let last: any = null;
+  /** The panel's width as the resize observer last read it; 0 until its first report. */
+  let lastWidth = 0;
   let token = 0;
   let timer = 0;
 
@@ -172,7 +174,11 @@ export default async function mount(root: HTMLElement) {
 
   /** Four instruments, two to a row where there is room, each in its own frame with a numbered title. */
   function panel(svg: SVGSVGElement, reply: any, cert: Cert) {
-    const W = Math.max(260, Math.round(main.clientWidth));
+    // The panel's width as the resize observer last read it: a solve writes the panel's frame just
+    // before this, and reading the width from the page would lay the page out again for it. The
+    // frame does not change the panel's width, and any change of width reaches the observer, which
+    // paints again before the page is drawn.
+    const W = Math.max(260, lastWidth || Math.round(main.clientWidth));
     const cols = W >= 640 ? 2 : 1;
     const gap = cols > 1 ? 14 : 10;
     const cw = (W - gap * (cols - 1)) / cols;
@@ -373,7 +379,6 @@ export default async function mount(root: HTMLElement) {
     return [h, g, `Attempts: ${said}. Backward error ${power(be)} against the ${power(limits.acceptTol)} test.`];
   }
 
-  let lastWidth = 0;
   new ResizeObserver(() => {
     // After a failed load the panel holds the message, and there is nothing to redraw.
     if (!main.isConnected) return;
