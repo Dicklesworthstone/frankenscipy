@@ -26,7 +26,10 @@ export function mark() {
     const y = 16 - 7.2 * Math.exp(-i / 16) * Math.cos(i * 0.62);
     pts.push(`${i ? "L" : "M"}${x.toFixed(2)} ${y.toFixed(2)}`);
   }
-  return `<svg class="mark" viewBox="0 0 40 32" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" x2="1"><stop offset="0" stop-color="#3b6fb6"/><stop offset=".45" stop-color="#22a884"/><stop offset=".8" stop-color="#9ad93a"/><stop offset="1" stop-color="#fde725"/></linearGradient></defs><path class="br" d="M7.5 4.5H4v23h3.5M32.5 4.5H36v23h-3.5"/><path class="wv" data-wave stroke="url(#${id})" d="${pts.join("")}"/></svg>`;
+  // The span is the brand's flex item and the drawing sits in it, so that the drawing, not being a
+  // flex item, is a relayout boundary (site.css .mark svg): the wave's new path on a scroll frame
+  // then lays out the drawing alone instead of the whole page.
+  return `<span class="mark" aria-hidden="true"><svg viewBox="0 0 40 32"><defs><linearGradient id="${id}" x1="0" x2="1"><stop offset="0" stop-color="#3b6fb6"/><stop offset=".45" stop-color="#22a884"/><stop offset=".8" stop-color="#9ad93a"/><stop offset="1" stop-color="#fde725"/></linearGradient></defs><path class="br" d="M7.5 4.5H4v23h3.5M32.5 4.5H36v23h-3.5"/><path class="wv" data-wave stroke="url(#${id})" d="${pts.join("")}"/></svg></span>`;
 }
 
 export interface Shell {

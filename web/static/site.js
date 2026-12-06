@@ -3,7 +3,9 @@ const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /* ---------- Header ---------- */
-const bar = $(".progress i");
+// Where scroll-driven animations run, site.css draws the progress bar from the scroll position, so
+// only browsers without them have it written here.
+const bar = CSS.supports("animation-timeline: scroll()") ? null : $(".progress i");
 // The mark's wave is a damped cosine; scrolling advances its phase, so it travels as the page moves.
 const waves = $$(".top .mark [data-wave]");
 function wave(phase) {

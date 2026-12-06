@@ -398,6 +398,15 @@ code {
   margin-left: -0.4rem;
   width: 2.1rem;
   height: 1.7rem;
+}
+/* The drawing fills its box. Not being a flex item itself, it is a relayout boundary: the wave that
+   site.js redraws on each scroll frame lays out the drawing alone, not the header's flex and grid
+   around it. No containment is set: layout containment would make it a stacking context, painted
+   over the brand link's focus ring instead of under it. */
+.mark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
   overflow: visible;
 }
 .mark .br {
@@ -505,6 +514,25 @@ kbd {
   transform: scaleX(0);
   /* How far down the page: along the colormap the chapters are coloured from. */
   background: var(--viridis);
+}
+/* Where the browser runs scroll-driven animations, the bar's length is the page's scroll progress,
+   scaleX(scrollY / room to scroll), computed by the compositor as the page scrolls. site.js then
+   leaves it alone: a transform written from script each scroll frame sends the frame through layer
+   assignment for the whole page, about 5 ms on a phone. The animation is declared before its
+   timeline, since the animation shorthand resets the timeline. */
+@supports (animation-timeline: scroll()) {
+  .progress i {
+    animation: progress linear both;
+    animation-timeline: scroll(root block);
+  }
+}
+@keyframes progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
 }
 .tools .crates {
   white-space: nowrap;
