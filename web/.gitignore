@@ -11,3 +11,4 @@ engine/dist/
 .perf/
 tools/__pycache__/
 .skill-loop-progress.md
+.redesign-plan.md
