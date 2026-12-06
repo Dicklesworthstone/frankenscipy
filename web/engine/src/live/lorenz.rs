@@ -1,7 +1,7 @@
 //! Tile 4, ODEs: the Lorenz attractor, integrated by fsci-integrate's `solve_ivp` with DOP853, twice,
 //! from two starts a billionth apart in x. Chaos: the gap between the runs grows about e-fold every
-//! 1.1 time units until, near t = 23, the two are on different sides of the butterfly. Below
-//! ρ ≈ 24.74 the motion settles on a fixed point instead and the gap shrinks.
+//! 1.1 time units until, near t = 20, the two are on different sides of the butterfly. Below
+//! ρ ≈ 24.74 the motion settles on a fixed point instead, and the runs never part.
 //!
 //! The page draws both runs from samples at a fixed rate; the samples up to `keep` also travel
 //! exact, to be compared with SciPy 1.17.1's `solve_ivp` on the same system, method, tolerances and

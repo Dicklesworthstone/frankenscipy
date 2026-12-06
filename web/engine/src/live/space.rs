@@ -46,7 +46,7 @@ fn points(req: &Value) -> Result<Vec<Vec<f64>>, String> {
     if flat.len() % 2 != 0 || flat.len() < 6 {
         return Err(format!("points holds {} numbers; it needs x and y for at least three points", flat.len()));
     }
-    Ok(flat.chunks_exact(2).map(<[f64]>::to_vec).collect())
+    Ok(pairs(&flat))
 }
 
 /* ---------- Voronoi ---------- */
@@ -81,14 +81,17 @@ fn voronoi(req: &Value) -> Result<Value, String> {
     // Each cell from the crate's region: its finite vertices, and for an unbounded region a far
     // point along each infinite ridge and one between them, ordered around and clipped to the box.
     let n = pts.len();
-    let center = [pts.iter().map(|p| p[0]).sum::<f64>() / n as f64, pts.iter().map(|p| p[1]).sum::<f64>() / n as f64];
+    let center = [
+        pts.iter().map(|p| p[0]).sum::<f64>() / n as f64,
+        pts.iter().map(|p| p[1]).sum::<f64>() / n as f64,
+    ];
     let mut rays: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (pair, ridge) in vor.ridge_points.iter().zip(&vor.ridge_vertices) {
-        if ridge.contains(&-1) {
-            if let Some(&v) = ridge.iter().find(|&&v| v >= 0) {
-                rays[pair[0]].push((pair[1], v as usize));
-                rays[pair[1]].push((pair[0], v as usize));
-            }
+        if ridge.contains(&-1)
+            && let Some(&v) = ridge.iter().find(|&&v| v >= 0)
+        {
+            rays[pair[0]].push((pair[1], v as usize));
+            rays[pair[1]].push((pair[0], v as usize));
         }
     }
     let (x0, y0, x1, y1) = (bx[0], bx[1], bx[0] + bx[2], bx[1] + bx[3]);
@@ -132,7 +135,11 @@ fn voronoi(req: &Value) -> Result<Value, String> {
 
 /// The polygon of point `i`'s cell before clipping, counterclockwise.
 fn cell(pts: &[Vec<f64>], vertices: &[Vec<f64>], region: &[isize], rays: &[(usize, usize)], i: usize, center: [f64; 2]) -> Vec<[f64; 2]> {
-    let mut poly: Vec<[f64; 2]> = region.iter().filter(|&&v| v >= 0).map(|&v| [vertices[v as usize][0], vertices[v as usize][1]]).collect();
+    let mut poly: Vec<[f64; 2]> = region
+        .iter()
+        .filter(|&&v| v >= 0)
+        .map(|&v| [vertices[v as usize][0], vertices[v as usize][1]])
+        .collect();
     if region.contains(&-1) && !rays.is_empty() {
         let p = &pts[i];
         let mut sum = [0.0, 0.0];
@@ -260,12 +267,12 @@ fn kmeans(req: &Value) -> Result<Value, String> {
     if raw.len() % 16 != 0 || raw.len() < 32 {
         return Err("data must hold x and y, as base64 of f64, for at least two points".into());
     }
-    let data: Vec<Vec<f64>> = raw.chunks_exact(16).map(|c| vec![le_f64(&c[..8]), le_f64(&c[8..])]).collect();
+    let data = pairs(&raw.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect::<Vec<_>>());
     let flat = vec(req, "init", 2 * MAX_K)?;
     if flat.len() % 2 != 0 || flat.len() < 2 {
         return Err("init must hold x and y for each initial centroid".into());
     }
-    let init: Vec<Vec<f64>> = flat.chunks_exact(2).map(<[f64]>::to_vec).collect();
+    let init = pairs(&flat);
     let iter = u(req, "iter", 200)?.max(1);
 
     let (answer, ms) = timed(|| kmeans2(&data, &init, iter));
@@ -299,8 +306,9 @@ fn kmeans(req: &Value) -> Result<Value, String> {
     }))
 }
 
-fn le_f64(c: &[u8]) -> f64 {
-    f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+/// `[x0, y0, x1, y1, ...]` as rows `[x, y]`, as the crates take points.
+fn pairs(flat: &[f64]) -> Vec<Vec<f64>> {
+    flat.as_chunks::<2>().0.iter().map(|p| p.to_vec()).collect()
 }
 
 fn flatten(book: &[Vec<f64>]) -> Vec<f32> {
@@ -338,7 +346,9 @@ fn edges(req: &Value) -> Result<Value, String> {
         let rows = gaussian_filter1d(&img, sigma, 0, 0, BoundaryMode::Reflect, 0.0).map_err(|e| format!("gaussian_filter1d: {e}"))?;
         let smooth = gaussian_filter1d(&rows, sigma, 1, 0, BoundaryMode::Reflect, 0.0).map_err(|e| format!("gaussian_filter1d: {e}"))?;
         let shape = smooth.shape.clone();
-        let mag = generic_gradient_magnitude(&smooth, |a, axis| sobel(a, axis, BoundaryMode::Reflect, 0.0).unwrap_or_else(|_| NdArray::zeros(shape.clone())));
+        let mag = generic_gradient_magnitude(&smooth, |a, axis| {
+            sobel(a, axis, BoundaryMode::Reflect, 0.0).unwrap_or_else(|_| NdArray::zeros(shape.clone()))
+        });
         let scale = percentile(&mag.data, 0.995);
         let strong = NdArray::new(mag.data.iter().map(|&m| f64::from(u8::from(m > 0.25 * scale))).collect(), mag.shape.clone()).map_err(|e| format!("{e}"))?;
         let (_, regions) = label(&strong).map_err(|e| format!("label: {e}"))?;
@@ -353,7 +363,10 @@ fn edges(req: &Value) -> Result<Value, String> {
         "ms": ms,
     });
     if stride > 0 {
-        let sample = (offset..h).step_by(stride).flat_map(|r| (offset..w).step_by(stride).map(move |c| r * w + c)).map(|i| mag.data[i]);
+        let sample = (offset..h)
+            .step_by(stride)
+            .flat_map(|r| (offset..w).step_by(stride).map(move |c| r * w + c))
+            .map(|i| mag.data[i]);
         out["sample"] = json!(b64_f64(sample));
     }
     Ok(out)
@@ -376,7 +389,11 @@ fn bytes_to_b64(bytes: &[u8]) -> String {
         let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
         let n = (at(0) << 16) | (at(1) << 8) | at(2);
         for i in 0..4 {
-            out.push(if i <= chunk.len() { char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]) } else { '=' });
+            out.push(if i <= chunk.len() {
+                char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize])
+            } else {
+                '='
+            });
         }
     }
     out

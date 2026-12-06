@@ -8,7 +8,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use fsci_opt::{CurveFitOptions, LeastSquaresJacobian, LeastSquaresMethod, LeastSquaresOptions, curve_fit};
+use fsci_opt::{
+    CurveFitOptions, LeastSquaresJacobian, LeastSquaresMethod, LeastSquaresOptions, curve_fit,
+};
 use serde_json::{Value, json};
 
 use super::timed;
@@ -16,9 +18,10 @@ use crate::num::{nums, rows, vec};
 
 /// The model's parameters: A, τ, ω, φ, c.
 const P: usize = 5;
-/// ftol, xtol and gtol, in SciPy's call as here. SciPy's defaults (1.49012 × 10⁻⁸ for leastsq)
-/// stop each library as soon as the cost stops falling by that fraction, which leaves the two
-/// answers some 10⁻⁷ apart on a noisy fit; at 10⁻¹² both settle on the minimum itself.
+/// ftol, xtol and gtol, in SciPy's call as here. SciPy's default (1.49012 × 10⁻⁸ for leastsq)
+/// stops each library once the cost falls by less than that fraction, which on a noisy fit leaves
+/// the two answers some 10⁻⁶ apart; at 10⁻¹² both run on until the cost can no longer tell nearby
+/// points apart, and agree to about eight digits.
 const TOL: f64 = 1.0e-12;
 
 /// y = A·e^(−t/τ)·cos(ωt + φ) + c, as tools/rec_live_fit.py's `model` writes it for SciPy.
@@ -33,7 +36,13 @@ fn jacobian(t: &[f64], p: &[f64]) -> Vec<Vec<f64>> {
         .map(|&x| {
             let e = (-x / p[1]).exp();
             let (s, c) = ((p[2] * x + p[3]).sin(), (p[2] * x + p[3]).cos());
-            vec![e * c, p[0] * e * c * x / (p[1] * p[1]), -p[0] * e * s * x, -p[0] * e * s, 1.0]
+            vec![
+                e * c,
+                p[0] * e * c * x / (p[1] * p[1]),
+                -p[0] * e * s * x,
+                -p[0] * e * s,
+                1.0,
+            ]
         })
         .collect()
 }
@@ -47,10 +56,17 @@ pub fn handle(req: &Value) -> Result<Value, String> {
     let y = vec(req, "y", 512)?;
     let p0 = vec(req, "p0", P)?;
     if t.len() != y.len() || t.len() <= P {
-        return Err(format!("t and y need the same number of samples, more than {P}; they have {} and {}", t.len(), y.len()));
+        return Err(format!(
+            "t and y need the same number of samples, more than {P}; they have {} and {}",
+            t.len(),
+            y.len()
+        ));
     }
     if p0.len() != P {
-        return Err(format!("p0 needs the {P} parameters A, τ, ω, φ, c; it has {}", p0.len()));
+        return Err(format!(
+            "p0 needs the {P} parameters A, τ, ω, φ, c; it has {}",
+            p0.len()
+        ));
     }
     if t.iter().chain(&y).chain(&p0).any(|v| !v.is_finite()) {
         return Err("t, y and p0 must be finite numbers".into());

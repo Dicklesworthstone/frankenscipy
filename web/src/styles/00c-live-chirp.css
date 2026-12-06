@@ -1,0 +1,94 @@
+/* Tile 7, a noisy chirp, its spectrogram and a Butterworth filter (overview-live-chirp.ts). Its
+   layout on the 400×300 stage is the still's (tools/rec_live_chirp.py): the spectrogram's panel at
+   (14, 14), 372 by 136, and the waveform's lane at (14, 160), 372 by 94. The canvas sits on the
+   panel in percentages of the stage, its corners rounded 6 units as the still clips them. */
+/* The drawing's box: positioned, of the stage's size and contained, so Blink lays it out as a
+   relayout boundary of its own (the stage, a flex item of the tile, cannot be one). */
+.lvc-box {
+  position: absolute;
+  inset: 0;
+  contain: strict;
+}
+.lvc-spec {
+  position: absolute;
+  left: 3.5%;
+  top: 4.6667%;
+  width: 93%;
+  height: 45.3333%;
+  border-radius: 1.6129% / 4.4118%;
+}
+.lvc-over {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.lvc-grid {
+  fill: none;
+  stroke: rgb(190 210 230 / 0.1);
+  stroke-width: 0.6;
+}
+.lvc-mid {
+  stroke: rgb(190 210 230 / 0.16);
+}
+.lvc-edge {
+  fill: none;
+  stroke: rgb(190 210 230 / 0.22);
+}
+/* Above the cutoff, what the filter takes away, shaded; the cutoff itself, a white line. */
+.lvc-stop {
+  fill: rgb(3 6 10 / 0.28);
+}
+.lvc-cut {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 1.3;
+}
+/* The waveforms: the noisy one faint, the filtered one bright, as the still draws them. */
+.lvc-in {
+  fill: rgb(170 190 215 / 0.2);
+  stroke: rgb(170 190 215 / 0.2);
+  stroke-width: 0.5;
+}
+.lvc-out {
+  fill: #d6ef7a;
+  stroke: #d6ef7a;
+  stroke-width: 0.5;
+}
+.lvc-k {
+  font: 600 10.5px var(--mono);
+  fill: #fff;
+  paint-order: stroke;
+  stroke: #05080c;
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.lvc-quiet {
+  fill: rgb(200 214 230 / 0.75);
+}
+.lvc-hz {
+  font: 500 8.5px var(--mono);
+  fill: rgb(225 235 245 / 0.62);
+  paint-order: stroke;
+  stroke: #05080c;
+  stroke-width: 2.5px;
+  stroke-linejoin: round;
+}
+.lvc-lime {
+  fill: #d6ef7a;
+}
+.lvc-hz.hid {
+  visibility: hidden;
+}
+/* The filter off: the input alone, its waveform brighter, no cutoff. */
+.lvc-over.off .lvc-filter,
+.lvc-over.off .lvc-out,
+.lvc-over.off .lvc-key {
+  display: none;
+}
+.lvc-over.off .lvc-in {
+  fill: rgb(170 190 215 / 0.55);
+  stroke: rgb(170 190 215 / 0.55);
+}

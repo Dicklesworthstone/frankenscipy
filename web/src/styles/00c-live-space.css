@@ -1,0 +1,121 @@
+/* Tile 9, spatial, clusters and images (overview-live-space.ts): one layer per tab over the
+   still. Every tab draws in the same box on the 400×300 stage as the still (tools/rec_live_space.py
+   BOX): x 16 to 384, y 12 to 288, 4% in from each side. The SVG layers fill the stage in its
+   viewBox; the edge picture's canvas sits on the box in percentages. */
+.lvx-layer {
+  position: absolute;
+  inset: 0;
+  display: none;
+  width: 100%;
+  height: 100%;
+}
+.lvx-layer.lvx-on {
+  display: block;
+}
+.lvx-edge.lvx-on {
+  left: 4%;
+  top: 4%;
+  width: 92%;
+  height: 92%;
+  /* rx 8 of the box's 368 × 276 */
+  border-radius: 2.174% / 2.899%;
+}
+.lvx-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* The Voronoi tab takes taps, the pointer, and the keyboard's cursor. */
+.lvx-stage[role="application"] {
+  cursor: crosshair;
+}
+.lvx-stage:focus-visible {
+  outline: 2px solid var(--hi);
+  outline-offset: -3px;
+}
+.lvx-hot-cell {
+  fill: rgb(255 255 255 / 0.16);
+  stroke: #fff;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+.lvx-hot-line {
+  fill: none;
+  stroke: rgb(254 240 150);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 2.5;
+}
+.lvx-hot-ring {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 1.6;
+}
+.lvx-cursor {
+  display: none;
+  fill: #fff;
+  stroke: #fff;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+.lvx-stage:focus-visible .lvx-cursor {
+  display: inline;
+}
+
+/* What the tab shows now, or how to play with it. */
+.lvx-tag {
+  position: absolute;
+  left: calc(4% + 0.5rem);
+  top: calc(4% + 0.5rem);
+  padding: 0.2rem 0.5rem;
+  border-radius: 0.45rem;
+  background: rgb(5 8 12 / 0.8);
+  font: 600 0.62rem/1.4 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #fff;
+  pointer-events: none;
+}
+.lvx-tag:empty {
+  display: none;
+}
+
+/* One control for each tab beside the tabs; the others wait out of the row. */
+.lv-controls > .lvx-off {
+  display: none;
+}
+.lvx-reset {
+  flex: none;
+  min-height: 2.4rem;
+  margin-bottom: 0.2rem;
+  padding: 0.3rem 0.95rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  background: none;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--soft);
+  transition:
+    border-color 0.2s,
+    color 0.2s,
+    opacity 0.2s;
+}
+.lvx-reset:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--hi) 55%, transparent);
+  color: #fff;
+}
+.lvx-reset:disabled {
+  opacity: 0.45;
+}
+/* Three tabs and a slider share one row: in a narrow tile the tabs close up and each slider keeps
+   its symbol alone. (This file sorts before 00c-live.css, so its rules here are the more specific.) */
+@container (width < 420px) {
+  .lv-controls .seg.lvx-tabs button {
+    padding-inline: 0.5rem;
+  }
+  .lv-controls .lvx-long {
+    display: none;
+  }
+}

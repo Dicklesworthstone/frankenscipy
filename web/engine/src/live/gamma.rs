@@ -39,7 +39,7 @@ pub fn handle(req: &Value) -> Result<Value, String> {
         let w = u(req, "w", MAX_W)?;
         let h = u(req, "h", MAX_H)?;
         let (x0, x1, y0, y1) = (f(req, "x0")?, f(req, "x1")?, f(req, "y0")?, f(req, "y1")?);
-        if w == 0 || h == 0 || !(x0 < x1 && y0 < y1) || ![x0, x1, y0, y1].iter().all(|v| v.is_finite()) {
+        if w == 0 || h == 0 || ![x0, x1, y0, y1].iter().all(|v| v.is_finite()) || x0 >= x1 || y0 >= y1 {
             return Err("the grid needs w and h of at least 1 and a window with x0 < x1 and y0 < y1".into());
         }
         let dx = (x1 - x0) / w as f64;
@@ -99,7 +99,8 @@ fn pack(values: &[Complex64]) -> (Vec<u8>, f64, f64) {
         lo = lo.min(l);
         hi = hi.max(l);
     }
-    if !(lo < hi) {
+    // No finite value at all, or one value throughout: any scale will do.
+    if lo >= hi {
         (lo, hi) = if lo.is_finite() { (lo, lo + 1.0) } else { (0.0, 1.0) };
     }
     let mut bytes = Vec::with_capacity(values.len() * 3);

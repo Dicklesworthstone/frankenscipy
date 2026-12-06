@@ -1,0 +1,46 @@
+/* Tile 6, fitting a distribution (overview-live-dist.ts). It draws in one SVG over the whole stage,
+   in the still's layout (tools/rec_live_dist.py): the density plot across the stage, the KS panel
+   in its top right, and the legend under the panel. */
+.lvd-over {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+/* Labels over the drawing, in the stage's units. */
+.lvd-t {
+  font: 600 10.5px var(--mono);
+  fill: var(--soft);
+  paint-order: stroke;
+  stroke: #05080c;
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.lvd-d {
+  fill: #fde725;
+}
+/* The readout's separator between shape and scale. */
+.lvd-u {
+  color: var(--faint);
+}
+/* "New sample", beside the slider: the curve-fitting tile's button (00c-live-fit.css .lvf-new). */
+.lvd-new {
+  gap: 0.45rem;
+  padding-inline: 0.75rem 0.9rem;
+  white-space: nowrap;
+}
+.lvd-new svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.4s var(--ease);
+}
+.lvd-new:active svg {
+  transform: rotate(120deg);
+}

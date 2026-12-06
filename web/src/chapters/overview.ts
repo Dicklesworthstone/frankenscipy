@@ -30,137 +30,6 @@ const poly = (pts: [number, number][]) => pts.map(([x, y], i) => `${i ? "L" : "M
 
 /* ---------- The pictures ---------- */
 
-/** The 5-point Laplacian on a 7×7 grid: its 49×49 sparsity, and the grid it comes from. */
-function artSparse() {
-  const g = 7;
-  const n = g * g;
-  const s = 3.3;
-  const x0 = 26;
-  const y0 = 28;
-  let dots = "";
-  for (let i = 0; i < n; i++) {
-    const nb = [i];
-    if (i % g) nb.push(i - 1);
-    if ((i + 1) % g) nb.push(i + 1);
-    if (i >= g) nb.push(i - g);
-    if (i + g < n) nb.push(i + g);
-    for (const j of nb) dots += `<rect x="${f1(x0 + j * s)}" y="${f1(y0 + i * s)}" width="2.6" height="2.6" fill="${i === j ? "#fde725" : viridis(0.45 + (0.35 * Math.abs(i - j)) / g)}"/>`;
-  }
-  let grid = "";
-  const gx = 248;
-  const gy = 36;
-  const step = 22;
-  for (let r = 0; r < g; r++)
-    for (let q = 0; q < g; q++) {
-      if (q < g - 1) grid += `<line x1="${gx + q * step}" y1="${gy + r * step}" x2="${gx + (q + 1) * step}" y2="${gy + r * step}"/>`;
-      if (r < g - 1) grid += `<line x1="${gx + q * step}" y1="${gy + r * step}" x2="${gx + q * step}" y2="${gy + (r + 1) * step}"/>`;
-    }
-  for (let r = 0; r < g; r++)
-    for (let q = 0; q < g; q++) grid += `<circle cx="${gx + q * step}" cy="${gy + r * step}" r="3.4" fill="${viridis(0.3 + (0.6 * (r + q)) / (2 * g - 2))}"/>`;
-  return svg("The sparsity pattern of a 49 by 49 Laplacian, beside the 7 by 7 grid graph it encodes", `<rect x="${x0 - 6}" y="${y0 - 6}" width="${n * s + 12}" height="${n * s + 12}" rx="6" class="frame"/>${dots}<g class="edges">${grid}</g>`);
-}
-
-/** Rosenbrock's valley as a heat field, with the path SciPy's Nelder–Mead took (recorded). */
-function artOpt() {
-  const rec = data("ports-minimize");
-  const path: [number, number][] = rec.runs["nelder-mead"].path;
-  const [xa, xb, ya, yb] = [-2, 2, -0.6, 2.6];
-  const px = (x: number) => 20 + ((x - xa) / (xb - xa)) * 360;
-  const py = (y: number) => 205 - ((y - ya) / (yb - ya)) * 190;
-  let cells = "";
-  const nx = 64;
-  const ny = 34;
-  for (let i = 0; i < nx; i++)
-    for (let j = 0; j < ny; j++) {
-      const x = xa + ((i + 0.5) / nx) * (xb - xa);
-      const y = ya + ((j + 0.5) / ny) * (yb - ya);
-      const f = (1 - x) ** 2 + 100 * (y - x * x) ** 2;
-      const t = Math.min(1, Math.log10(1 + f) / 3.3);
-      cells += `<rect x="${f1(px(xa + (i / nx) * (xb - xa)))}" y="${f1(py(ya + ((j + 1) / ny) * (yb - ya)))}" width="5.8" height="5.8" fill="${viridis(0.08 + 0.7 * t)}"/>`;
-    }
-  const pts = path.map(([x, y]) => [px(x), py(y)] as [number, number]);
-  return svg(
-    "Rosenbrock's function as a heat field, with the path SciPy's Nelder-Mead took from (-1.2, 1) to (1, 1)",
-    `<g opacity=".78">${cells}</g><path d="${poly(pts)}" fill="none" stroke="#fde725" stroke-width="2" stroke-linejoin="round"/><circle cx="${f1(pts[0]![0])}" cy="${f1(pts[0]![1])}" r="5" fill="none" stroke="#fff" stroke-width="2"/><circle cx="${f1(px(1))}" cy="${f1(py(1))}" r="5.5" fill="#fff"/>`,
-  );
-}
-
-/** Robertson's kinetics as SciPy's LSODA solved it (recorded), with the Adams and BDF stretches. */
-function artIntegrate() {
-  const rec = data("ports-lsoda");
-  const t: number[] = rec.t;
-  const y = doubles(rec.y);
-  const mused: number[] = rec.mused;
-  const lt = t.map((v) => Math.log10(Math.max(v, 1e-5)));
-  const [a, b] = [lt[1]!, lt[lt.length - 1]!];
-  const px = (v: number) => 18 + ((v - a) / (b - a)) * 364;
-  const series = (k: number, scale: number) =>
-    poly(t.slice(1).map((_, i) => [px(lt[i + 1]!), 168 - Math.min(1, y[(i + 1) * 3 + k]! * scale) * 140]));
-  let band = "";
-  for (let i = 1; i < t.length - 1; i++) {
-    band += `<rect x="${f1(px(lt[i]!))}" y="186" width="${f1(px(lt[i + 1]!) - px(lt[i]!) + 0.4)}" height="12" fill="${mused[i] === 2 ? "#a0da39" : "#2fb4c0"}"/>`;
-  }
-  return svg(
-    "The three species of Robertson's stiff chemistry against log time, with the stretch LSODA ran Adams steps and the stretch it ran BDF",
-    `<line x1="18" y1="168" x2="382" y2="168" class="axis"/><path d="${series(0, 1)}" fill="none" stroke="#6f9ce8" stroke-width="2.2"/><path d="${series(1, 1e4 / 0.4)}" fill="none" stroke="#2fd0a4" stroke-width="2.2"/><path d="${series(2, 1)}" fill="none" stroke="#fde725" stroke-width="2.2"/>${band}<text x="22" y="214" class="k">ADAMS</text><text x="338" y="214" class="k">BDF</text>`,
-  );
-}
-
-/** A family of rows from one of the hero's recordings, as overlapping filled curves. */
-/** `fill` places the curves on a floor (densities, responses); `lines` draws them without shading. */
-function family(name: string, rows: number[], label: string, opts: { from?: number; to?: number; fill?: boolean; lines?: boolean }) {
-  const rec = data(name);
-  const v = doubles(rec.values);
-  const cols = rec.xs.length;
-  const [j0, j1] = [Math.floor((opts.from ?? 0) * cols), Math.floor((opts.to ?? 1) * (cols - 1))];
-  let max = 0;
-  for (const r of rows) for (let j = j0; j <= j1; j++) max = Math.max(max, Math.abs(v[r * cols + j]!));
-  let out = "";
-  rows.forEach((r, k) => {
-    const pts: [number, number][] = [];
-    for (let j = j0; j <= j1; j++) pts.push([18 + ((j - j0) / (j1 - j0)) * 364, 112 - (v[r * cols + j]! / max) * (opts.fill ? 180 : 88)]);
-    if (opts.fill) for (const p of pts) p[1] += 90;
-    const c = viridis(0.25 + (0.75 * k) / Math.max(1, rows.length - 1));
-    if (opts.fill && !opts.lines) out += `<path d="${poly(pts)}L382 202L18 202Z" fill="${c}" opacity=".16"/>`;
-    out += `<path d="${poly(pts)}" fill="none" stroke="${c}" stroke-width="2"/>`;
-  });
-  return svg(label, `<line x1="18" y1="${opts.fill ? 202 : 112}" x2="382" y2="${opts.fill ? 202 : 112}" class="axis"/>${out}`);
-}
-
-/** Ten knots and the not-a-knot cubic spline SciPy put through them (recorded). */
-function artInterp() {
-  const ex = data("surface-rosetta").examples.spline;
-  const xs: number[] = ex.inputs.x;
-  const ys: number[] = ex.inputs.y;
-  const xq: number[] = ex.inputs.xq;
-  const sq: number[] = ex.outputs[0].values;
-  const px = (x: number) => 26 + (x / 9) * 348;
-  const py = (y: number) => 172 - ((y + 1.2) / 3.4) * 140;
-  const curve = poly(xq.map((x, i) => [px(x), py(sq[i]!)]));
-  const knots = xs.map((x, i) => `<circle cx="${f1(px(x))}" cy="${f1(py(ys[i]!))}" r="5" fill="#05080c" stroke="${viridis(0.3 + (0.7 * i) / 9)}" stroke-width="2.4"/>`).join("");
-  return svg("Ten data points and the cubic spline through them", `<path d="${curve}" fill="none" stroke="#2fd0a4" stroke-width="2.4"/>${knots}`);
-}
-
-/** Three clusters of points around their centroids, with the cuts between them. */
-function artSpatial() {
-  let s = 7;
-  const rnd = () => {
-    s = (s * 16807) % 2147483647;
-    return s / 2147483647;
-  };
-  const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
-  const centres: [number, number, number][] = [
-    [110, 80, 0.3],
-    [270, 66, 0.62],
-    [210, 160, 0.92],
-  ];
-  let pts = "";
-  for (const [cx, cy, tone] of centres)
-    for (let i = 0; i < 26; i++) pts += `<circle cx="${f1(cx + gauss() * 26)}" cy="${f1(cy + gauss() * 18)}" r="3.3" fill="${viridis(tone)}" opacity=".9"/>`;
-  const marks = centres.map(([cx, cy]) => `<path d="M${cx - 7} ${cy}H${cx + 7}M${cx} ${cy - 7}V${cy + 7}" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>`).join("");
-  return svg("Three clusters of points with their centroids and the boundaries between them", `<path d="M190 14 L176 112 L52 206 M176 112 L360 196" class="cut"/>${pts}${marks}`);
-}
-
 /* ---------- What's inside: the live gallery ---------- */
 
 /**
@@ -198,81 +67,73 @@ const cards: Card[] = [
     tile: "heat",
     verb: "Factor",
     title: "Sparse matrices and graphs",
-    line: "Heat spreading across a plate: a sparse Laplacian, solved by conjugate gradients.",
-    label: "The sparsity pattern of a 49 by 49 Laplacian, beside the 7 by 7 grid graph it encodes",
+    line: "Click the plate to add heat, drag to move it: fsci-sparse solves 4,096 unknowns.",
+    label: "A square plate with its edges held cold, two heaters and a sink on it: SciPy’s steady temperatures as a thermal image with isotherms, beside a column of how much of the plate sits at each temperature",
     modules: ["scipy.sparse", "scipy.sparse.csgraph", "scipy.sparse.linalg"],
     crates: ["fsci-sparse"],
-    art: artSparse,
   },
   {
     tile: "fit",
     verb: "Minimize",
     title: "Optimization",
-    line: "curve_fit pulls a damped oscillation out of noisy samples, with its error bars.",
-    label: "Rosenbrock's function as a heat field, with the path SciPy's Nelder-Mead took",
+    line: "curve_fit pulls a damped wave out of noise. Draw a new sample and watch it converge.",
+    label: "72 noisy samples of a damped oscillation, noise σ = 0.35, with the true curve dashed and SciPy’s curve_fit in bold inside its ±1σ band and the decay envelope it found: τ = 3.73 ± 0.55 against a true 4, ω = 2.986 ± 0.040 against a true 3. A thin line joins each sample to the fit.",
     modules: ["scipy.optimize", "scipy.optimize.elementwise", "scipy.differentiate"],
     crates: ["fsci-opt"],
-    art: artOpt,
   },
   {
     tile: "lorenz",
     verb: "Integrate",
     title: "ODEs and quadrature",
-    line: "The Lorenz attractor, integrated by solve_ivp: two starts a billionth apart drift into chaos.",
-    label: "The three species of Robertson's stiff chemistry, solved by LSODA",
+    line: "Two Lorenz runs start a billionth apart and fly as one, until chaos splits them.",
+    label: "The Lorenz attractor at ρ = 28, a butterfly in 3D: two runs of SciPy’s solve_ivp from (−11, −15, 25), 10⁻⁹ apart in x, trace one white path until they part at t ≈ 20.5, marked by a ring, then a cyan and an orange path on different wings.",
     modules: ["scipy.integrate"],
     crates: ["fsci-integrate"],
-    art: artIntegrate,
   },
   {
     tile: "gamma",
     verb: "Evaluate",
     title: "Special functions",
-    line: "The Gamma function across the complex plane, coloured by phase, its poles in plain view.",
-    label: "Bessel functions J0 to J4",
+    line: "Γ(z) across the complex plane: hue is phase, bands are size, poles in plain view.",
+    label: "The Gamma function over the complex plane, Re z from −5.5 to 4.5 and Im z from −3.75 to 3.75: the hue is the phase, and the brightness steps at every factor of e in the modulus. The poles at 0, −1, −2, −3, −4 and −5 sit on the real axis, each ringed by every hue.",
     modules: ["scipy.special"],
     crates: ["fsci-special"],
-    art: () => family("hero-jv", [0, 1, 2, 3, 4], "Bessel functions J0 to J4", { to: 0.5 }),
   },
   {
     tile: "dist",
     verb: "Test",
     title: "Statistics",
-    line: "Draw a sample, fit its distribution by maximum likelihood, smooth it with a KDE.",
-    label: "Gamma densities of shape 1 to 7",
+    line: "A gamma fit, a KDE and a KS test on a skewed sample. Grow n to close in on the truth.",
+    label: "A histogram of 1,000 values drawn from a gamma distribution of shape 2.5 and scale 1.6, under the maximum-likelihood gamma fit (shape 2.60, scale 1.52), a Gaussian KDE and the true density. Beside it, the sample's ECDF minus the fitted CDF stays inside the 5% Kolmogorov–Smirnov band: D = 0.014, p = 0.983.",
     modules: ["scipy.stats", "scipy.stats.contingency", "scipy.stats.mstats", "scipy.stats.qmc", "scipy.stats.sampling"],
     crates: ["fsci-stats"],
-    art: () => family("hero-gamma", [0, 1, 2, 3, 4, 5, 6], "Gamma densities of shape 1 to 7", { to: 0.55, fill: true }),
   },
   {
     tile: "chirp",
     verb: "Filter",
     title: "Signal processing and FFT",
-    line: "A noisy chirp, its spectrogram, and a Butterworth filter that cleans it up.",
-    label: "Butterworth responses of increasing order",
+    line: "A Butterworth filter digs a chirp out from under a loud whine. Slide the cutoff.",
+    label: "A spectrogram of two seconds of a chirp rising from 20 to 200 hertz under a steady 360 hertz whine and white noise, through a low-pass filter at 220 hertz: what the filter keeps in colour, what it removes in grey. Below, the noisy waveform faint and the filtered one bright; the filter raises the signal-to-noise ratio by 19.0 decibels.",
     modules: ["scipy.signal", "scipy.signal.windows", "scipy.fft", "scipy.fftpack"],
     crates: ["fsci-signal", "fsci-fft"],
-    art: () => family("hero-butter", [0, 1, 2, 3, 5, 8, 12, 19], "Butterworth responses of increasing order", { fill: true, lines: true }),
   },
   {
     tile: "spline",
     verb: "Fit",
     title: "Interpolation",
-    line: "Drag the points: CubicSpline, PCHIP and Akima each bend their own way.",
-    label: "Ten data points and the cubic spline through them",
+    line: "Move a point: CubicSpline swings past the jump; PCHIP never overshoots.",
+    label: "Ten points with a sharp jump and three curves through them: CubicSpline swings 0.26 past the points, Akima 0.05, PCHIP not at all",
     modules: ["scipy.interpolate"],
     crates: ["fsci-interpolate"],
-    art: artInterp,
   },
   {
     tile: "space",
     verb: "Search",
     title: "Spatial, clusters and images",
-    line: "Voronoi cells, k-means clusters and image edges, one tab each.",
-    label: "Three clusters of points with their centroids and the boundaries between them",
+    line: "Tap to add Voronoi cells, watch k-means converge, and trace a photograph’s edges.",
+    label: "40 points, their Voronoi cells coloured from dark to bright by area, their Delaunay triangulation and their convex hull.",
     modules: ["scipy.spatial", "scipy.spatial.distance", "scipy.spatial.transform", "scipy.cluster.hierarchy", "scipy.cluster.vq", "scipy.ndimage"],
     crates: ["fsci-spatial", "fsci-cluster", "fsci-ndimage"],
-    art: artSpatial,
   },
 ];
 

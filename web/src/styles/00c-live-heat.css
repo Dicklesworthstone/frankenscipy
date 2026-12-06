@@ -1,0 +1,101 @@
+/* Tile 2, heat on a plate (overview-live-heat.ts). Its layout on the 400×300 stage is the still's
+   (tools/rec_live_heat.py): the plate's square at (14, 14), 272 on a side, and the column of
+   temperatures from x = 300 to 386. The canvas, one pixel per node of the grid, sits on that square
+   in percentages of the stage and is smoothed up to its size by the browser, as the still's image is. */
+.lvh-plate {
+  position: absolute;
+  left: 3.5%;
+  top: 4.6667%;
+  width: 68%;
+  height: 90.6667%;
+  border-radius: 2.941%;
+}
+.lvh-over {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.lvh-iso {
+  fill: none;
+  stroke: #fff;
+  stroke-opacity: 0.26;
+  stroke-width: 0.7;
+}
+.lvh-edge {
+  fill: none;
+  stroke: rgb(190 210 230 / 0.22);
+}
+.lvh-zero {
+  stroke: #fff;
+  stroke-opacity: 0.45;
+  stroke-width: 1;
+}
+.lvh-at {
+  fill: #fff;
+}
+
+/* A source: a ring and a dot over a dark halo, white for a heater, ice for a sink, grey when off;
+   the selected one carries four ticks, a camera's spot meter. */
+.lvh-halo {
+  fill: none;
+  stroke: #05080c;
+  stroke-opacity: 0.55;
+  stroke-width: 3.4;
+  stroke-linecap: round;
+}
+.lvh-ink {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+.lvh-dot {
+  fill: #fff;
+}
+.lvh-sink .lvh-ink {
+  stroke: #c9ecff;
+}
+.lvh-sink .lvh-dot {
+  fill: #c9ecff;
+}
+.lvh-off .lvh-ink {
+  stroke: #9aa7b8;
+}
+.lvh-off .lvh-dot {
+  fill: #9aa7b8;
+}
+.lvh-src:not(.lvh-sel) .lvh-tick {
+  display: none;
+}
+
+/* The plate takes clicks, taps and keys once it is live. */
+.lv-tile[data-live]:not([data-failed]) .lvh-stage {
+  cursor: crosshair;
+}
+.lv-tile[data-live] .lvh-stage.lvh-over-src {
+  cursor: grab;
+}
+.lv-tile[data-live] .lvh-stage.lvh-dragging {
+  cursor: grabbing;
+}
+.lvh-stage:focus-visible {
+  outline: 2px solid var(--hi);
+  outline-offset: -2px;
+}
+/* The matrix behind the picture, in the plate's corner. */
+.lvh-tag {
+  position: absolute;
+  left: calc(3.5% + 0.5rem);
+  top: calc(4.6667% + 0.5rem);
+  padding: 0.2rem 0.5rem;
+  border-radius: 0.45rem;
+  background: rgb(5 8 12 / 0.8);
+  font: 600 0.62rem/1.4 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #fff;
+  pointer-events: none;
+}

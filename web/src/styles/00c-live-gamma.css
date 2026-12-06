@@ -1,0 +1,102 @@
+/* Tile 5, the complex Gamma function, domain-coloured (overview-live-gamma.ts). The plot's place on
+   the 400×300 stage is the still's (tools/rec_live_gamma.py): x 16, y 12, 368 × 276, corners of 8.
+   The picture has one pixel per grid point, 200 × 150, scaled smoothly onto a canvas kept at the
+   size it shows at. The probe, its label and the colour wheel are an SVG over it in the stage's
+   coordinates. */
+.lvg-plot {
+  position: absolute;
+  left: 4%;
+  top: 4%;
+  width: 92%;
+  height: 92%;
+  border-radius: 2.1739% / 2.8986%;
+  outline: 1px solid rgb(190 210 230 / 0.22);
+  outline-offset: -1px;
+}
+.lvg-over {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+/* The plane takes focus for its arrow keys, and once it is live, answers the pointer. */
+.lvg-stage {
+  outline: none;
+}
+[data-live] .lvg-stage[tabindex] {
+  cursor: crosshair;
+}
+/* Its focus ring is drawn over the picture, which covers the stage's own box. */
+.lvg-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 0 0 2px var(--hi);
+  opacity: 0;
+  pointer-events: none;
+}
+.lvg-stage:focus-visible::after {
+  opacity: 1;
+}
+
+/* The probe: a ring and four ticks, white over a dark halo so that it reads on every hue. */
+.lvg-probe path,
+.lvg-probe circle {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.lvg-probe .lvg-halo {
+  stroke: #05080c;
+  stroke-opacity: 0.55;
+  stroke-width: 4;
+}
+.lvg-tip rect {
+  fill: rgb(5 8 12 / 0.84);
+  stroke: rgb(190 210 230 / 0.22);
+  stroke-width: 1;
+}
+.lvg-tip text {
+  font: 600 10.5px var(--mono);
+  fill: #fff;
+}
+.lvg-tip .lvg-z {
+  fill: var(--soft);
+}
+
+/* The colour wheel: hue against phase, arg 0 to the right and turning anticlockwise, with a needle
+   at the probe's phase. */
+.lvg-rim {
+  fill: rgb(5 8 12 / 0.7);
+  stroke: rgb(190 210 230 / 0.25);
+  stroke-width: 1;
+}
+.lvg-needle {
+  stroke: #fff;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+/* What a screen reader hears when the probe moves by key. */
+.lvg-said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The probe's value in the readout: a box of its own size, so that a new value as the probe moves
+   lays out this box alone rather than the page. */
+.lvg-v {
+  display: block;
+  position: relative;
+  height: 1.25em;
+  contain: strict;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

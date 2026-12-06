@@ -1,0 +1,134 @@
+/* Tile 8, three curves through the same points (overview-live-spline.ts). Its drawing is a canvas
+   and an SVG over the whole stage, in the still's coordinates (tools/rec_live_spline.py): the
+   points from x = 24 to 376, heights 0 to 1 from y = 240 up to 50, the chip below them. The canvas
+   holds the curves; the SVG the points, the ring and the size by the mark. */
+.lvp-cv,
+.lvp-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+/* Live, the stage is the widget the points move on. */
+.lvp-live {
+  cursor: ns-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.lvp-live:focus {
+  outline: none;
+}
+.lvp-live:focus-visible {
+  outline: 2px solid var(--hi);
+  outline-offset: -3px;
+}
+/* The largest excursion's size, beside its mark; and the tag at the top left, what to do and then
+   the point last moved (its character width is TAG.ch in the script). */
+.lvp-over,
+.lvp-tag {
+  font: 600 10.5px var(--mono);
+  paint-order: stroke;
+  stroke: #05080c;
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.lvp-tag {
+  letter-spacing: 0.1em;
+  fill: var(--soft);
+}
+/* The point the keys move, ringed while the keys or a pointer move it. */
+.lvp-ring {
+  visibility: hidden;
+  stroke: var(--hi);
+  stroke-width: 1.5;
+}
+.lvp-live:focus-visible .lvp-ring,
+.lvp-keys .lvp-ring,
+.lvp-drag .lvp-ring {
+  visibility: visible;
+}
+/* Back to the recorded points, once a point has moved. */
+.lvp-reset {
+  position: absolute;
+  right: 0.7rem;
+  top: 0.55rem;
+  min-height: 1.9rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  background: rgb(5 8 12 / 0.86);
+  font: 600 0.72rem/1 var(--mono);
+  letter-spacing: 0.04em;
+  color: #fff;
+  cursor: pointer;
+  transition: border-color 0.2s;
+}
+.lvp-reset:hover {
+  border-color: color-mix(in srgb, var(--hi) 55%, transparent);
+}
+.lvp-reset[hidden] {
+  display: none;
+}
+
+/* The seg doubles as the legend: each curve's colour beside its name. */
+.lvp-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.lvp-sw {
+  flex: none;
+  width: 0.8rem;
+  height: 3px;
+  border-radius: 2px;
+}
+.lvp-sw-cubic {
+  background: #ff6b81;
+}
+.lvp-sw-pchip {
+  background: #c8e04a;
+}
+.lvp-sw-akima {
+  background: #6f9be0;
+}
+
+/* The readout's overshoots, in their curves' colours. */
+.lvp-c {
+  color: #ff8a9b;
+}
+.lvp-p {
+  color: #d4ea6a;
+}
+.lvp-vs {
+  font-size: 0.78em;
+  color: var(--faint);
+}
+
+/* Narrow tiles. This file loads before 00c-live.css, so the seg's rules name .seg as well as
+   .lvp-seg to outrank the gallery's own `.lv-controls .seg button`. */
+@container (width < 380px) {
+  .lv-controls .seg.lvp-seg button {
+    gap: 0.3rem;
+    padding-inline: 0.5rem;
+  }
+  .lvp-sw {
+    width: 0.6rem;
+  }
+}
+/* The smallest phones: the four choices stay on one line. */
+@container (width < 310px) {
+  .lv-controls .seg.lvp-seg button {
+    gap: 0.25rem;
+    padding-inline: 0.38rem;
+    font-size: 0.74rem;
+  }
+  .lvp-sw {
+    width: 0.45rem;
+  }
+  .lvp-vs {
+    font-size: 0.66em;
+    letter-spacing: -0.04em;
+  }
+}

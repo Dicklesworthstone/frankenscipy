@@ -1,0 +1,99 @@
+/* Tile 3, curve_fit of a damped oscillation (overview-live-fit.ts). The SVG fills the stage in its
+   400×300 coordinates, and every mark here has the value the still gives it (tools/rec_live_fit.py):
+   the plot's frame from (14, 14) to (386, 250), the samples, their residuals, the true curve, the
+   fit, its envelope and its ±1σ band. */
+.lvf-over {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.lvf-frame {
+  fill: rgb(3 6 10 / 0.5);
+  stroke: rgb(190 210 230 / 0.22);
+}
+.lvf-axis {
+  fill: none;
+  stroke: rgb(190 210 230 / 0.2);
+}
+/* The envelope the fit decays inside, c ± |A|·e^(−t/τ), filled and edged along viridis. */
+.lvf-env {
+  fill-opacity: 0.13;
+  stroke-opacity: 0.32;
+  stroke-width: 0.8;
+}
+.lvf-band {
+  fill: rgb(255 255 255 / 0.2);
+  transition: opacity 0.35s;
+}
+.lvf-true {
+  fill: none;
+  stroke: rgb(253 231 37 / 0.6);
+  stroke-width: 1.2;
+  stroke-dasharray: 4 3;
+}
+.lvf-sticks {
+  fill: none;
+  stroke-opacity: 0.55;
+}
+.lvf-fit {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+/* While a new fit is on its way, its band waits for it. */
+.lvf-busy .lvf-band {
+  opacity: 0;
+  transition-duration: 0.12s;
+}
+.lvf-key .lvf-band {
+  opacity: 1;
+}
+.lvf-k {
+  font: 600 10.5px var(--mono);
+  fill: #fff;
+  paint-order: stroke;
+  stroke: #05080c;
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+@media (prefers-reduced-motion: reduce) {
+  .lvf-band {
+    transition: none;
+  }
+}
+
+/* The readout's labels carry Greek letters, which an uppercase transform would turn into capitals
+   (τ into Τ): they are written in capitals already. */
+#fig-overview-live-fit .lv-read dt {
+  text-transform: none;
+}
+/* A value's standard error, after it. */
+.lvf-pm {
+  font-size: 0.78em;
+  letter-spacing: -0.03em;
+  color: var(--muted);
+}
+
+/* The next recorded draw of noise. */
+.lvf-new {
+  gap: 0.45rem;
+  padding-inline: 0.75rem 0.9rem;
+  white-space: nowrap;
+}
+.lvf-new svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.4s var(--ease);
+}
+.lvf-new:active svg {
+  transform: rotate(120deg);
+}
