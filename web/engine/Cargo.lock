@@ -172,6 +172,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "fsci-cluster"
+version = "0.5.2"
+dependencies = [
+ "fsci-linalg",
+ "fsci-runtime",
+]
+
+[[package]]
 name = "fsci-fft"
 version = "0.5.2"
 dependencies = [
@@ -208,6 +216,16 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "fsci-ndimage"
+version = "0.5.2"
+dependencies = [
+ "fsci-fft",
+ "fsci-interpolate",
+ "fsci-runtime",
+ "fsci-special",
 ]
 
 [[package]]
@@ -285,14 +303,17 @@ dependencies = [
 name = "fsci-web"
 version = "0.0.1"
 dependencies = [
+ "fsci-cluster",
  "fsci-fft",
  "fsci-integrate",
  "fsci-interpolate",
  "fsci-linalg",
+ "fsci-ndimage",
  "fsci-opt",
  "fsci-runtime",
  "fsci-signal",
  "fsci-sparse",
+ "fsci-spatial",
  "fsci-special",
  "fsci-stats",
  "serde_json",
