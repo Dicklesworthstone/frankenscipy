@@ -22,12 +22,12 @@ export const speed: Chapter = {
   short: "Speed",
   colour: "#d9e22f",
   title: `Up to ${factor(best.ratio)} faster, *measured in the same run*.`,
-  thesis: `FrankenSciPy and SciPy 1.17.1, timed in one invocation on one machine. Batched calls SciPy has no counterpart for, and solvers that spot structure in the problem, finish first by up to ${factor(best.ratio)}, and every number links to the ledger line that records it.`,
+  thesis: `Batched calls SciPy has no counterpart for, and solvers that spot structure, beat SciPy 1.17.1 by up to ${factor(best.ratio)}, timed in the same run on one machine. Every number links to its ledger line.`,
   facts: [
     [factor(best.ratio), `faster: \`${best.label}\`, ${best.size}`, "board"],
     [factor(multistart.ratio), `faster: \`${multistart.label}\`, ${multistart.size}`, "board"],
     [factor(periodic.ratio), "faster periodic `spsolve`, after one change", "loop"],
-    [`${durable} of ${rows.length}`, `wins clear the ledger’s ${DURABLE}× bar for a durable win`, "board"],
+    [String(durable), `wins of ${DURABLE}× or more, the ledger’s bar for a durable win`, "board"],
   ],
   sections: [
     ["board", "The scoreboard"],
@@ -65,7 +65,7 @@ function board() {
     id: "board",
     eyebrow: "Same-run ratios",
     title: `${spell(rows.length, true)} wins, *on one scale*.`,
-    kicker: `Batched calls and structure-aware solvers lead the board. ${spell(durable, true)} of the ${spell(rows.length)} clear the ledger’s ${DURABLE}× bar for a durable win.`,
+    kicker: `Batched calls and structure-aware solvers lead, at up to ${factor(best.ratio)}. ${spell(durable, true)} wins clear ${DURABLE}×, the ledger’s bar for a durable win, and every row links to the line that records it.`,
     more: ["The performance ledger", blob("docs/perf_ledger_cc.md")],
     body:
       figure({
@@ -73,14 +73,14 @@ function board() {
         todo: "Pick a row to see what was timed and where it is recorded",
         kind: "repo",
         source: ["repo"],
-        note: `Bars are SciPy’s time over FrankenSciPy’s on a log scale; whiskers show the bootstrap 95% interval where the ledger gives one. The dashed line is the ledger’s ${DURABLE}× bar for a durable win. Both sides of each row ran in the same invocation, on the same machine.`,
+        note: "Both sides of every row ran in the same invocation, on the same machine.",
+        more: [
+          "How a row gets on the board",
+          `Bars are SciPy’s time over FrankenSciPy’s, on a log scale; whiskers show the bootstrap 95% interval where the ledger gives one. The dashed line is the ledger’s ${DURABLE}× bar for a durable win.\n\nA row counts only against SciPy 1.17.1 timed in the same run; beating FrankenSciPy’s own older code does not count, and the board carries only rows re-verified at the current commit.`,
+        ],
         body: `<div class="sbc"><div class="sbc-chart"><svg class="sbc-svg" viewBox="0 0 ${chart.width} ${chart.height}" role="listbox" aria-label="${rows.length} same-run wins over SciPy 1.17.1, from ${factor(best.ratio)} to ${factor(rows.at(-1)!.ratio)} faster. Arrow keys move between rows.">${chart.svg.replace('aria-selected="false" tabindex="-1"', 'aria-selected="true" tabindex="0"')}</svg></div><aside class="sbc-panel" aria-label="The selected row"><div class="sbc-head">${first.head}</div><div class="sbc-body">${first.body}</div></aside></div>
 ${embed("speed-board", boardRows)}`,
-      }) +
-      deep(
-        "How a row gets on the board",
-        `<p>FrankenSciPy and SciPy 1.17.1 timed in the same invocation on the same machine, with a bootstrap interval where the ledger gives one. Beating FrankenSciPy’s own older code does not count, and rows the ledger has not re-verified at the current commit stay off the board. Every row links to the line that records it.</p>`,
-      ),
+      }),
   });
 }
 
@@ -132,7 +132,7 @@ const loop = () =>
     layout: "split",
     eyebrow: "The optimization loop",
     title: "From 124.7× slower to *84.2× faster*.",
-    kicker: "Every speedup runs the same six steps: baseline, profile, one lever, proof that the answers match, a same-run re-measure against SciPy, and the decision.",
+    kicker: "One change to periodic `spsolve`, followed through the six steps every speedup takes, from baseline to decision.",
     more: ["The optimization log", blob("docs/NEGATIVE_EVIDENCE.md")],
     body:
       figure({

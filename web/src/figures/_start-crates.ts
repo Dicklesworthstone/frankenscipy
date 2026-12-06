@@ -46,7 +46,7 @@ const ORDER = [
 const ROLES: Record<string, string> = {
   "fsci-runtime": "CASP, the audit ledger and the Strict and Hardened modes. Add it to pass your own `SolverPortfolio` or `AuditLedger` to a call.",
   "fsci-arrayapi": "The reference Array API backend and broadcasting rules the conformance suite checks against.",
-  "fsci-datasets": "Synthetic stand-ins with the shapes of SciPy’s `ascent`, `face` and `electrocardiogram`, not SciPy’s data.",
+  "fsci-datasets": "Synthetic stand-ins shaped like SciPy’s `ascent`, `face` and `electrocardiogram`.",
 };
 
 function fsciDeps(name: string) {

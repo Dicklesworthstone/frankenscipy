@@ -72,6 +72,17 @@ export function ulps(a: number, b: number): number {
   const abs = d < 0n ? -d : d;
   return abs > 9007199254740991n ? Infinity : Number(abs);
 }
+/**
+ * How many significant digits FrankenSciPy's value shares with SciPy's: 16 when the bits are
+ * equal, else −log10 of the relative difference. Near a zero of the function a relative difference
+ * means nothing, so it is taken against `floor`, which the hero sets at a thousandth of the family's
+ * largest value. The hero and the overview's live gallery count agreement this way.
+ */
+export function agreement(f: number, s: number, floor: number) {
+  if (Object.is(f, s)) return 16;
+  if (!Number.isFinite(f) || !Number.isFinite(s)) return 0;
+  return Math.min(16, Math.max(0, -Math.log10(Math.abs(f - s) / Math.max(Math.abs(s), floor))));
+}
 /** Base64 of little-endian doubles (tools/record.py writes them this way) to a Float64Array. */
 export function doubles(b64: string) {
   const bin = atob(b64);

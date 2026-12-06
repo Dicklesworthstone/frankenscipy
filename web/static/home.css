@@ -1195,3 +1195,47 @@ code.k {
 .opener-link a:hover {
   color: var(--chapter);
 }
+
+/* ---------- Figure footnotes: one line, the rest folded (parts.ts `figure`, `more`) ---------- */
+/* The note keeps one visible line; the fold's summary sits at the end of that line when there is
+   room for both, and on its own line beneath it when there is not. An open fold takes the full
+   width under the note. The fold is shut on every load, so it never moves anything as the page
+   settles. */
+.fig-foot.has-fold {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 1.6rem;
+  padding-block: 0.15rem;
+}
+.fig-foot .fig-note {
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+.fig-foot.has-fold .fig-note {
+  padding-block: 0.7rem;
+}
+.fig-fold {
+  flex: 0 0 auto;
+  border-top: 0;
+}
+.fig-fold summary {
+  padding-block: 0;
+  font-size: 0.84rem;
+  white-space: nowrap;
+}
+.fig-fold[open] {
+  flex-basis: 100%;
+}
+.fig-fold .deep-body {
+  max-width: 54rem;
+  padding-bottom: 0.85rem;
+  font-size: 0.86rem;
+  line-height: 1.55;
+}
+/* Below 640px the summary always wraps under the note, so the two sit closer together. */
+@media (max-width: 639px) {
+  .fig-foot.has-fold .fig-note {
+    padding-bottom: 0.1rem;
+  }
+}

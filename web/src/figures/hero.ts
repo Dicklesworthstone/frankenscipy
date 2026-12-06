@@ -4,7 +4,7 @@
  */
 import { call, decodeAll } from "../client/engine";
 import { recorded } from "../client/data";
-import { $, $$, doubles, embedded, exact, fmt, loop, reduced, sci, seg, sig, ulps, viridis } from "./lib";
+import { $, $$, agreement, doubles, embedded, exact, fmt, loop, reduced, sci, seg, sig, ulps, viridis } from "./lib";
 import { baseline, nearest, ridge, ridgeAt, ridgeTone, scaleFor, VIEW, xAt } from "./_ridges";
 
 interface Fam {
@@ -85,17 +85,6 @@ export default async function mount(root: HTMLElement) {
       html += `<g class="rg" data-i="${i}" style="--c:${viridis(ridgeTone(i, n))};--d:${(i * 0.045).toFixed(3)}s"><path class="rf" d="${fill}"/><path class="rl" pathLength="1" d="${line}"/></g>`;
     }
     svg.innerHTML = html;
-  }
-
-  /**
-   * How many significant digits FrankenSciPy's value shares with SciPy's: 16 when the bits are
-   * equal, else −log10 of the relative difference. Near a zero of the function a relative
-   * difference means nothing, so it is taken against a thousandth of the family's largest value.
-   */
-  function agreement(f: number, s: number, floor: number) {
-    if (Object.is(f, s)) return 16;
-    if (!Number.isFinite(f) || !Number.isFinite(s)) return 0;
-    return Math.min(16, Math.max(0, -Math.log10(Math.abs(f - s) / Math.max(Math.abs(s), floor))));
   }
 
   function tally(d: Drawn) {

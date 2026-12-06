@@ -2,7 +2,7 @@ import { facts, grouped } from "../data";
 import { cards, closure, gated, STARTER, toolchain, type CrateCard } from "../figures/_start-crates";
 import { viridis } from "../figures/lib";
 import { escape, readmeUrl } from "../layout";
-import { chapterClose, chapterOpen, copy, deep, embed, figure, icon, section, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, deep, embed, figure, icon, section, spell, type Chapter } from "../parts";
 
 const minor = facts.version.split(".").slice(0, 2).join(".");
 const pinDate = toolchain.replace(/^nightly-/, "");
@@ -15,7 +15,7 @@ export const start: Chapter = {
   short: "Start",
   colour: "#fde725",
   title: "Add a crate. *Keep your Rust.*",
-  thesis: `Every \`fsci-*\` crate is on crates.io at ${facts.version}. Each pulls in only the fsci crates it needs, and none pulls in Python, a BLAS or a LAPACK.`,
+  thesis: `All ${cards.length} library crates are on crates.io at ${facts.version}. Each brings just the fsci crates it needs, and none brings Python, a BLAS or a LAPACK.`,
   facts: [
     [String(cards.length), "crates on crates.io", "install"],
     [facts.version, "every crate’s version", "install"],
@@ -168,7 +168,7 @@ const install = () =>
     id: "install",
     eyebrow: `Version ${facts.version}`,
     title: "Pick the crates, *copy one line*.",
-    kicker: `Tick what you need and copy one \`cargo add\` line. Each tile’s area is the crate’s source; its colour, how much of its SciPy surface is compared against a live SciPy.`,
+    kicker: `Tick what you need and copy one \`cargo add\` line. A tile’s area is the crate’s source; its colour, how much of its SciPy surface is compared live.`,
     more: ["Installation in the README", `${readme}#installation`],
     body:
       figure({
@@ -176,7 +176,11 @@ const install = () =>
         todo: "Tick crates to build the command; dashed tiles come along as dependencies",
         kind: "repo",
         source: ["repo", "census"],
-        note: `Area is \`wc -l\` over each crate’s \`src/\`; crates under ${SMALL / 1000}k lines sit in the strip, not to scale. Colour is the census share of a crate’s SciPy names compared live; grey crates have none of their own. The toolchain line names the pinned nightly whenever a ticked crate builds on it. \`fsci-conformance\` is the test harness, so it stays out of your dependencies.`,
+        note: "Sizes from `wc -l` over each crate’s `src/`; colours from the symbol census.",
+        more: [
+          "Sizes, colours, toolchain",
+          `Crates under ${SMALL / 1000}k lines sit in the strip, not to scale. Colour is the census share of a crate’s SciPy names compared live; grey crates have no SciPy names of their own. \`fsci-conformance\` is the test harness, so it stays out of your dependencies.\n\n${gated.map((g) => `\`${g.name}\``).join(", ")} use ${[...new Set(gated.flatMap((g) => g.features))].map((f) => `\`${f}\``).join(" and ")} for their vector kernels, so they and the crates built on them compile with a nightly toolchain, and the toolchain line names it whenever a ticked crate needs it. The repository pins \`${toolchain}\` in its \`rust-toolchain.toml\`, and CI checks that the pin and the toolchain it installs agree. Pin the same one to build exactly what the tests ran against.`,
+        ],
         body: `<div class="ci">
 <div class="ci-pick"><div class="ci-legend" aria-hidden="true"><span>Area: lines of source</span><span class="ci-grad"><span>${S0 * 100}%</span><i></i><span>${S1 * 100}% compared live</span></span></div>
 <div class="ci-map">${mapSvg("w")}${mapSvg("t")}${mapped.map(tile).join("")}</div>
@@ -190,11 +194,7 @@ ${embed("start-crates", {
   toolchain,
   crates: Object.fromEntries(cards.map((c) => [c.name, { deps: [...closure(c.name)], nightly: c.nightly, about: about(c) }])),
 })}</div>`,
-      }) +
-      deep(
-        "The pinned toolchain",
-        `<p>${gated.map((g) => `<code>${g.name}</code>`).join(", ")} use ${[...new Set(gated.flatMap((g) => g.features))].map((f) => `<code>${escape(f)}</code>`).join(" and ")} for their vector kernels, so they and the crates built on them compile with a nightly toolchain. The repository pins <code>${escape(toolchain)}</code> in its <code>rust-toolchain.toml</code>, and CI checks that the pin and the toolchain it installs agree. Pin the same one to build exactly what the tests ran against.</p>`,
-      ),
+      }),
   });
 
 /* ---------- Migrate ---------- */
@@ -368,7 +368,7 @@ const migrate = () =>
     id: "migrate",
     eyebrow: "From Python",
     title: "The same call, *spelled in Rust*.",
-    kicker: "Names and defaults follow SciPy, so most ports are mechanical.",
+    kicker: `${spell(domains.length, true)} areas of SciPy, call by call in Rust. Names and defaults follow SciPy, so most ports are mechanical.`,
     more: ["The full migration table", `${readme}#migrating-from-scipy-python-code`],
     body:
       figure({

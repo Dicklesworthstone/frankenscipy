@@ -139,15 +139,18 @@ export default async function mount(root: HTMLElement) {
     if (entry?.decodedBodySize) set("decoded", kb(entry.decodedBodySize));
     else if (last) set("decoded", "–", "This browser did not report the module’s size");
   };
+  // The panel describes fsci-web.wasm, so it counts that engine's calls; the overview's gallery
+  // runs on fsci-live.wasm, an engine of its own, and its calls are not this engine's.
   const tick = () => {
-    set("calls", fmt(stats.calls), "Engine calls this page has made so far");
-    set("ms", `${fmt(stats.ms, 1)} ms`);
-    set("load", `${fmt(stats.loadMs, 0)} ms`);
+    set("calls", fmt(stats.web.calls), "Engine calls this page has made so far");
+    set("ms", `${fmt(stats.web.ms, 1)} ms`);
+    set("load", `${fmt(stats.web.loadMs, 0)} ms`);
   };
   draw();
   sizes(false);
   tick();
-  onCall(() => {
+  onCall((engine) => {
+    if (engine !== "web") return;
     tick();
     pulse();
   });

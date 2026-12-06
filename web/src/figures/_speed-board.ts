@@ -64,7 +64,7 @@ const specs: Spec[] = [
     date: "2026-09-10",
     setup:
       "One call fits all 2,000 traces. SciPy ran five public routes to the same answers and the fastest, a joint sparse least-squares solve over the whole study, is the one compared: 633.3 ms against 4.38 ms. 32 pinned cores.",
-    reading: "A batched API SciPy does not have. Each row of the batch is bit-identical to a single `curve_fit` call.",
+    reading: "A batched API with no SciPy counterpart. Each row of the batch is bit-identical to a single `curve_fit` call.",
     src: { doc: LEDGER, needle: "SciPy / FrankenSciPy = 145.1035x" },
   },
   {
@@ -117,7 +117,7 @@ const specs: Spec[] = [
     ci: [11.67, 12.18],
     date: "2026-07-28",
     setup: "Same harness and size, a tridiagonal Jacobian solved through the banded path: 43.1 ms against 514.9 ms.",
-    reading: "A banded Jacobian takes the banded path, and the win is still an order of magnitude.",
+    reading: "A banded Jacobian takes the banded path, an order of magnitude ahead.",
     src: { doc: LEDGER, needle: "| `coupled` | tridiagonal |" },
   },
   {
@@ -169,7 +169,7 @@ const specs: Spec[] = [
     ci: [4.8701, 4.8941],
     date: "2026-07-29",
     setup: "Nonsymmetric convection-diffusion, `rtol = 1e-5`. Both sides did the same 127 inner iterations: 2.36 ms against 11.55 ms.",
-    reading: "Same algorithm, same iteration count; the difference is per-iteration cost.",
+    reading: "Same algorithm and iteration count as SciPy, with cheaper iterations.",
     src: { doc: NEGATIVE, needle: "| 32 / 1,024 / 4,992 | 2.364355 ms" },
   },
   {
@@ -182,7 +182,7 @@ const specs: Spec[] = [
     ci: [3.4202, 3.6181],
     date: "2026-09-10",
     setup: "Against vectorized `cubature` on a 32-worker process pool: 4.19 ms against 1.20 ms.",
-    reading: "Clears the ledger’s 3× bar for a durable win.",
+    reading: "128 double integrals in one call, past the ledger’s 3× bar for a durable win.",
     src: { doc: LEDGER, needle: "SciPy / FrankenSciPy = 3.4674x" },
   },
   {
@@ -208,7 +208,7 @@ const specs: Spec[] = [
     ci: [1.5677, 1.5906],
     date: "2026-07-29",
     setup: "The same problem on a larger grid, 163 inner iterations each: 13.90 ms against 20.79 ms.",
-    reading: "Four times the unknowns, the same iteration count as SciPy, and still the cheaper iterations.",
+    reading: "Four times the unknowns, SciPy’s iteration count, and the cheaper iterations again.",
     src: { doc: NEGATIVE, needle: "| 64 / 4,096 / 20,224 | 13.900668 ms" },
   },
 ];

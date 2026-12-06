@@ -32,7 +32,7 @@ export const surface: Chapter = {
   short: "Coverage",
   colour: "#6f9ce8",
   title: `${spell(census.modules.length, true)} SciPy modules, *one Cargo workspace*.`,
-  thesis: `FrankenSciPy keeps SciPy’s names, defaults and edge cases, so code ports one call at a time. The symbol census, regenerated against SciPy ${census.scipy}, counts every public name: what is implemented in Rust, and what is compared against a live SciPy.`,
+  thesis: `SciPy’s names, defaults and edge cases, carried into Rust, so code ports one call at a time. A census regenerated against SciPy ${census.scipy} tracks every public name.`,
   sections: [
     ["map", "The module map"],
     ["lookup", "Look up a function"],
@@ -40,7 +40,7 @@ export const surface: Chapter = {
   ],
   facts: [
     [grouped(t.real), `of SciPy’s ${grouped(applicable)} public names have a real Rust implementation`, "map"],
-    [grouped(t.compared), "are compared against a live SciPy in a diff test", "lookup"],
+    [grouped(t.compared), "compared against a live SciPy in a diff test", "lookup"],
     [String(census.modules.length), `SciPy modules, across ${new Set(symbols.modules.map((m) => m.crate)).size} fsci crates`, "map"],
     [`${completeModules} of ${symbols.modules.length}`, "SciPy modules implemented name for name", "map"],
   ],
@@ -71,7 +71,7 @@ function mapFigure() {
     todo: "Search a name, or point at a square",
     kind: "repo",
     source: ["census", "scipy"],
-    note: `One square per name in SciPy ${census.scipy}’s \`__all__\`, at commit ${symbols.commit}. Each tile is an fsci crate, with its compared count; squares fill from the left, compared first.`,
+    note: `One square per name in SciPy ${census.scipy}’s \`__all__\`, censused at commit ${symbols.commit}.`,
     body: `<div class="cvmap">
 <div class="cv-find" id="lookup"><label class="lk-field"><span class="sr">Find a SciPy function or class</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg><input type="search" data-q placeholder="solve_ivp, welch, ttest_ind…" autocomplete="off" spellcheck="false" enterkeyhint="search" disabled></label>
 <div class="presets lk-chips" role="group" aria-label="Examples">${chips.map((q) => `<button type="button" class="tag" data-chip="${q}" disabled>${q}</button>`).join("")}</div></div>
@@ -80,7 +80,7 @@ function mapFigure() {
 <ul class="cv-key" aria-label="Show on the map">${key}</ul>
 ${deep(
   "How the census counts",
-  `<p>Names come from each module’s <code>__all__</code>, counted once in the module that owns them, as <a class="txt" href="${blob("scripts/symbol_census.py")}">scripts/symbol_census.py</a> counts them. A name is compared when a diff test’s inline SciPy script calls it and the same file calls the Rust item; a test that reaches SciPy through <code>getattr</code> is not seen, so the compared count is a lower bound.${drift}</p><p>The ${spell(missing.length)} names without a Rust item are ${missingKind}, each with the census’s note:</p><ul class="cv-missing">${missing.map((r) => `<li><code>${escape(symbols.modules[r[0]]!.module)}.<b>${escape(r[1])}</b></code> ${escape(r[5])}</li>`).join("")}</ul>`,
+  `<p>Each tile is an fsci crate with its compared count; its squares fill from the left, compared first.</p><p>Names come from each module’s <code>__all__</code>, counted once in the module that owns them, as <a class="txt" href="${blob("scripts/symbol_census.py")}">scripts/symbol_census.py</a> counts them. A name is compared when a diff test’s inline SciPy script calls it and the same file calls the Rust item. The count is conservative: a test that reaches SciPy through <code>getattr</code> goes uncounted.${drift}</p><p>The ${spell(missing.length)} names without a Rust item are ${missingKind}, each with the census’s note:</p><ul class="cv-missing">${missing.map((r) => `<li><code>${escape(symbols.modules[r[0]]!.module)}.<b>${escape(r[1])}</b></code> ${escape(r[5])}</li>`).join("")}</ul>`,
 )}</div>`,
   });
 }
@@ -244,7 +244,8 @@ function rosettaFigure() {
     todo: "A square per returned value. Pick a call to see both programs",
     kind: "live",
     source: ["scipy"],
-    note: `SciPy ${census.scipy} and NumPy ${census.numpy} recorded the inputs and answers. Fifteen digits means the largest difference is under 10⁻¹⁵ of the output’s largest value.`,
+    note: `Inputs and answers recorded with SciPy ${census.scipy} and NumPy ${census.numpy}.`,
+    more: ["What the digits mean", "Fifteen digits means the largest difference is under 10⁻¹⁵ of the output’s largest value."],
     body: `<div class="ro">
 <ul class="legend ro-key" aria-label="Square colours"><li class="k-u0">Same bits as SciPy</li><li class="k-u4">14 digits or more</li><li class="k-u256">Within the test’s tolerance</li><li class="k-umore" hidden>Further apart</li></ul>
 <div class="ro-board" role="tablist" aria-label="${examples.length} SciPy calls, ${values} values">${examples
@@ -257,7 +258,7 @@ function rosettaFigure() {
 ${examples
   .map(
     (e, i) =>
-      `<div class="ro-code" data-code="${e.id}"${i ? " hidden" : ""}><div><p class="lang py"><i></i>SciPy</p><pre class="code">${hl(e.py)}</pre></div><div><p class="lang rs"><i></i>Rust · ${escape(e.crate)}</p><pre class="code">${hl(e.rs)}</pre></div><details class="ro-in"><summary>${e.note ? "Porting note and inputs" : "The inputs both sides used"}</summary>${e.note ? `<p class="ro-note">${copy(e.note)}</p>` : ""}<p class="num">${inputs(e.id)}</p></details></div>`,
+      `<div class="ro-code" data-code="${e.id}"${i ? " hidden" : ""}><div><p class="lang py"><i></i>SciPy</p><pre class="code" tabindex="0">${hl(e.py)}</pre></div><div><p class="lang rs"><i></i>Rust · ${escape(e.crate)}</p><pre class="code" tabindex="0">${hl(e.rs)}</pre></div><details class="ro-in"><summary>${e.note ? "Porting note and inputs" : "The inputs both sides used"}</summary>${e.note ? `<p class="ro-note">${copy(e.note)}</p>` : ""}<p class="num">${inputs(e.id)}</p></details></div>`,
   )
   .join("")}
 </div>${embed(
@@ -273,7 +274,7 @@ export const renderSurface = () =>
     id: "map",
     eyebrow: "The module map",
     title: "Every public name in SciPy, *one square each*.",
-    kicker: "Grouped by the crate that implements it. Search for the ones you use: each answer names the Rust item and the tests that compare it.",
+    kicker: `${grouped(t.scipy)} squares, grouped by the crate that implements them. Search for the calls you use: each answer names the Rust item and the tests that compare it.`,
     more: ["The census data", blob("docs/planning/symbol_census.json")],
     body: mapFigure(),
   }) +
@@ -281,7 +282,7 @@ export const renderSurface = () =>
     id: "rosetta",
     eyebrow: "Same call, side by side",
     title: "Port one call, *check one answer*.",
-    kicker: "Eight everyday calls, run in this tab on the inputs SciPy was recorded with, and every answer checked against SciPy’s, digit by digit.",
+    kicker: `${spell(examples.length, true)} everyday calls from ${spell(new Set(examples.map((e) => e.module)).size)} SciPy modules, run in this tab on SciPy’s recorded inputs, every returned value checked digit by digit.`,
     body: rosettaFigure(),
   }) +
   chapterClose;

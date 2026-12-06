@@ -1,7 +1,8 @@
 /**
- * The engine's own thread. engine.ts sends it the engine's address once, then one request at a
- * time; it fetches and compiles the module, runs each request through the WASI shim, and posts back
- * what the program wrote. A long call then holds up this thread, never the page's.
+ * An engine's own thread. engine.ts starts one per engine, each from this script, sends it that
+ * engine's address once, then one request at a time; it fetches and compiles the module, runs each
+ * request through the WASI shim, and posts back what the program wrote. A long call then holds up
+ * this thread, never the page's, and never the other engine's.
  */
 import type { FromWorker, ToWorker } from "./engine";
 import { run } from "./wasi";

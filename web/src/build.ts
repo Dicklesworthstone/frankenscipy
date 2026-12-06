@@ -6,7 +6,9 @@
  *   bun src/build.ts                 everything
  *   ONLY=casp bun src/build.ts       the hero and one chapter, for working on that chapter alone
  *   OUT_DIR=out-casp                 another output directory, so two builds don't clear each other's
- *   ENGINE_DIST=engine/dist-casp     another engine build (engine/build.sh's DIST)
+ *   ENGINE_DIST=engine/dist-casp     another build of fsci-web.wasm (engine/build.sh's DIST)
+ *   LIVE_DIST=engine/dist-heat       another build of the gallery's fsci-live.wasm (engine/build.sh's
+ *                                    LIVE_DIST); ENGINE_DIST when unset
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -27,18 +29,26 @@ function emit(path: string, data: string | Uint8Array) {
 }
 const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
 
-/* ---------- The engine ---------- */
-// Built by `bun run wasm` (engine/build.sh). Content-hashed so that a deploy never mixes two versions.
+/* ---------- The engines ---------- */
+// Built by `bun run wasm` (engine/build.sh): fsci-web.wasm, the hero's and the chapters', and
+// fsci-live.wasm, the overview's live gallery. Content-hashed so that a deploy never mixes two
+// versions, and each beside a copy compressed with brotli at its highest setting, which worker.js
+// serves to browsers that accept it: smaller than the compression a CDN applies on the fly, and the
+// size the page reports is the size that is sent.
 const engines = resolve(root, process.env.ENGINE_DIST ?? "engine/dist");
-const wasmFile = join(engines, "fsci-web.wasm");
-if (!existsSync(wasmFile)) throw Error(`${wasmFile} is missing: run \`bun run wasm\` first.`);
-const wasmBytes = readFileSync(wasmFile);
-const wasm = `/wasm/fsci-web.${hash(wasmBytes)}.wasm`;
-emit(wasm, wasmBytes);
-// Brotli at its highest setting, served by worker.js to browsers that accept it: smaller than the
-// compression a CDN applies on the fly, and the size the page reports is the size that is sent.
-const wasmBr = brotliCompressSync(wasmBytes);
-emit(`${wasm}.br`, wasmBr);
+const liveEngines = process.env.LIVE_DIST ? resolve(root, process.env.LIVE_DIST) : engines;
+function engine(dir: string, name: string) {
+  const file = join(dir, `${name}.wasm`);
+  if (!existsSync(file)) throw Error(`${file} is missing: run \`bun run wasm\` first.`);
+  const bytes = readFileSync(file);
+  const path = `/wasm/${name}.${hash(bytes)}.wasm`;
+  emit(path, bytes);
+  const br = brotliCompressSync(bytes);
+  emit(`${path}.br`, br);
+  return { path, bytes, br };
+}
+const { path: wasm, bytes: wasmBytes, br: wasmBr } = engine(engines, "fsci-web");
+const live = engine(liveEngines, "fsci-live");
 
 /* ---------- Recorded data ---------- */
 // tools/record.py writes what SciPy returned for the figures' inputs; each file is fetched by name.
@@ -76,8 +86,8 @@ function asset(file: string) {
 }
 
 /* ---------- Scripts ---------- */
-// The engine runs in a worker of its own (client/engine-worker.ts), a classic script, since some
-// browsers took years longer to start module workers. It is bundled first, so the page can be given
+// Each engine runs in a worker of its own, both from client/engine-worker.ts, a classic script,
+// since some browsers took years longer to start module workers. It is bundled first, so the page can be given
 // its hashed name.
 const workerBundle = await Bun.build({
   entrypoints: [join(root, "src/client/engine-worker.ts")],
@@ -119,7 +129,12 @@ const bundle = await Bun.build({
   splitting: true,
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
-  define: { FSCI_WEB_WASM: JSON.stringify(wasm), FSCI_ENGINE_WORKER: JSON.stringify(engineWorker), FSCI_DATA: JSON.stringify(data) },
+  define: {
+    FSCI_WEB_WASM: JSON.stringify(wasm),
+    FSCI_LIVE_WASM: JSON.stringify(live.path),
+    FSCI_ENGINE_WORKER: JSON.stringify(engineWorker),
+    FSCI_DATA: JSON.stringify(data),
+  },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
 let client = "";
@@ -207,5 +222,5 @@ emit(
   ["/assets/*", "/fonts/*", "/wasm/*", "/data/*", "/home.*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
 );
 console.log(
-  `Built ${out}${only ? ` (hero + ${only} only)` : ""}: engine ${wasm} (${Math.round(wasmBytes.length / 1024)} KB), ${Object.keys(data).length} recorded datasets, ${figureNames.length} figures, client ${client}.`,
+  `Built ${out}${only ? ` (hero + ${only} only)` : ""}: engine ${wasm} (${Math.round(wasmBytes.length / 1024)} KB), gallery engine ${live.path} (${Math.round(live.bytes.length / 1024)} KB, ${Math.round(live.br.length / 1024)} KB brotli), ${Object.keys(data).length} recorded datasets, ${figureNames.length} figures, client ${client}.`,
 );

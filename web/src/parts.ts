@@ -150,6 +150,24 @@ export function section(o: {
     : `<section class="sec" id="${o.id}" aria-labelledby="${o.id}-title"><div class="wrap"><div class="sec-head wide reveal"><div>${head}${kicker}</div>${more}</div><div class="sec-body">${o.body}</div></div></section>`;
 }
 
+/**
+ * The footnote under a figure: one visible line, then the rest folded under a short summary, so
+ * fine print never stands between one figure and the next. Paragraphs in `more` are separated by
+ * a blank line.
+ */
+function foot(note?: string, more?: string | [summary: string, text: string]) {
+  if (!note && !more) return "";
+  const [summary, text] = typeof more === "string" ? ["How this works", more] : (more ?? ["", ""]);
+  const fold = text
+    ? `<details class="deep fig-fold"><summary>${escape(summary)}</summary><div class="deep-body">${text
+        .split(/\n\n+/)
+        .map((p) => `<p>${copy(p)}</p>`)
+        .join("")}</div></details>`
+    : "";
+  return `
+<figcaption class="fig-foot${fold ? " has-fold" : ""}">${note ? `<p class="fig-note">${copy(note)}</p>` : ""}${fold}</figcaption>`;
+}
+
 /** A figure: one line that says what to do with it, the thing itself, where its numbers come from, and a footnote where one helps. */
 export function figure(o: {
   name: string;
@@ -157,7 +175,10 @@ export function figure(o: {
   kind?: Kind;
   /** Which crates compute what the figure shows, and which recorded runs it compares against. */
   source?: Source[];
+  /** The footnote's one visible line: usually where the figure's numbers come from. */
   note?: string;
+  /** The rest of the footnote, folded under the note: the text alone, under "How this works", or [summary, text]. */
+  more?: string | [summary: string, text: string];
   body: string;
   className?: string;
   /** Height kept free until the script has drawn it: phone, tablet, desktop. */
@@ -169,8 +190,7 @@ export function figure(o: {
     .join("");
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
 <header class="fig-head"><p class="todo">${escape(o.todo)}</p><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</div></header>
-<div class="fig-body"${room}>${o.body}</div>${o.note ? `
-<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
+<div class="fig-body"${room}>${o.body}</div>${foot(o.note, o.more)}</figure>`;
 }
 
 /* ---------- Room for what a figure's script draws ---------- */

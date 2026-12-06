@@ -5,6 +5,7 @@ import { families, ridge, ridgeTone, scaleFor, VIEW } from "../figures/_ridges";
 import { viridis } from "../figures/lib";
 import { escape, repo } from "../layout";
 import { copy, embed, icon, seg } from "../parts";
+import { scipyFiles } from "./proof";
 
 const dataDir = resolve(import.meta.dir, "../../static/data");
 
@@ -47,7 +48,7 @@ export const hero = () => {
 <div class="console-call"><p class="micro">The same call, twice</p><p class="call"><span class="lang py"><i></i>SciPy</span><code data-py>${escape(fam.py)}</code></p><p class="call"><span class="lang rs"><i></i>Rust</span><code data-rs>${escape(fam.rs)}</code></p></div>
 <div class="console-out" aria-live="polite"><p class="micro">Agreement with SciPy 1.17.1</p><p class="tally"><b data-n="digits">–</b> digits, the median over <span data-n="total">6,000</span> values</p><div class="digitbar" aria-hidden="true">${"<i></i>".repeat(16)}</div><p class="tally-floor">Every value agrees to at least <b data-n="floor">–</b> digits; the largest difference is <b data-n="gap">–</b>.</p><p class="engine-line" data-engine>Drawn from SciPy’s recorded values. Starting ${escape(fam.crate)}…</p></div>
 </div>
-<p class="console-note">The ridges drift through fractional orders and pause on whole ones, where every value sits beside SciPy 1.17.1’s, recorded when this page was built. Point at a ridge to read any value; a double carries about 16 significant digits.</p>
+<p class="console-note">On whole orders the ridges pause, and every value sits beside SciPy 1.17.1’s recorded answer. Point at a ridge to read any value; a double carries about 16 significant digits.</p>
 ${embed("hero", families.map(({ id, label, crate, py, rs, about }) => ({ id, label, crate, py, rs, about })))}</div>
 </section>
 <div class="wrap"><ul class="stats">${stats()
@@ -57,7 +58,7 @@ ${embed("hero", families.map(({ id, label, crate, py, rs, about }) => ({ id, lab
 
 const stats = (): [string, string, string, string][] => [
   [grouped(census.total.real), `of ${grouped(census.total.applicable)} SciPy names`, `Have a real Rust implementation, across ${census.modules.length} SciPy modules.`, "#map"],
-  [grouped(facts.diffFiles), "differential test files", "Each starts a live SciPy, sends it the same inputs and compares.", "#diff"],
+  [grouped(facts.diffFiles), "differential test files", `Same inputs to both sides; ${grouped(scipyFiles)} start a live SciPy.`, "#diff"],
   [grouped(facts.toleranceContracts), "tolerance contracts", "Named in the tests. CI fails if any one is loosened.", "#ratchet"],
   [grouped(facts.tests), "#[test] functions", `Inline and integration tests across all ${facts.crates} crates.`, "#start"],
   ["0", "lines of unsafe", "`forbid(unsafe_code)` in every crate. No FFI to BLAS or LAPACK.", "#safety"],

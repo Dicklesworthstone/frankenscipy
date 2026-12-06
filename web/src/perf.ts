@@ -137,7 +137,8 @@ async function load(context: BrowserContext, d: Device) {
     const kind = (n: string) => (/\.wasm/.test(n) ? "wasm" : /\.js/.test(n) ? "js" : /\.css/.test(n) ? "css" : /\.(woff2?)/.test(n) ? "font" : /\.json/.test(n) ? "data" : /\.(jpg|png|svg|webp)/.test(n) ? "image" : "other");
     const bytes: Record<string, number> = { html: nav.transferSize || nav.encodedBodySize };
     for (const r of res) bytes[kind(r.name)] = (bytes[kind(r.name)] ?? 0) + (r.transferSize || r.encodedBodySize);
-    const wasm = res.find((r) => /\.wasm/.test(r.name));
+    // wasmMs times the hero's engine; the gallery's, fetched later, counts only toward the bytes.
+    const wasm = res.find((r) => /fsci-web\.[\w]+\.wasm/.test(r.name));
     const tbt = p.lt.filter(([t]: [number, number]) => t >= p.fcp).reduce((a: number, [, d]: [number, number]) => a + Math.max(0, d - 50), 0);
     return {
       fcp: p.fcp,
@@ -164,7 +165,7 @@ async function load(context: BrowserContext, d: Device) {
       .catch(() => []);
     for (const r of res.filter((r) => /\.wasm/.test(r.name))) {
       m.bytes.wasm = (m.bytes.wasm ?? 0) + r.size;
-      m.wasmMs ??= r.ms;
+      if (/fsci-web\.[\w]+\.wasm/.test(r.name)) m.wasmMs ??= r.ms;
     }
   }
   await cdp.detach();

@@ -25,9 +25,32 @@ casp = []
 ports = []
 safety = []
 
+# The overview's live gallery runs in a second engine, fsci-live.wasm (src/gallery.rs), so that
+# the hero's engine above never grows with it. One feature per tile, each gating that tile's
+# module (src/live/<tile>.rs) and any crate only that tile needs; `gallery` is every tile, and
+# `LIVE_FEATURES=live-<tile> bash engine/build.sh` builds one alone. `live` is the gallery's own
+# code, which every tile turns on.
+gallery = ["live-svd", "live-heat", "live-fit", "live-lorenz", "live-gamma", "live-dist", "live-chirp", "live-spline", "live-space"]
+live = []
+live-svd = ["live"]
+live-heat = ["live"]
+live-fit = ["live"]
+live-lorenz = ["live"]
+live-gamma = ["live"]
+live-dist = ["live"]
+live-chirp = ["live"]
+live-spline = ["live"]
+live-space = ["live", "dep:fsci-spatial", "dep:fsci-cluster", "dep:fsci-ndimage"]
+
 [[bin]]
 name = "fsci-web"
 path = "src/main.rs"
+
+# Built only with a gallery feature on, so the default build is fsci-web.wasm alone, as before.
+[[bin]]
+name = "fsci-live"
+path = "src/gallery.rs"
+required-features = ["live"]
 
 [dependencies]
 fsci-runtime = { path = "../../crates/fsci-runtime" }
@@ -41,6 +64,10 @@ fsci-signal = { path = "../../crates/fsci-signal" }
 fsci-sparse = { path = "../../crates/fsci-sparse", default-features = false }
 fsci-interpolate = { path = "../../crates/fsci-interpolate" }
 serde_json = "1"
+# Only the gallery's space tile uses these (feature live-space).
+fsci-spatial = { path = "../../crates/fsci-spatial", optional = true }
+fsci-cluster = { path = "../../crates/fsci-cluster", optional = true }
+fsci-ndimage = { path = "../../crates/fsci-ndimage", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

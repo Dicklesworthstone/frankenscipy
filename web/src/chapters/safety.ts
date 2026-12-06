@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { crateList, facts, repoRoot } from "../data";
 import { blob, escape, repo } from "../layout";
-import { chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, later, section, seg, toggle, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, embed, figure, hold, icon, later, section, seg, toggle, type Chapter } from "../parts";
 import { auditHeight } from "../figures/safety-audit";
 import { bitsHeight, bitsLines, bitsTexts } from "../figures/safety-bits";
 import { engineHeight } from "../figures/safety-engine";
@@ -75,12 +75,12 @@ export const safety: Chapter = {
   short: "Safety",
   colour: "#a6dd3c",
   title: "Safe Rust from the API *down to the kernels*.",
-  thesis: `All ${facts.crates} crates forbid unsafe code, nothing links BLAS or LAPACK, and \`cargo build\` is the whole build, so the same crates run in a server, a CLI or this tab. Bad input gets a typed error and an audit event.`,
+  thesis: `All ${facts.crates} crates forbid unsafe code and link no BLAS or LAPACK. The same crates run in a server, a CLI or this tab, and bad input gets a typed error.`,
   facts: [
-    [`${forbidding} of ${facts.crates}`, "crates forbid unsafe code at the crate root", "engine"],
+    [`${forbidding} of ${facts.crates}`, "crates forbid unsafe code at the root", "engine"],
     [String(blasPackages), "BLAS or LAPACK packages in the dependency graph", "engine"],
-    [String(facts.auditedApis), "audited APIs, each error recorded as one fail-closed event", "audit"],
-    [`${decisionSame} of ${decisionValues}`, `solve values and decisions bit-identical in WebAssembly and natively on ${arch}`, "bits"],
+    [String(facts.auditedApis), "audited APIs, one fail-closed event per error", "audit"],
+    [`${decisionSame} of ${decisionValues}`, `solve values and decisions bit-identical in WebAssembly and native ${arch}`, "bits"],
   ],
   sections: [
     ["modes", "Strict or hardened"],
@@ -109,8 +109,7 @@ const modes = () =>
     id: "modes",
     eyebrow: "Two modes, one API",
     title: "Strict for parity, *hardened for services*.",
-    kicker:
-      "Every mode-aware routine takes a `RuntimeMode`. Strict behaves as SciPy does; Hardened keeps the same signatures and adds guards a service wants. Neither mode silently repairs your input.",
+    kicker: "Strict behaves as SciPy does. Hardened keeps the same signatures and adds the guards a service wants. Neither mode silently repairs your input.",
     more: ["Mode handling in solve_with_audit", blob("crates/fsci-linalg/src/lib.rs", lineOf("crates/fsci-linalg/src/lib.rs", /^pub fn solve_with_audit\(/))],
     layout: "split",
     body: figure({
@@ -121,7 +120,7 @@ const modes = () =>
       // The grid's height is held exactly; the summary line above it grows on a phone with words
       // only the engine can give, so the body keeps its measured height there (390px) instead.
       room: [751.5, 0, 0],
-      note: `[${AUDIT_TEST.split("/").pop()}](${blob(AUDIT_TEST)}) asserts that all ${facts.auditedApis} audited APIs record each error as one fail-closed event, the call’s last.`,
+      note: `[${AUDIT_TEST.split("/").pop()}](${blob(AUDIT_TEST)}) asserts it for all ${facts.auditedApis} audited APIs: one fail-closed event per error, the call’s last.`,
       body: `<div class="sfm">
 <div class="sfm-bar">${toggle("unchecked", "check_finite = false")}<p class="sfm-sum" data-sum aria-live="polite">Running fsci-linalg…</p></div>
 <div class="sfm-plot" data-plot tabindex="0" role="group" aria-label="Each input through solve_with_audit in Strict and Hardened mode. Arrow keys move between verdicts."><svg data-svg aria-hidden="true"></svg><p class="sf-tip" data-tip aria-live="polite" hidden></p></div>
@@ -138,7 +137,7 @@ const audit = () =>
   section({
     id: "audit",
     eyebrow: "The audit ledger",
-    title: "An audit trail *per call*.",
+    title: "Every decision, *on the record*.",
     kicker:
       "The `_with_audit` entry points log every decision and refusal to a ledger the caller owns, each event keyed by a BLAKE3 fingerprint of every input bit.",
     more: ["Fingerprinter in fsci-runtime", blob(FINGERPRINT_FILE, fingerprintLine)],
@@ -176,8 +175,7 @@ const bits = () =>
     id: "bits",
     eyebrow: "Across platforms",
     title: "The same decisions *on every platform*.",
-    kicker:
-      "A last-bit difference matters when it tips a decision, so the solver’s decision path uses its own exp and log10, built from +, −, × and ÷.",
+    kicker: `The decision path uses its own exp and log10, built from +, −, × and ÷, so a solve decides identically here and natively on ${arch}, down to its digest.`,
     more: ["The fix, in the changelog", blob("CHANGELOG.md", lineOf("CHANGELOG.md", /Platform-identical solves/))],
     body:
       figure({
@@ -186,15 +184,16 @@ const bits = () =>
         kind: "live",
         source: ["linalg", "special", "stats", "integrate", "fft", "native"],
         body: `<div class="sfb">
-<div class="sfb-top"><p class="sfb-head" data-head aria-live="polite">${later("Running the battery…", bitsSaid.head)}</p><ul class="legend sfb-legend" aria-hidden="true"><li class="k-same">same bits</li><li class="k-diff">close, not bit-equal</li></ul></div>
+<div class="sfb-top"><p class="sfb-head" data-head aria-live="polite">${later("Running the battery…", bitsSaid.head)}</p><ul class="legend sfb-legend" aria-hidden="true"><li class="k-same">same bits</li><li class="k-diff">${bitsSaid.legend}</li></ul></div>
 <div class="sfb-plot" data-plot tabindex="0" role="group" aria-label="Every value of the battery, this tab against the build machine. Arrow keys move between values."><svg data-svg aria-hidden="true"></svg><p class="sf-tip" data-tip aria-live="polite" hidden></p></div>
 ${bitsSaid.digest ? `<p class="sfb-digest" data-digest>${later("", bitsSaid.digest)}</p>` : `<p class="sfb-digest" data-digest hidden></p>`}
 </div>`,
-      }) +
-      deep(
-        "Where the other side ran, and how the decision path stays the same",
-        `<p>The build machine ran the same engine source compiled natively for ${escape(arch)} (commit ${escape(native.engine.commit)}); WebAssembly arithmetic is the same on every CPU.</p><p>exp and log10 come from <a class="txt" href="${blob(MATH_FILE)}">the runtime’s own FDLIBM and musl ports</a>, so they return the same bits on every platform. For matrices up to 4×4, rcond is computed with one-sided Jacobi rather than an SVD that calls the platform’s math library. In the battery, both solves, their decisions and their digests come out bit for bit the same in both builds.</p><p>Outside the decision path, LSODA’s <code>powf</code> and the FFT’s <code>sin</code> and <code>cos</code> come from each platform’s math library, and the results stay far inside the tolerances: LSODA takes the same ${lsodaSteps} steps and ${lsodaEvals} evaluations in both builds, with final states within ${lsodaGap.toExponential(1).replace("e-", " × 10⁻").replace(/(\d+)$/, (d) => d.replace(/\d/g, (c) => "⁰¹²³⁴⁵⁶⁷⁸⁹"[Number(c)]!))} of each other, against its default <code>rtol</code> of 10⁻³ and <code>atol</code> of 10⁻⁶.</p>`,
-      ),
+        note: `The other side: this engine, compiled natively for ${arch}.`,
+        more: [
+          "How the decision path stays the same",
+          `The build machine ran the same engine source natively, at commit ${native.engine.commit}. WebAssembly arithmetic is the same on every CPU. exp and log10 come from [the runtime’s own FDLIBM and musl ports](${blob(MATH_FILE)}), so they return the same bits on every platform, and for matrices up to 4×4 rcond comes from one-sided Jacobi, with no call into the platform’s math library. In the battery, both solves, their decisions and their digests come out bit for bit the same in both builds.\n\nOutside the decision path, LSODA’s \`powf\` and the FFT’s \`sin\` and \`cos\` come from each platform’s math library, and the results stay far inside the tolerances: LSODA takes the same ${lsodaSteps} steps and ${lsodaEvals} evaluations in both builds, with final states within ${lsodaGap.toExponential(1).replace("e-", " × 10⁻").replace(/(\d+)$/, (d) => d.replace(/\d/g, (c) => "⁰¹²³⁴⁵⁶⁷⁸⁹"[Number(c)]!))} of each other, against its default \`rtol\` of 10⁻³ and \`atol\` of 10⁻⁶.`,
+        ],
+      }),
   });
 
 /* ---------- engine ---------- */
@@ -213,8 +212,8 @@ const engine = () =>
   section({
     id: "engine",
     eyebrow: "What runs this page",
-    title: "The engine *in this tab*.",
-    kicker: `Every live figure calls fsci-web, ten FrankenSciPy crates compiled for wasm32-wasip1 behind [a small WASI shim](${blob("web/src/client/wasi.ts")}). It never touches the network.`,
+    title: "This page runs on *FrankenSciPy itself*.",
+    kicker: `The chapters’ live figures call fsci-web: ten FrankenSciPy crates compiled for wasm32-wasip1, behind [a small WASI shim](${blob("web/src/client/wasi.ts")}). It never touches the network.`,
     more: ["The engine’s source", blob("web/engine/src/main.rs")],
     body: figure({
       name: "safety-engine",

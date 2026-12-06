@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { grouped, repoRoot } from "../data";
 import { ACTION, ACTIONS, replayFrame } from "../figures/_casp-common";
 import { blob, escape } from "../layout";
-import { chapterClose, chapterOpen, deep, embed, figure, hold, range, section, seg, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, deep, embed, figure, hold, range, section, seg, spell, type Chapter } from "../parts";
 
 /* ---------- Facts read from the repository when the page is built ---------- */
 
@@ -19,7 +19,8 @@ const acceptTol = constant("POLICY_FULL_VALIDATION_BACKWARD_ERROR_THRESHOLD");
 const hardenedRcond = constant("HARDENED_RCOND_THRESHOLD");
 
 const calibration = JSON.parse(readFileSync(join(repoRoot, "artifacts/casp-calibration-solver.json"), "utf8"));
-const corpus: number = calibration.matrices;
+/** The matrices CASP's loss table was calibrated on, also counted in the page's closing section. */
+export const corpus: number = calibration.matrices;
 const sizes: number[] = calibration.sizes;
 const families = new Set<string>((calibration.cells as { family: string }[]).map((c) => c.family.replace(/\(.*$/, "").trim()));
 const cost: number[] = calibration.cost;
@@ -45,12 +46,12 @@ export const casp: Chapter = {
   colour: "#2fd0a4",
   title: "Every solve *shows its work*.",
   thesis:
-    "Every dense `solve` returns a certificate with its answer: the conditioning it measured, the algorithm it chose and why, the accuracy it reached, and a digest that replays the decision bit for bit. CASP, the Condition-Aware Solver Portfolio, makes and records that choice.",
+    "Every dense `solve` returns a certificate from CASP, the Condition-Aware Solver Portfolio: the conditioning it measured, the algorithm it chose and why, and a digest that replays the decision bit for bit.",
   sections: [
     ["anatomy", "Anatomy of a certificate"],
     ["decide", "Watch it decide"],
     ["landscape", "The decision surface"],
-    ["learn", "It learns from failures"],
+    ["learn", "It learns from every outcome"],
     ["replay", "Replay a decision"],
   ],
   facts: [
@@ -126,7 +127,7 @@ const decide = () =>
     id: "decide",
     eyebrow: "One solve, start to finish",
     title: "Conditioning decides *which algorithm is safe*.",
-    kicker: `CASP reads rcond and structure, prices each algorithm, runs one, and falls back when its backward error misses ${exp(acceptTol)}.`,
+    kicker: `CASP reads rcond and structure, prices ${spell(calActions.length)} algorithms, runs one, and falls back the moment its backward error misses ${exp(acceptTol)}.`,
     more: ["solve_with_casp in fsci-linalg", blob("crates/fsci-linalg/src/lib.rs")],
     body: figure({
       name: "casp-decide",
@@ -164,7 +165,7 @@ const landscape = () =>
     layout: "split",
     eyebrow: "The decision surface",
     title: `Losses measured on *${corpus} matrices*.`,
-    kicker: "Expected loss: an action’s cost plus the expected cost of recovery when it fails. A fresh portfolio picks LU for every general matrix, as SciPy’s gesv does.",
+    kicker: "Each action is priced at its cost plus the expected cost of recovery. On a general matrix a fresh portfolio picks LU, as SciPy’s gesv does.",
     more: ["The calibration report", blob("artifacts/casp-calibration-solver.json")],
     body:
       figure({
@@ -183,11 +184,12 @@ const landscape = () =>
           ],
           "diagonal",
         )}</div><div class="cl-plot"><svg class="chart cl-chart" viewBox="0 0 960 ${LANDSCAPE_H}" role="img" aria-label="Expected loss of each solver action against log10 rcond, with the action picked and the condition-state posterior beneath"></svg></div><p class="cd-sr" data-read aria-live="polite"></p></div>`,
-      }) +
-      deep(
-        "How the loss table was measured",
-        `<p><code>casp_calibrate</code> ran every action on ${corpus} seeded matrices at n = ${sizes.join(", ")}, in ${families.size} families from Higham’s randsvd to Hilbert, Kahan and Wilkinson’s pivot-growth matrix. An action fails a matrix where the portfolio would fall back: an error, a non-finite answer, or a backward error above ${exp(acceptTol)}. Each failure is priced at the cheapest action that recovered that matrix.</p><p>Cost per solve, in LU solves: ${calActions.map((a, i) => `${ACTION[a as keyof typeof ACTION].short} ${cost[i]}`).join(", ")}. At ${svdCost} LU solves, the SVD is the last resort. The chart is one engine call that asks a fresh <code>SolverPortfolio</code> for its choice at 321 values of rcond; only the actions a structure admits are candidates. The generated constants live in <code>calibrated_losses.rs</code>, and a test holds them to the report.</p>`,
-      ),
+        note: "One engine call: a fresh portfolio’s choice at 321 values of rcond.",
+        more: [
+          "How the loss table was measured",
+          `\`casp_calibrate\` ran every action on ${corpus} seeded matrices at n = ${sizes.join(", ")}, in ${families.size} families from Higham’s randsvd to Hilbert, Kahan and Wilkinson’s pivot-growth matrix. An action fails a matrix where the portfolio would fall back: an error, a non-finite answer, or a backward error above ${exp(acceptTol)}. Each failure is priced at the cheapest action that recovered that matrix.\n\nCost per solve, in LU solves: ${calActions.map((a, i) => `${ACTION[a as keyof typeof ACTION].short} ${cost[i]}`).join(", ")}. At ${svdCost} LU solves, the SVD is the last resort. Only the actions a structure admits are candidates. The generated constants live in \`calibrated_losses.rs\`, and a test holds them to the report.`,
+        ],
+      }),
   });
 
 const learn = () =>
@@ -195,14 +197,15 @@ const learn = () =>
     id: "learn",
     layout: "split",
     eyebrow: "Feedback",
-    title: "It learns *from its own failures*.",
+    title: "It learns *from every outcome*.",
     kicker: "Outcomes, tallied by decade of rcond, update the calibrated failure rate. At 10⁻³, two LU misses rank QR first; four passes put LU back.",
     body: figure({
       name: "casp-learn",
       todo: "Record outcomes and watch the ranking move",
       kind: "live",
       source: ["runtime"],
-      note: "Each click replays every outcome into a fresh portfolio (Beta prior, four trials). In Hardened mode the top-ranked action runs first; Strict mode keeps SciPy’s LU first, to match SciPy, and follows this ranking after it.",
+      note: "Each click replays every outcome into a fresh portfolio (Beta prior, four trials).",
+      more: ["Where the ranking applies", "In Hardened mode the top-ranked action runs first. Strict mode keeps SciPy’s LU first, to match SciPy, and follows this ranking after it."],
       body: `<div class="lr"><div class="lr-bar"><button type="button" class="btn sm lr-miss" data-ev="inaccurate"><i aria-hidden="true">✕</i>LU missed</button><button type="button" class="btn sm lr-pass" data-ev="ok"><i aria-hidden="true">✓</i>LU passed</button><button type="button" class="btn sm" data-play aria-label="Play two misses, then four passes">Play <span class="lr-seq" aria-hidden="true"><i class="no">✕</i><i class="no">✕</i><i>✓</i><i>✓</i><i>✓</i><i>✓</i></span></button><button type="button" class="btn sm ghost" data-reset>Start over</button></div><div class="lr-plot"><svg class="chart lr-chart" viewBox="0 0 640 ${LEARN_H}" role="img" aria-label="Expected loss of LU and QR after each recorded outcome"></svg></div><p class="cd-sr" data-story aria-live="polite"></p></div>`,
     }),
   });
@@ -213,7 +216,7 @@ const replay = () =>
     layout: "split",
     eyebrow: "Reproducibility",
     title: "Replay any decision, *bit for bit*.",
-    kicker: "A certificate carries a BLAKE3 digest of the deciding state. `replay_decision` refuses any other state, then checks choice, posterior and losses bit for bit.",
+    kicker: "A BLAKE3 digest pins the deciding state. `replay_decision` refuses any other, then rechecks choice, posterior and losses bit for bit.",
     more: ["The replay test", blob("crates/fsci-conformance/tests/e2e_casp_replay.rs")],
     body: figure({
       name: "casp-replay",

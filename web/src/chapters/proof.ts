@@ -4,13 +4,13 @@ import { facts, grouped, repoRoot } from "../data";
 import { blob, escape, repo } from "../layout";
 import { viridis } from "../figures/lib";
 import { diffFrame, diffVerdict, flow, gauntletFrame, histogram, lanes, ledger, SOME_DIFFERENCE, type Claim as Bar, type Lane, type Step } from "../figures/_proof-draw";
-import { backing, chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, later, range, section, seg, type Chapter } from "../parts";
+import { backing, chapterClose, chapterOpen, copy, deep, embed, figure, hold, icon, later, range, section, seg, spell, type Chapter } from "../parts";
 
 /* ---------- Facts read from the repository ---------- */
 const testsDir = join(repoRoot, "crates/fsci-conformance/tests");
 const diffNames = readdirSync(testsDir).filter((f) => f.startsWith("diff_") && f.endsWith(".rs"));
 /** Diff files whose inline oracle imports SciPy; the rest check NumPy, a closed form or an identity. */
-const scipyFiles = diffNames.filter((f) => /^\s*(?:from scipy\b|import scipy\b)/m.test(readFileSync(join(testsDir, f), "utf8"))).length;
+export const scipyFiles = diffNames.filter((f) => /^\s*(?:from scipy\b|import scipy\b)/m.test(readFileSync(join(testsDir, f), "utf8"))).length;
 
 const tolerance = JSON.parse(readFileSync(join(repoRoot, "crates/fsci-conformance/fixtures/tolerance_baseline.json"), "utf8")) as Record<
   string,
@@ -96,8 +96,7 @@ export const proof: Chapter = {
   short: "Proof",
   colour: "#3cc4d2",
   title: "Tested against SciPy, *case by case*.",
-  thesis:
-    "A differential test hands its cases to a real SciPy 1.17.1 and holds FrankenSciPy’s answers to a tolerance named in the file. In CI a test that cannot reach SciPy fails, and so does any change that loosens a tolerance.",
+  thesis: `${grouped(scipyFiles)} test files hand their cases to a real SciPy 1.17.1 and hold FrankenSciPy to a named tolerance. CI fails a test that cannot reach SciPy, and any loosened tolerance.`,
   sections: [
     ["diff", "How a differential test works"],
     ["gauntlet", "Run a comparison here"],
@@ -107,7 +106,7 @@ export const proof: Chapter = {
   facts: [
     [grouped(facts.diffFiles), "differential test files", "diff"],
     [grouped(scipyFiles), "of them start a live SciPy", "diff"],
-    [grouped(facts.toleranceContracts), "named tolerances, which CI lets only tighten", "ratchet"],
+    [grouped(facts.toleranceContracts), "named tolerances that can only tighten", "ratchet"],
     ["111 / 111", "SciPy MAT test files read equal to the bit", "exact"],
   ],
   blurb: `${grouped(scipyFiles)} differential test files run FrankenSciPy and a live SciPy 1.17.1 on the same inputs and compare the answers under named tolerances that CI will not let anyone loosen.`,
@@ -152,7 +151,7 @@ const diffFigure = () => {
 <div class="df-panels" id="df-panel" role="tabpanel" aria-label="The step’s code">${steps
       .map((s, i) => {
         const ex = excerpts[s.id];
-        return `<section class="df-panel${i === 0 ? " on" : ""}" data-panel="${i}" aria-label="Step ${i + 1}: ${escape(s.who)}, ${escape(s.what)}"><pre class="code df-code"><code>${hl(ex.code)}</code></pre><a class="df-src num" href="${blob(TEST, ex.line)}">${escape(TEST.split("/").pop()!)}:${ex.line}${icon("out")}</a></section>`;
+        return `<section class="df-panel${i === 0 ? " on" : ""}" data-panel="${i}" aria-label="Step ${i + 1}: ${escape(s.who)}, ${escape(s.what)}"><pre class="code df-code" tabindex="0"><code>${hl(ex.code)}</code></pre><a class="df-src num" href="${blob(TEST, ex.line)}">${escape(TEST.split("/").pop()!)}:${ex.line}${icon("out")}</a></section>`;
       })
       .join("")}</div>
 <div class="df-run">
@@ -180,7 +179,11 @@ const gauntletFigure = () => {
     todo: "Each strip is one function on 300 inputs, coloured by distance from SciPy",
     kind: "live",
     source: ["special", "stats", "scipy"],
-    note: "An ulp is one step between neighbouring doubles, so 0 ulp means the same 64 bits. “15 digits” beside a strip means each of its values is within 10⁻¹⁵ of SciPy’s, relative. Times are averaged over repeated passes inside the engine, since a browser’s clock is too coarse for one.",
+    note: `SciPy 1.17.1’s answers on the same ${grouped(GT_ROWS * 300)} inputs, recorded at build time.`,
+    more: [
+      "How to read it",
+      "An ulp is one step between neighbouring doubles, so 0 ulp means the same 64 bits. “15 digits” beside a strip means each of its values is within 10⁻¹⁵ of SciPy’s, relative. One pass is timed over many repeats inside the engine, since a browser’s clock is too coarse for a single one.",
+    ],
     body: `<div class="gt">
 <div class="gt-head"><div class="gt-sum" aria-live="polite"><div class="gt-big"><b data-sum="close">–</b><span>of <span data-sum="total">4,800</span> values within 10⁻¹⁴ of SciPy’s, relative</span></div><dl class="gt-reads"><div><dt>Within 4 ulp</dt><dd class="num" data-sum="le4">–</dd></div><div><dt>Same 64 bits</dt><dd class="num" data-sum="same">–</dd></div><div><dt>One pass</dt><dd class="num" data-sum="ms">–</dd></div></dl></div>
 <button type="button" class="btn sm" data-run disabled>${icon("redo")}Run again</button></div>
@@ -287,7 +290,7 @@ const exactFigure = () => {
     name: "proof-exact",
     todo: "One cell per case, coloured by how the test backs it",
     kind: "repo",
-    note: "Measured results were logged with SciPy 1.17.1; each test and commit is linked below.",
+    note: "Measured results logged with SciPy 1.17.1; every claim links its test and commit.",
     body: `<div class="ex">
 <ul class="legend ex-key" aria-label="Cell colours"><li class="k-ok">Asserted by the test</li><li class="k-meas">Measured and logged</li><li class="ex-under">Underline: also measured</li></ul>
 <svg class="ex-svg" data-chart viewBox="0 0 720 ${l.height}" role="img" aria-label="${escape(bars.map((b) => `${b.title}: ${b.label}${b.side ? `; ${b.side}` : ""}`).join(". "))}.">${l.svg}</svg>
@@ -338,11 +341,11 @@ const ratchetFigure = () => {
     todo: "Move one tolerance and read the lint",
     kind: "example",
     source: ["repo"],
-    note: `The baseline at this build, median ${sci(median)}. The terminal shows [tolerance_lint](${blob("crates/fsci-conformance/src/bin/tolerance_lint.rs")})’s lines for this contract.`,
+    note: `The baseline at this build, median ${sci(median)}; the terminal prints [tolerance_lint](${blob("crates/fsci-conformance/src/bin/tolerance_lint.rs")})’s lines.`,
     body: `<div class="rt">
 <div class="rt-hist"><p class="micro">${grouped(tolValues.length)} contracts by decade, tighter to the left</p><svg class="rt-svg" data-hist viewBox="0 0 700 ${h.height}" role="img" aria-label="Histogram of the ${grouped(tolValues.length)} tolerance contracts by decade, from 10 to the ${decades.lo} to 10 to the ${decades.hi}. The tallest bar, ${tallest[1]} contracts, is the decade from 10 to the ${tallest[0]}.">${h.svg}</svg></div>
 <div class="rt-sim">
-<pre class="code rt-const"><code><span class="c">// diff_special_scaled_bessel.rs, baseline ${TOL.toExponential()}</span>
+<pre class="code rt-const" tabindex="0"><code><span class="c">// diff_special_scaled_bessel.rs, baseline ${TOL.toExponential()}</span>
 <span class="k">const</span> SCALED_BESSEL_TOL: f64 = <span class="n" data-tol>5.0e-8</span>;</code></pre>
 ${range("tol", "SCALED_BESSEL_TOL", 0, choices.length - 1, 1, baseIndex, TOL.toExponential())}
 ${seg(
@@ -414,8 +417,8 @@ export const renderProof = () =>
   section({
     id: "diff",
     eyebrow: "One test, start to finish",
-    title: "How a *differential test* works.",
-    kicker: "One Rust file sends the same cases to SciPy and FrankenSciPy and holds each pair to a named tolerance. This one tests scaled Bessel functions.",
+    title: `${spell(caseIds.length, true)} cases, *two libraries, one verdict*.`,
+    kicker: "One Rust file sends the same cases to both libraries and holds each pair to a named tolerance. This one checks scaled Bessel functions.",
     more: ["Read the whole test", blob(TEST)],
     body: diffFigure(),
   }) +
@@ -423,14 +426,14 @@ export const renderProof = () =>
     id: "gauntlet",
     eyebrow: "Live, in this tab",
     title: "Sixteen functions, *4,800 values*.",
-    kicker: "Fourteen special functions and two distributions on SciPy 1.17.1’s recorded inputs, evaluated here and compared bit for bit. Most values come back with SciPy’s exact bits.",
+    kicker: "Fourteen special functions and two distributions, run here on SciPy 1.17.1’s recorded inputs. Most values come back with SciPy’s exact bits.",
     body: gauntletFigure(),
   }) +
   section({
     id: "exact",
     eyebrow: "Bit for bit",
-    title: "Where the match is *exact*.",
-    kicker: "Seven ports reproduce SciPy to the last bit or the last evaluation, case by case, and two more land within 10⁻¹⁴ of SciPy’s answers.",
+    title: "To the last bit, *to the last step*.",
+    kicker: "Seven ports reproduce SciPy to the last bit or the last evaluation, case by case. Two more land within 10⁻¹⁴ of its answers.",
     layout: "split",
     body: exactFigure(),
   }) +
@@ -438,7 +441,7 @@ export const renderProof = () =>
     id: "ratchet",
     eyebrow: "The tolerance ratchet",
     title: "Tolerances can only *tighten*.",
-    kicker: `${grouped(facts.toleranceContracts)} tolerances in ${grouped(facts.toleranceFiles)} diff files are pinned in a baseline. Gate G9 fails the build if one loosens.`,
+    kicker: `${grouped(facts.toleranceContracts)} tolerances in ${grouped(facts.toleranceFiles)} diff files are pinned in a baseline. Loosen one and gate G9 fails the build.`,
     more: ["tolerance_lint.rs", blob("crates/fsci-conformance/src/bin/tolerance_lint.rs")],
     body: ratchetFigure() + controlFigure(),
   }) +
