@@ -208,17 +208,19 @@ function later() {
 function commit() {
   committing = 0;
   if (!skipping) return;
-  blocks.forEach((b, i) => {
-    if (state[i] !== 1) return;
-    // A skipped block keeps the style it had when it was skipped, and that is what a script reading
-    // its style (getComputedStyle, an accessibility checker's contrast test) is given. Skipped in the
-    // middle of a transition (a section head's entrance), it would report a half-faded head. So a
-    // block with anything running in it is skipped only once that has ended.
+  // A skipped block keeps the style it had when it was skipped, and that is what a script reading
+  // its style (getComputedStyle, an accessibility checker's contrast test) is given. Skipped in the
+  // middle of a transition (a section head's entrance), it would report a half-faded head. So a
+  // block with anything running in it is skipped only once that has ended. Every block is read
+  // before any is marked: a read after a mark would make the browser work out the style again.
+  const go = blocks.map((b, i) => {
+    if (state[i] !== 1) return false;
     const running = b.getAnimations({ subtree: true }).filter((a) => a.playState === "running");
-    if (running.length) {
-      void Promise.allSettled(running.map((a) => a.finished)).then(later);
-      return;
-    }
+    if (running.length) void Promise.allSettled(running.map((a) => a.finished)).then(later);
+    return !running.length;
+  });
+  blocks.forEach((b, i) => {
+    if (!go[i]) return;
     state[i] = 2;
     b.classList.add("far");
     // Drops the record of that class change, the only one queued: earlier changes were delivered.
