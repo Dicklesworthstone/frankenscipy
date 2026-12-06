@@ -35,6 +35,12 @@ export default async function mount(root: HTMLElement) {
   const words = $(root, "[data-words]");
   let token = 0;
   let current: any = null;
+  /**
+   * The stage's width, rounded, when the tiles were last drawn. They are a function of the answer
+   * shown and this width, so the resize observer's report of the same width (the first one comes
+   * just after the first drawing) draws nothing new and is skipped.
+   */
+  let lastWidth = 0;
 
   async function run(which: string) {
     const mine = ++token;
@@ -57,7 +63,9 @@ export default async function mount(root: HTMLElement) {
   function draw() {
     if (!current || !svg.isConnected) return;
     const reply = current;
-    const { W, two, off, cols, gap, tw, rowH, rowY, H } = replayFrame(stage.clientWidth);
+    const shown = stage.clientWidth;
+    lastWidth = Math.round(shown);
+    const { W, two, off, cols, gap, tw, rowH, rowY, H } = replayFrame(shown);
     const c = reply.certificate;
     const action = c.action as Action;
     const digest = (c.decision.state_digest as string).replace("blake3:", "");
@@ -120,7 +128,6 @@ export default async function mount(root: HTMLElement) {
     { threshold: 0.2 },
   ).observe(svg);
 
-  let lastWidth = 0;
   new ResizeObserver(() => {
     if (!svg.isConnected) return;
     const w = Math.round(stage.clientWidth);

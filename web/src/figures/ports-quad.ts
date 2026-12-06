@@ -97,11 +97,20 @@ export default async function mount(root: HTMLElement) {
   let live: Run | null = null;
   let scipyRun: Run | null = null;
   let token = 0;
+  /**
+   * The plot's width when it was last drawn, or NaN from the moment another integrand is asked for.
+   * The drawing is a function of the integrand, its runs and this width, so the resize observer's
+   * report of the same width for the same integrand (the first one can come just after the first
+   * drawing) draws nothing new and is skipped.
+   */
+  let drawnAt = NaN;
 
   /** The integrand over its panels, and beneath it the same panels ranked by error, largest first. */
   function draw() {
     if (!live) return;
-    const w = Math.max(300, plot.clientWidth);
+    const shown = plot.clientWidth;
+    drawnAt = shown;
+    const w = Math.max(300, shown);
     const { ph, h } = quadPlot(w);
     const L = 10;
     const R = 10;
@@ -174,6 +183,7 @@ export default async function mount(root: HTMLElement) {
 
   async function show(next: string) {
     id = next;
+    drawnAt = NaN;
     const mine = ++token;
     const it = integrands.find((x) => x.id === id)!;
     formula.innerHTML = `f(x) = <b>${escape(it.formula)}</b> on [0, 1] · exact <b>${exact(it.exact)}</b>`;
@@ -238,7 +248,7 @@ export default async function mount(root: HTMLElement) {
   new ResizeObserver(() => {
     if (Math.abs(plot.clientWidth - width) > 1) {
       width = plot.clientWidth;
-      draw();
+      if (width !== drawnAt) draw();
     }
   }).observe(plot);
   await show(id);

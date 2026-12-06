@@ -67,6 +67,12 @@ export default async function mount(root: HTMLElement) {
   // a pointer that stays on it has nothing new to draw.
   let said = -1;
   let token = 0;
+  /**
+   * The plot's width, rounded, when the chart was last drawn. The chart is a function of the
+   * structure shown and this width, so the resize observer's report of the same width (the first
+   * one comes just after the first drawing) draws nothing new and is skipped.
+   */
+  let lastWidth = 0;
 
   async function load(structure: string) {
     // A reply for a structure the reader has since moved past is dropped.
@@ -96,7 +102,9 @@ export default async function mount(root: HTMLElement) {
     if (!current || !svg.isConnected) return;
     const { s, structure } = current;
     const cand = candidates(structure);
-    W = Math.max(300, Math.round(plot.clientWidth || 960));
+    const shown = plot.clientWidth;
+    lastWidth = Math.round(shown);
+    W = Math.max(300, Math.round(shown || 960));
     const narrow = W < 620;
     L = narrow ? 30 : 56;
     R = narrow ? 22 : 86;
@@ -229,7 +237,6 @@ export default async function mount(root: HTMLElement) {
   });
 
   seg(root, "structure", (v) => void load(v));
-  let lastWidth = 0;
   new ResizeObserver(() => {
     // After a failed load the chart's container holds the message, and the chart is gone.
     if (!svg.isConnected) return;
