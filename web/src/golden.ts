@@ -34,6 +34,20 @@ async function settle(page: Page) {
   for (const id of ids) {
     await page.evaluate((x) => document.getElementById(x)!.scrollIntoView({ block: "center", behavior: "instant" }), id);
     await page.waitForSelector(`#${id}[data-ready]`, { timeout: 20_000 }).catch(() => undefined);
+    // A gallery tile goes live only once its engine has answered and its first live frame is drawn
+    // on screen, and it writes its comparison with SciPy after that, so it is waited for here: a
+    // photograph taken earlier would catch the still or the recorded chip, by chance.
+    await page
+      .waitForFunction(
+        (x) => {
+          const f = document.getElementById(x)!;
+          if (!f.querySelector(".lv-stage") || f.hasAttribute("data-failed")) return true;
+          return f.hasAttribute("data-live") && !/^\s*Recorded/.test(f.querySelector(".lv-chip")?.textContent ?? "");
+        },
+        id,
+        { timeout: 20_000 },
+      )
+      .catch(() => undefined);
   }
   await page.evaluate(() => scrollTo(0, 0));
   await page.waitForTimeout(1200);
