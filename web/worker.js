@@ -1,5 +1,5 @@
-// Runs before the static assets: one canonical host, and the engine sent with its type and its
-// own brotli encoding.
+// Runs before the static assets: one canonical host, and the engines (fsci-web.wasm, and the
+// gallery's fsci-live.wasm) sent with their type and their own brotli encoding.
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -8,7 +8,7 @@ export default {
       return Response.redirect(url.href, 308);
     }
     if (url.pathname.endsWith(".wasm")) {
-      // The build stores the engine beside a copy compressed with brotli at its highest setting.
+      // The build stores each engine beside a copy compressed with brotli at its highest setting.
       const br = /\bbr\b/.test(request.headers.get("Accept-Encoding") ?? "");
       const headers = {
         "Content-Type": "application/wasm",

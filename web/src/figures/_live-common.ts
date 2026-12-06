@@ -16,13 +16,15 @@
  * a fixed height (src/styles/00c-live.css).
  */
 import { recorded } from "../client/data";
-import { agreement, fmt, loop, range as bindRange, reduced, seg as bindSeg, toggle as bindToggle, type Loop, type Slider } from "./lib";
+import { agreement, loop, range as bindRange, reduced, seg as bindSeg, toggle as bindToggle, type Loop, type Slider } from "./lib";
 
 export { recorded, reduced, loop, type Loop, type Slider };
 
 /** The stage's coordinates: every tile draws in a box 400 wide and 300 tall, as its still does. */
 export const STAGE = { w: 400, h: 300 };
 
+/** A count with grouping commas, without the cost of toLocaleString's first call on a slow phone. */
+const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 export interface Tile {
@@ -82,11 +84,12 @@ export function tile(root: HTMLElement, crate: string): Tile {
       chip.className = "lv-chip ok";
       chip.innerHTML = `<i aria-hidden="true"></i>${all ? "Matches SciPy 1.17.1 bit for bit" : `Matches SciPy 1.17.1 to ${Math.floor(d.min)} digits`}`;
       chip.title = all
-        ? `All ${fmt(d.n)} ${what} carry SciPy 1.17.1’s exact bits, computed by ${crate} in this tab.`
-        : `All ${fmt(d.n)} ${what} agree with SciPy 1.17.1’s to at least ${Math.floor(d.min)} significant digits; the median is ${d.median >= 16 ? "every digit" : `${d.median.toFixed(1)} digits`}, and ${fmt(d.same)} carry identical bits. Computed by ${crate} in this tab.`;
+        ? `All ${group(d.n)} ${what} carry SciPy 1.17.1’s exact bits, computed by ${crate} in this tab.`
+        : `All ${group(d.n)} ${what} agree with SciPy 1.17.1’s to at least ${Math.floor(d.min)} significant digits; the median is ${d.median >= 16 ? "every digit" : `${d.median.toFixed(1)} digits`}, and ${group(d.same)} carry identical bits. Computed by ${crate} in this tab.`;
     },
     fail(error) {
       root.dataset.failed = "";
+      for (const c of controls.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button")) c.disabled = true;
       chip.className = "lv-chip";
       chip.innerHTML = `<i aria-hidden="true"></i>Recorded by SciPy 1.17.1`;
       strip.innerHTML = `<div class="lv-why"><dt>${esc(crate)}</dt><dd>${esc(error ?? "The engine did not answer.")}</dd></div>`;
@@ -232,7 +235,10 @@ export function addSeg(t: Tile, name: string, label: string, options: [value: st
 
 /* ---------- Bytes ---------- */
 /** Base64 to bytes, for 8-bit data a recording carries (an image's pixels). */
-export function bytes(b64: string) {
+export function bytes(b64: string): Uint8Array<ArrayBuffer> {
+  // The browser's own decoder where it has one: several times quicker than a loop over atob.
+  const native = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }).fromBase64;
+  if (native) return native(b64);
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);

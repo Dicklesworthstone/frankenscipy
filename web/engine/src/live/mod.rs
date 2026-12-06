@@ -106,6 +106,38 @@ pub fn b64_f64(values: impl IntoIterator<Item = f64>) -> String {
     b64(&bytes)
 }
 
+/// A base64 field of the request as bytes, at most `max` of them: the compact way for the page to
+/// send 8-bit data it already holds as base64, such as a recording's pixels, without building a
+/// JSON array of numbers on the page's thread.
+#[allow(dead_code)]
+pub fn bytes_b64(req: &Value, key: &str, max: usize) -> Result<Vec<u8>, String> {
+    let text = crate::num::s(req, key)?;
+    if text.len() > max.div_ceil(3) * 4 {
+        return Err(format!("{key} is above this page's limit of {max} bytes"));
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return Err(format!("{key} is not base64")),
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
 /// Standard base64 with padding: the transport encoding, as `atob` reads it.
 fn b64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
