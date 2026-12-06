@@ -118,6 +118,16 @@
   position: relative;
   border-top: 1px solid var(--line);
 }
+/*
+ * Each block remembers the size it last rendered at. This changes nothing on its own; client/home.ts
+ * stops rendering blocks far from the window (content-visibility: auto), and a skipped block keeps
+ * that size, so the page keeps its height.
+ */
+.sec,
+.opener,
+.libcta {
+  contain-intrinsic-size: auto none;
+}
 .opener {
   position: relative;
   overflow: clip;
