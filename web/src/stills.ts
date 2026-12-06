@@ -13,8 +13,8 @@ import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
 import { run } from "./client/wasi";
 import { census, crateList, facts, grouped } from "./data";
-import { baseline, ridge, ridgeTone, scaleFor, xAt } from "./figures/_ridges";
 import { ACTION, STATES } from "./figures/_casp-common";
+import { STARTER } from "./figures/_start-crates";
 import { viridis } from "./figures/lib";
 import { chapters } from "./home";
 import { escape, mark } from "./layout";
@@ -77,7 +77,7 @@ const sci = (v: number) => {
 
 /* ---------- Colour and projection helpers ---------- */
 const rgb = (c: string) => (c.startsWith("#") ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : c.match(/\d+/g)!.slice(0, 3).map(Number));
-const shade = (c: string, k: number) => `rgb(${rgb(c).map((v) => Math.round(v * k)).join(" ")})`;
+const shade = (c: string, k: number) => `rgb(${rgb(c).map((v) => Math.min(255, Math.round(v * k))).join(" ")})`;
 
 /**
  * An isometric drawing: x runs down and to the right, y down and to the left, z straight up. Boxes
@@ -95,6 +95,30 @@ function iso(ox: number, oy: number, s: number) {
   return { p, at, quad, box };
 }
 
+type V3 = [number, number, number];
+const sub3 = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit3 = (a: V3): V3 => {
+  const n = Math.hypot(...a);
+  return [a[0] / n, a[1] / n, a[2] / n];
+};
+/**
+ * A pinhole camera at `eye` looking at `at`, y up, with focal length `f` in pixels and the view's
+ * centre at (cx, cy): a world point's place on the card, and `k`, how many pixels a world unit
+ * spans there.
+ */
+function camera(eye: V3, at: V3, f: number, cx: number, cy: number) {
+  const fwd = unit3(sub3(at, eye));
+  const right = unit3(cross3([0, 1, 0], fwd));
+  const up = cross3(fwd, right);
+  return (p: V3) => {
+    const d = sub3(p, eye);
+    const z = dot3(d, fwd);
+    return { x: cx + (f * dot3(d, right)) / z, y: cy - (f * dot3(d, up)) / z, k: f / z };
+  };
+}
+
 /** The 1200×630 frame every picture is drawn in. */
 const frame = (body: string, defs = "") =>
   `<svg viewBox="0 0 1200 630" width="1200" height="630" xmlns="http://www.w3.org/2000/svg"><defs><filter id="glow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>${defs}</defs>${body}</svg>`;
@@ -102,44 +126,37 @@ const frame = (body: string, defs = "") =>
 /* ---------- Pictures ---------- */
 
 /**
- * The hero's twenty Bessel ridges as SciPy recorded them, running off the card, with one value
- * pinned: SciPy's and FrankenSciPy's answers for the same input, and the ulps between them.
+ * The overview's live gallery, in the order the wall shows it, far column first: each tile's still
+ * (media/live/<tile>.svg), SciPy 1.17.1's answer for the tile's opening input, drawn by
+ * tools/rec_live_<tile>.py, the picture the tile shows until its own engine answers and matches
+ * it. `call` is the SciPy routine the tile ports.
  */
-async function artHome() {
-  const rec = data("hero-jv");
-  const v = doubles(rec.values);
-  const n: number = rec.params.length;
-  const cols: number = rec.xs.length;
-  const scale = scaleFor(v);
-  const live = await engine("hero.ridges", { family: "jv", params: rec.params, xs: rec.xs });
-  const [T, K] = [318, 0.985];
-  let out = `<g transform="translate(${T} 6) scale(${K})">`;
-  for (let i = 0; i < n; i++) {
-    const { line, fill } = ridge(v, i, n, cols, scale, 2);
-    const c = viridis(ridgeTone(i, n));
-    out += `<path d="${fill}" fill="#05080c" fill-opacity=".96"/><path d="${line}" fill="none" stroke="${c}" stroke-width="2.7" style="filter:drop-shadow(0 0 7px ${c})"/>`;
-  }
-  out += "</g>";
-  // The pinned value: order 12 at its tallest point.
-  const i = 12;
-  let j = 0;
-  for (let k = 1; k < cols; k++) if (v[i * cols + k]! > v[i * cols + j]!) j = k;
-  const px = T + xAt(i, n, j, cols) * K;
-  const py = 6 + (baseline(i, n) - v[i * cols + j]! * scale) * K;
-  const sc = v[i * cols + j]!;
-  const rs = num((live.rows as unknown[][])[i]![j]);
-  const u = ulps(rs, sc);
-  const tone = viridis(ridgeTone(i, n));
-  // Seventeen significant digits name a double exactly; the digits the two answers share are lit.
-  const [a17, b17] = [sc.toPrecision(17), rs.toPrecision(17)];
-  let k = 0;
-  while (k < a17.length && a17[k] === b17[k]) k++;
-  const digits = a17.slice(0, k).replace(/^0\.0*/, "").replace(".", "").length;
-  const lit = (s: string) => `<b>${s.slice(0, k)}</b><i>${s.slice(k)}</i>`;
-  const [bx, by] = [px + 64, py - 250];
-  out += `<circle cx="${f1(px)}" cy="${f1(py)}" r="16" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="2"/><circle cx="${f1(px)}" cy="${f1(py)}" r="6.5" fill="#fff" filter="url(#glow)"/><path d="M${f1(px + 11)} ${f1(py - 11)}L${f1(bx + 24)} ${f1(by + 178)}" stroke="#fff" stroke-opacity=".6" stroke-width="1.6" fill="none"/>`;
-  out += `<foreignObject x="${f1(bx)}" y="${f1(by)}" width="390" height="190"><div xmlns="http://www.w3.org/1999/xhtml" class="pin" style="--k:${tone}"><p class="pin-call">jv(${rec.params[i]}, ${Number(rec.xs[j]).toFixed(3)})<small>one call, both sides</small></p><p><span class="py">SciPy</span>${lit(a17)}</p><p><span class="rs">Rust</span>${lit(b17)}</p><p class="pin-u">${u === 0 ? "identical bits" : `the first ${digits} digits match`}</p></div></foreignObject>`;
-  return frame(out);
+const GALLERY: [tile: string, call: string][] = [
+  ["fit", "optimize.curve_fit"],
+  ["spline", "interpolate.CubicSpline"],
+  ["dist", "stats.gamma.fit"],
+  ["chirp", "signal.spectrogram"],
+  ["lorenz", "integrate.solve_ivp"],
+  ["svd", "linalg.svd"],
+  ["space", "spatial.Voronoi"],
+  ["gamma", "special.gamma"],
+  ["heat", "sparse.linalg.cg"],
+];
+
+/**
+ * The gallery as a wall of its nine tiles, seen from the side, the nearest column largest. Only
+ * tiles that are live on the page (a still and a script) are hung.
+ */
+function artGallery() {
+  const hung = GALLERY.filter(([t]) => existsSync(join(root, "media/live", `${t}.svg`)) && existsSync(join(root, "src/figures", `overview-live-${t}.ts`)));
+  if (hung.length !== GALLERY.length) console.warn(`the gallery card hangs ${hung.length} of ${GALLERY.length} tiles: the others have no still or no script`);
+  const tiles = hung
+    .map(([t, call]) => {
+      const svg = readFileSync(join(root, "media/live", `${t}.svg`)).toString("base64");
+      return `<figure class="g-tile"><img src="data:image/svg+xml;base64,${svg}" alt=""><figcaption>${escape(call)}</figcaption></figure>`;
+    })
+    .join("");
+  return `<div class="tilt wall">${tiles}</div>`;
 }
 
 /** Every public SciPy name the census counts, as a city block each: tall where compared live. */
@@ -292,69 +309,276 @@ function artPorts() {
   return { svg: frame(out), iterates: path.length - 1 };
 }
 
-/** One solve fingerprinted twice, with 0.0 and with −0.0 in one entry: the digits that change are lit. */
-async function artSafety() {
-  const a = [
-    [4, 1, 0],
-    [1, 3, 1],
-    [0, 1, 2],
-  ];
-  const b = [1, 2, 3];
-  const zero = (await engine("safety.audit", { a, b })).fingerprint as string;
-  const neg = (await engine("safety.audit", { a: [[4, 1, "-0"], [1, 3, 1], [0, 1, 2]], b })).fingerprint as string;
-  const hex = (s: string) => s.replace(/^blake3:/, "");
-  const [p, q] = [hex(zero), hex(neg)];
-  if (p.length !== 64 || q.length !== 64) throw Error("safety.audit returned no 64-digit fingerprint");
-  let differ = 0;
-  for (let k = 0; k < 64; k++) differ += p[k] !== q[k] ? 1 : 0;
-  const grid = (s: string, other: string, label: string) =>
-    `<div class="hexg"><p class="hexl">${label}</p><div class="hex">${[...s]
-      .map((d, k) => (d !== other[k] ? `<b style="--k:${viridis(0.55 + (0.45 * ((k * 5) % 8)) / 7)}">${d}</b>` : `<i>${d}</i>`))
-      .join("")}</div></div>`;
-  return { html: `<div class="tilt safety-tilt">${grid(p, q, "A[0][2] = 0.0")}<span class="neq">≠</span>${grid(q, p, "A[0][2] = −0.0")}</div>`, differ };
+/**
+ * The inputs the engine's `safety.modes` op sends to solve_with_audit, as engine/src/safety.rs
+ * builds them (`modes`), in its order: each matrix, and for the two shape errors the cell that is
+ * missing or one too many. artSafety stops if the reply's cases are no longer these, in this order.
+ */
+const BAD: { id: string; what: string; a: (number | null)[][]; b: number; extra?: "col" }[] = [
+  { id: "nan", what: "A holds a NaN", a: [[4, 1, 0], [1, NaN, 1], [0, 1, 2]], b: 3 },
+  { id: "rect", what: "A is 10 × 11", a: Array.from({ length: 10 }, (_, i) => Array.from({ length: 11 }, (_, j) => (i === j ? 2 : 0.1))), b: 10, extra: "col" },
+  { id: "hilbert", what: "Hilbert 12 × 12", a: Array.from({ length: 12 }, (_, i) => Array.from({ length: 12 }, (_, j) => 1 / (i + j + 1))), b: 12 },
+  { id: "rhs", what: "b is one short", a: [[2, 1, 0, 0], [1, 2, 1, 0], [0, 1, 2, 1], [0, 0, 1, 2]], b: 3 },
+  { id: "ragged", what: "Ragged rows", a: [[2, 1, 0], [1, 2, null], [0, 1, 2]], b: 3 },
+];
+
+/** A matrix as the card draws it: one square per entry, tinted by size, the faulty entries lit. */
+function glyph(c: (typeof BAD)[0], px: number) {
+  const n = c.a.length;
+  const m = Math.max(...c.a.map((r) => r.length));
+  const cols = m + 1.5;
+  const cell = px / Math.max(cols, n);
+  const big = Math.max(...c.a.flat().filter((v): v is number => v !== null && Number.isFinite(v)).map(Math.abs));
+  const pad = cell * (n > 6 ? 0.08 : 0.07);
+  const sq = (x: number, y: number, fill: string, extra = "") =>
+    `<rect x="${f1(x * cell + pad)}" y="${f1(y * cell + pad)}" width="${f1(cell - 2 * pad)}" height="${f1(cell - 2 * pad)}" rx="${f1(cell * 0.14)}" fill="${fill}"${extra}/>`;
+  const miss = (x: number, y: number) => sq(x, y, "rgb(255 107 129 / .12)", ` stroke="#ff6b81" stroke-width="${f1(Math.max(1.4, cell * 0.05))}" stroke-dasharray="${f1(cell * 0.14)} ${f1(cell * 0.1)}"`);
+  let out = "";
+  c.a.forEach((row, i) => {
+    for (let j = 0; j < m; j++) {
+      const v = row[j];
+      if (v === undefined || v === null) out += miss(j, i);
+      else if (Number.isNaN(v)) out += sq(j, i, "rgb(255 107 129 / .3)", ` stroke="#ff6b81" stroke-width="${f1(Math.max(1.6, cell * 0.05))}"`);
+      else out += sq(j, i, v === 0 ? "#141c27" : viridis(Math.max(0.06, 1 + Math.log10(Math.abs(v) / big) / 1.45)), c.extra === "col" && j === m - 1 ? ` stroke="#ff6b81" stroke-width="${f1(Math.max(1.4, cell * 0.1))}"` : "");
+      if (n <= 4 && v !== undefined) {
+        const t = v === null ? "" : Number.isNaN(v) ? "NaN" : String(v);
+        if (t) out += `<text x="${f1((j + 0.5) * cell)}" y="${f1((i + 0.5) * cell + cell * 0.13)}" text-anchor="middle" class="gv${Number.isNaN(v) ? " nan" : ""}" style="font-size:${f1(cell * (t.length > 2 ? 0.3 : 0.38))}px">${t}</text>`;
+      }
+    }
+  });
+  // b, the right-hand side, a column apart; past its length, the entries A's rows expect are missing.
+  for (let i = 0; i < n; i++) out += i < c.b ? sq(m + 0.5, i, "#3b6fb6") : miss(m + 0.5, i);
+  return `<svg viewBox="0 0 ${f1(cols * cell)} ${f1(n * cell)}" width="${f1(cols * cell)}" height="${f1(n * cell)}">${out}</svg>`;
 }
 
-/** The measured wins in perspective: each workload's speedup over SciPy, on a log scale from 1×. */
+/**
+ * Bad input, refused: the five inputs the chapter's modes figure sends, each solved by the engine
+ * with solve_with_audit in Hardened mode, as cards cascading back from the nearest, each stamped
+ * with the typed error it got and the fail-closed reason its audit ledger recorded.
+ */
+async function artSafety() {
+  const reply = await engine("safety.modes", { check_finite: true });
+  const cases = reply.cases as { id: string; hardened: { ok: boolean; error?: string; fail_closed: string[] } }[];
+  if (cases.map((c) => c.id).join() !== BAD.map((c) => c.id).join()) throw Error(`safety.modes now sends ${cases.map((c) => c.id).join(", ")}: update BAD in stills.ts`);
+  const cards = BAD.map((c, k) => {
+    const h = cases[k]!.hardened;
+    if (h.ok || !h.error || !h.fail_closed.length) throw Error(`safety.modes: Hardened mode no longer refuses ${c.id} with a logged fail-closed event; the card shows only those`);
+    const front = k === 0;
+    return `<div class="ec${front ? " ec-front" : ""}" style="--i:${k}">${glyph(c, front ? 144 : 64)}<div class="ec-out">${front ? `<p class="ec-in">${escape(c.what)}</p>` : ""}<p class="ec-err">Err(<b>${escape(h.error)}</b>)</p><p class="ec-ev">fail_closed · ${escape(h.fail_closed.join(", "))}</p></div></div>`;
+  });
+  return `<div class="tilt errs">${cards.reverse().join("")}</div>`;
+}
+
+/**
+ * The measured wins as light trails on a track seen in perspective: one lane per workload, the
+ * fastest nearest, each trail running from SciPy's time (1×, the start line) out to its speedup,
+ * on a log scale ruled at every whole multiple and marked at 10× and 100×.
+ */
 async function artSpeed() {
   const { rows, factor } = await import("./figures/_speed-board");
   const wins = rows.filter((r) => r.ratio >= 1).sort((a, b) => b.ratio - a.ratio);
-  const W = 640;
-  const H = 360;
-  const L = 170;
-  const hi = Math.log10(Math.max(...wins.map((r) => r.ratio)));
-  const x = (r: number) => L + (Math.log10(r) / hi) * (W - L - 64);
-  const h = H / wins.length;
-  let out = `<line x1="${L}" y1="-8" x2="${L}" y2="${H + 8}" stroke="#fff" stroke-opacity=".6" stroke-width="2" stroke-dasharray="4 5"/><text x="${L}" y="-18" text-anchor="middle" class="axis">SciPy’s time = 1×</text>`;
-  wins.forEach((r, i) => {
-    const y = i * h;
-    const c = viridis(0.45 + 0.55 * Math.min(1, Math.log10(r.ratio) / 2.1));
-    out += `<rect x="${L}" y="${f1(y + h * 0.14)}" width="${f1(Math.max(3, x(r.ratio) - L))}" height="${f1(h * 0.72)}" rx="${f1(h * 0.18)}" fill="${c}"/>`;
-    out += `<text x="${L - 12}" y="${f1(y + h / 2 + 5)}" text-anchor="end" class="fn">${escape(r.short)}</text><text x="${f1(x(r.ratio) + 8)}" y="${f1(y + h / 2 + 6)}" class="val" fill="${c}">${factor(r.ratio)}</text>`;
-  });
-  const svg = `<svg viewBox="0 -40 ${W} ${H + 60}" width="${W}" height="${H + 60}" xmlns="http://www.w3.org/2000/svg">${out}</svg>`;
-  return `<div class="tilt speed-tilt">${svg}</div>`;
+  const n = wins.length;
+  const best = wins[0]!.ratio;
+  // World units: x runs down the track, 1× at 0 and the best at LEN; lane k sits at z = k.
+  const LEN = 12;
+  const X = (r: number) => (Math.log10(r) / Math.log10(best)) * LEN;
+  const cam = camera([LEN * 0.72, 13.2, -11.5], [LEN * 0.5, 0, n * 0.46], 712, 724, 290);
+  const P = (x: number, z: number, y = 0) => cam([x, y, z]);
+  const pt = (q: { x: number; y: number }) => `${f1(q.x)} ${f1(q.y)}`;
+  const line = (a: { x: number; y: number }, b: { x: number; y: number }, attrs: string) => `<path d="M${pt(a)}L${pt(b)}" ${attrs}/>`;
+  const [z0, z1] = [-0.6, n - 0.4];
+  let floor = "";
+  let defs = "";
+  let trails = "";
+  let marks = "";
+  // The track: lane edges, then the scale across it, every whole multiple up to the best.
+  for (let k = 0; k <= n; k++) floor += line(P(-1.4, k - 0.5), P(LEN + 1.4, k - 0.5), `stroke="#bed2e6" stroke-opacity="${k === 0 || k === n ? 0.22 : 0.08}" stroke-width="1.2"`);
+  for (const d of [1, 10, 100])
+    for (let m = 2; m <= 10 && d * m <= best; m++) {
+      const major = m === 10;
+      floor += line(P(X(d * m), z0), P(X(d * m), z1), `stroke="#bed2e6" stroke-opacity="${major ? 0.38 : 0.1}" stroke-width="${major ? 1.8 : 1.1}"`);
+      if (major) {
+        const q = P(X(d * m), z0 - 0.55);
+        marks += `<text x="${f1(q.x)}" y="${f1(q.y)}" text-anchor="middle" class="tick" style="font-size:${f1(Math.min(22, 0.5 * q.k))}px">${d * m}×</text>`;
+      }
+    }
+  // SciPy's time: the start line, lit.
+  floor += line(P(0, z0), P(0, z1), `stroke="#fff" stroke-width="3.2" stroke-linecap="round" filter="url(#glow)"`);
+  const s = P(0, z1 + 0.35);
+  marks += `<text x="${f1(s.x - 10)}" y="${f1(s.y)}" text-anchor="end" class="tick" style="fill:#fff">SciPy = 1×</text>`;
+  // The trails, back to front so the nearer cover the farther.
+  for (let i = n - 1; i >= 0; i--) {
+    const r = wins[i]!;
+    const c = viridis(0.42 + 0.58 * Math.min(1, Math.log10(r.ratio) / Math.log10(best)));
+    const x = X(r.ratio);
+    const [a, b] = [P(0, i), P(x, i)];
+    const w = 0.3;
+    defs += `<linearGradient id="tr${i}" gradientUnits="userSpaceOnUse" x1="${f1(a.x)}" y1="${f1(a.y)}" x2="${f1(b.x)}" y2="${f1(b.y)}"><stop offset="0" stop-color="${c}" stop-opacity="0"/><stop offset=".55" stop-color="${c}" stop-opacity=".35"/><stop offset="1" stop-color="${c}" stop-opacity=".95"/></linearGradient>`;
+    trails += `<path d="M${pt(P(0, i - w))}L${pt(P(x, i - w))}L${pt(P(x + 0.02, i))}L${pt(P(x, i + w))}L${pt(P(0, i + w))}Z" fill="url(#tr${i})"/>`;
+    trails += line(P(x * 0.25, i), b, `stroke="url(#tr${i})" stroke-width="${f1(Math.max(1.6, 0.07 * b.k))}" stroke-linecap="round" filter="url(#glow)"`);
+    trails += `<circle cx="${f1(b.x)}" cy="${f1(b.y)}" r="${f1(0.5 * b.k)}" fill="${c}" opacity=".5" filter="url(#bloom)"/><circle cx="${f1(b.x)}" cy="${f1(b.y)}" r="${f1(Math.max(2.4, 0.11 * b.k))}" fill="#fff"/>`;
+    // Labels grow with the win, so the board reads from its best.
+    const t = Math.log10(r.ratio) / Math.log10(best);
+    const fs = 17 + 15 * t;
+    const ns = 12.5 + 3.5 * t;
+    const lx = b.x + 0.36 * b.k;
+    marks += `<text x="${f1(lx)}" y="${f1(b.y + fs * 0.36)}" class="val" style="font-size:${f1(fs)}px" fill="${c}">${factor(r.ratio)}<tspan class="nm" style="font-size:${f1(ns)}px" dx="${f1(0.4 * ns)}">${escape(r.short)}</tspan></text>`;
+  }
+  return frame(floor + trails + marks, `<filter id="bloom" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="9"/></filter>${defs}`);
 }
 
-/** The crates as blocks, tall and bright by their lines of source, each named. */
-function artStart() {
-  const list = crateList.filter((c) => c.name !== "fsci-conformance").sort((a, b) => b.lines - a.lines);
-  const COLS = 6;
-  const GAP = 2.7;
-  const { box, at, quad, p } = iso(850, 214, 20);
-  const max = Math.log10(list[0]!.lines);
-  const min = Math.log10(Math.min(...list.map((c) => c.lines)));
-  const tiles = list.map((c, k) => ({ c, x: (k % COLS) * GAP, y: Math.floor(k / COLS) * GAP, t: (Math.log10(c.lines) - min) / (max - min) }));
-  const rowsN = Math.ceil(list.length / COLS);
-  let out = quad(p(-0.6, -0.6, 0), p(COLS * GAP - 0.5, -0.6, 0), p(COLS * GAP - 0.5, rowsN * GAP - 0.5, 0), p(-0.6, rowsN * GAP - 0.5, 0), "rgb(18 26 36 / .8)", ' stroke="rgb(190 210 230 / .16)"');
-  // Each block is labelled on its own top, so a label is drawn with its block and the blocks in front cover both.
-  for (const t of [...tiles].sort((a, b) => a.x + a.y - (b.x + b.y) || a.x - b.x)) {
-    const h = 0.7 + 4.2 * t.t;
-    const colour = viridis(0.25 + 0.75 * t.t);
-    out += box(t.x, t.y, 1.6, 1.6, h, colour);
-    const [lx, ly] = at(t.x + 0.8, t.y + 0.8, h);
-    out += `<text x="${f1(lx)}" y="${f1(ly + 5)}" text-anchor="middle" class="crate">${escape(t.c.name.replace("fsci-", ""))}</text>`;
+/** A squarified treemap (Bruls, Huizing and van Wijk) of `values` in a W by D rectangle, largest first. */
+function squarify(values: number[], W: number, D: number) {
+  const total = values.reduce((a, b) => a + b, 0);
+  const items = values.map((v, i) => ({ i, a: (v / total) * W * D })).sort((p, q) => q.a - p.a);
+  const out: { i: number; x: number; y: number; w: number; d: number }[] = [];
+  let [x, y, w, d] = [0, 0, W, D];
+  const worst = (row: number[], side: number) => {
+    const s = row.reduce((a, b) => a + b, 0);
+    return Math.max(...row.map((a) => Math.max((side * side * a) / (s * s), (s * s) / (side * side * a))));
+  };
+  let k = 0;
+  while (k < items.length) {
+    const side = Math.min(w, d);
+    const row = [items[k]!];
+    while (k + row.length < items.length && worst([...row, items[k + row.length]!].map((r) => r.a), side) <= worst(row.map((r) => r.a), side)) row.push(items[k + row.length]!);
+    const s = row.reduce((a, r) => a + r.a, 0);
+    const thick = s / side;
+    let at = 0;
+    for (const r of row) {
+      const len = r.a / thick;
+      out.push(w >= d ? { i: r.i, x, y: y + at, w: thick, d: len } : { i: r.i, x: x + at, y, w: len, d: thick });
+      at += len;
+    }
+    if (w >= d) [x, w] = [x + thick, w - thick];
+    else [y, d] = [y + thick, d - thick];
+    k += row.length;
   }
-  return frame(out);
+  return out;
+}
+
+/**
+ * The library crates as a pile of crates in isometric view, each crate's footprint in proportion
+ * to its lines of source (a squarified treemap) and its height half its footprint's shorter side,
+ * so a larger crate is a larger box. The two crates the chapter's `cargo add` names are lifted out
+ * of the pile and lit; their places in it are drawn empty.
+ */
+function artStart() {
+  const list = crateList.filter((c) => c.name !== "fsci-conformance");
+  const [W, D] = [11.4, 8.2];
+  const rects = squarify(
+    list.map((c) => c.lines),
+    W,
+    D,
+  );
+  const S = 29;
+  const { p, at, quad } = iso(792, 184, S);
+  const max = Math.log10(Math.max(...list.map((c) => c.lines)));
+  const min = Math.log10(Math.min(...list.map((c) => c.lines)));
+  const GAP = 0.09;
+  const crates = rects.map((r) => {
+    const c = list[r.i]!;
+    const lift = STARTER.includes(c.name) ? 1.5 : 0;
+    const [x, y, w, d] = [r.x + GAP, r.y + GAP, r.w - 2 * GAP, r.d - 2 * GAP];
+    return { c, x, y, w, d, h: Math.min(w, d) / 2, lift, t: (Math.log10(c.lines) - min) / (max - min) };
+  });
+  // Painter's order: a crate wholly behind another along x or y, where the two overlap along the
+  // other axis, is drawn first. The lifted crates float above the pile and are drawn last.
+  const behind = (a: (typeof crates)[0], b: (typeof crates)[0]) =>
+    (a.x + a.w <= b.x + 1e-6 && a.y < b.y + b.d) || (a.y + a.d <= b.y + 1e-6 && a.x < b.x + b.w);
+  const order: typeof crates = [];
+  const left = crates.filter((c) => !c.lift);
+  while (left.length) {
+    const i = left.findIndex((a) => !left.some((b) => b !== a && behind(b, a)));
+    order.push(...left.splice(i < 0 ? 0 : i, 1));
+  }
+  order.push(...crates.filter((c) => c.lift).sort((a, b) => a.x + a.y - (b.x + b.y)));
+  const crate = (k: (typeof crates)[0]) => {
+    const { x, y, w, d, h } = k;
+    const z = k.lift;
+    const colour = viridis(0.22 + 0.78 * k.t);
+    const P = (a: number, b: number, c: number) => p(a, b, c + z);
+    const edge = ` stroke="${shade(colour, 1.25)}" stroke-opacity=".55" stroke-width="1"`;
+    let s = "";
+    // The two faces toward the viewer, each with two slats, then the lid with its rim.
+    s += quad(P(x + w, y, 0), P(x + w, y + d, 0), P(x + w, y + d, h), P(x + w, y, h), shade(colour, 0.58), edge);
+    s += quad(P(x, y + d, 0), P(x + w, y + d, 0), P(x + w, y + d, h), P(x, y + d, h), shade(colour, 0.38), edge);
+    for (const f of [1 / 3, 2 / 3]) {
+      s += `<path d="M${P(x + w, y + 0.04, h * f)}L${P(x + w, y + d - 0.04, h * f)}M${P(x + 0.04, y + d, h * f)}L${P(x + w - 0.04, y + d, h * f)}" stroke="#05080c" stroke-opacity=".35" stroke-width="1.6"/>`;
+    }
+    s += quad(P(x, y, h), P(x + w, y, h), P(x + w, y + d, h), P(x, y + d, h), colour, edge);
+    const i = Math.min(0.16, Math.min(w, d) * 0.1);
+    s += quad(P(x + i, y + i, h), P(x + w - i, y + i, h), P(x + w - i, y + d - i, h), P(x + i, y + d - i, h), shade(colour, 0.86));
+    if (z) s += quad(P(x, y, h), P(x + w, y, h), P(x + w, y + d, h), P(x, y + d, h), "none", ` stroke="#fff" stroke-width="2.2" filter="url(#glow)"`);
+    return s;
+  };
+  // Names: on the lid, as large as fits across it, at the first spot clear of the lifted crates and
+  // of the names already set; else beside the pile's front edge with a leader to the lid. Drawn
+  // after every crate, so none is covered.
+  type Box = [number, number, number, number];
+  const hit = (a: Box, b: Box) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+  /** A lifted crate's outline on the card: the hexagon its box projects to. */
+  const outline = (k: (typeof crates)[0]) => {
+    const [t, b] = [k.lift + k.h, k.lift];
+    return [at(k.x, k.y, t), at(k.x + k.w, k.y, t), at(k.x + k.w, k.y, b), at(k.x + k.w, k.y + k.d, b), at(k.x, k.y + k.d, b), at(k.x, k.y + k.d, t)];
+  };
+  const inside = (hex: [number, number][], [px, py]: [number, number]) =>
+    hex.every(([ax, ay], i) => {
+      const [bx, by] = hex[(i + 1) % hex.length]!;
+      return (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0;
+    });
+  const covers = (hex: [number, number][], b: Box) =>
+    ([[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]], [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]] as [number, number][]).some((q) => inside(hex, q));
+  const taken: Box[] = [];
+  const spots = [[0.5, 0.5], [0.7, 0.5], [0.5, 0.7], [0.7, 0.3], [0.3, 0.7], [0.7, 0.7], [0.3, 0.5], [0.5, 0.3]];
+  const named = [...crates]
+    .sort((a, b) => b.lift - a.lift || b.w * b.d - a.w * a.d)
+    .map((k) => {
+      const name = k.c.name.replace("fsci-", "");
+      const room = (k.w + k.d) * Math.cos(Math.PI / 6) * S * 0.82;
+      const size = Math.max(14, Math.min(24, 9 * Math.sqrt(k.w * k.d), room / (name.length * 0.6)));
+      const block = k.lift ? [] : crates.filter((o) => o.lift).map(outline);
+      for (const fs of [size, Math.max(14, size * 0.8), 14])
+        for (const [u, v] of spots) {
+          const [lx, ly] = at(k.x + k.w * u!, k.y + k.d * v!, k.h + k.lift);
+          const tw = name.length * fs * 0.6;
+          const box: Box = [lx - tw / 2 - 3, ly - fs * 0.45, lx + tw / 2 + 3, ly + fs * 0.45];
+          if (tw <= room + 0.5 && !block.some((h) => covers(h, box)) && !taken.some((b) => hit(b, box))) {
+            taken.push(box);
+            return { k, name, size: fs, lx, ly, fits: true };
+          }
+        }
+      const [lx, ly] = at(k.x + k.w / 2, k.y + k.d / 2, k.h + k.lift);
+      return { k, name, size, lx, ly, fits: false };
+    });
+  let names = "";
+  for (const n of named.filter((n) => n.fits))
+    names += `<text x="${f1(n.lx)}" y="${f1(n.ly + n.size * 0.35)}" text-anchor="middle" class="crate" style="font-size:${f1(n.size)}px">${escape(n.name)}</text>`;
+  const [fx, fy] = at(W, D, 0);
+  const [rx, ry] = at(W, 0, 0);
+  const slope = (ry - fy) / (rx - fx);
+  named
+    .filter((n) => !n.fits)
+    .sort((a, b) => b.ly - a.ly)
+    .forEach((n, i) => {
+      const ty = fy + 2 - i * 19;
+      const tx = fx + 34 + (ty - fy) / slope;
+      names += `<path d="M${f1(n.lx)} ${f1(n.ly)}L${f1(tx - 6)} ${f1(ty - 5)}" stroke="#fff" stroke-opacity=".45" stroke-width="1.2"/><circle cx="${f1(n.lx)}" cy="${f1(n.ly)}" r="2.6" fill="#fff"/><text x="${f1(tx)}" y="${f1(ty)}" class="crate" style="font-size:15px">${escape(n.name)}</text>`;
+    });
+  // The floor under the pile, then each lifted crate's empty place: its outline, lit, and a beam up to it.
+  let out = quad(p(-0.35, -0.35, 0), p(W + 0.35, -0.35, 0), p(W + 0.35, D + 0.35, 0), p(-0.35, D + 0.35, 0), "rgb(18 26 36 / .85)", ' stroke="rgb(190 210 230 / .16)"');
+  const lifted = crates.filter((c) => c.lift);
+  for (const k of lifted) out += quad(p(k.x, k.y, 0), p(k.x + k.w, k.y, 0), p(k.x + k.w, k.y + k.d, 0), p(k.x, k.y + k.d, 0), "rgb(253 231 37 / .1)", ' stroke="#fde725" stroke-opacity=".7" stroke-width="1.6" stroke-dasharray="5 4"');
+  for (const k of order) {
+    if (k.lift) {
+      const c = viridis(0.22 + 0.78 * k.t);
+      out += quad(p(k.x, k.y + k.d, 0), p(k.x + k.w, k.y + k.d, 0), p(k.x + k.w, k.y + k.d, k.lift), p(k.x, k.y + k.d, k.lift), "url(#beam)");
+      out += quad(p(k.x + k.w, k.y, 0), p(k.x + k.w, k.y + k.d, 0), p(k.x + k.w, k.y + k.d, k.lift), p(k.x + k.w, k.y, k.lift), "url(#beam)");
+      out += `<ellipse cx="${f1(at(k.x + k.w / 2, k.y + k.d / 2, k.lift + k.h)[0])}" cy="${f1(at(k.x + k.w / 2, k.y + k.d / 2, k.lift + k.h)[1])}" rx="${f1(S * (k.w + k.d) * 0.62)}" ry="${f1(S * (k.w + k.d) * 0.36)}" fill="${c}" opacity=".22" filter="url(#bloom)"/>`;
+    }
+    out += crate(k);
+  }
+  return frame(out + names, `<filter id="bloom" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="22"/></filter><linearGradient id="beam" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#fde725" stop-opacity=".22"/><stop offset="1" stop-color="#fde725" stop-opacity="0"/></linearGradient>`);
 }
 
 /* ---------- The card ---------- */
@@ -362,6 +586,8 @@ interface Card {
   id: string;
   kicker: string;
   headline: string;
+  /** One plain line under the headline, where the card needs to say what the project is. */
+  sub?: string;
   /** Short facts along the foot, each a number and what it counts. */
   pills: [string, string][];
   /** One line of live data at the foot's right, as HTML. */
@@ -401,34 +627,41 @@ body{width:1200px;height:${height}px;overflow:hidden;background:#05080c;color:#e
 .brand{position:absolute;left:64px;top:52px;display:flex;align-items:center;gap:14px;font-weight:800;font-size:30px;letter-spacing:-.025em;color:#fff}
 .brand svg{width:52px;height:42px;overflow:visible}.brand .br{fill:none;stroke:#fff;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}.brand .wv{fill:none;stroke-width:2.3;stroke-linecap:round;stroke-linejoin:round}
 .url{position:absolute;top:52px;right:56px;padding:12px 18px;border:1px solid rgb(190 210 230/.22);border-radius:12px;background:rgb(5 8 12/.72);font:500 20px/1 Mono,monospace;color:#dfe6ee;letter-spacing:.01em}
-.kick{position:absolute;left:64px;top:140px;display:flex;align-items:center;gap:14px;font:600 18px/1 Mono,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--k)}
+.kick{position:absolute;left:64px;top:${height === 630 ? 140 : 128}px;display:flex;align-items:center;gap:14px;font:600 18px/1 Mono,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--k)}
 .kick::before{content:"";width:12px;height:12px;border-radius:50%;background:var(--k);box-shadow:0 0 0 5px color-mix(in srgb,var(--k) 22%,transparent),0 0 18px var(--k)}
-h1{position:absolute;left:62px;top:184px;width:${c.width ?? 660}px;font-weight:800;font-size:${size}px;line-height:.97;letter-spacing:-.052em;color:#fff;text-wrap:balance;text-shadow:0 4px 40px rgb(0 0 0/.7)}
+.head{position:absolute;left:62px;top:${height === 630 ? 184 : 172}px;width:${c.width ?? 660}px}
+h1{font-weight:800;font-size:${size}px;line-height:.97;letter-spacing:-.052em;color:#fff;text-wrap:balance;text-shadow:0 4px 40px rgb(0 0 0/.7)}
 h1 em{font-style:normal;${c.gradient ? "background:linear-gradient(96deg,#6f9ce8,#2fc6b0 36%,#8fdc52 70%,#fde725);-webkit-background-clip:text;color:transparent" : "color:var(--k)"}}
+.sub{margin:22px 0 0 2px;font-weight:500;font-size:26px;line-height:1.3;letter-spacing:-.012em;color:#c9d2de;text-wrap:balance;text-shadow:0 2px 20px rgb(0 0 0/.8)}
+.sub b{font-weight:650;color:#fff}
 .foot{position:absolute;left:64px;right:56px;bottom:${height === 630 ? 50 : 40}px;display:flex;gap:12px;align-items:center}
-.pill{padding:14px 18px;border:1px solid color-mix(in srgb,var(--k) 38%,transparent);border-radius:12px;background:rgb(5 8 12/.8);font:500 19px/1 Mono,monospace;color:#c3ccd8;white-space:nowrap}
+.pill{padding:14px 18px;border:1px solid color-mix(in srgb,var(--k) 38%,transparent);border-radius:12px;background:rgb(5 8 12/.8);font:500 21px/1 Mono,monospace;color:#c3ccd8;white-space:nowrap}
 .pill b{color:color-mix(in srgb,var(--k) 55%,#fff);font-weight:600}
-.read{margin-left:auto;padding:14px 18px;border:1px solid rgb(190 210 230/.24);border-radius:12px;background:rgb(5 8 12/.86);font:500 19px/1 Mono,monospace;color:#dfe6ee;white-space:nowrap}
+.read{margin-left:auto;padding:14px 18px;border:1px solid rgb(190 210 230/.24);border-radius:12px;background:rgb(5 8 12/.86);font:500 21px/1 Mono,monospace;color:#dfe6ee;white-space:nowrap}
 .read .ok{color:#5fd38d}.read .no{color:#ff6b81}.read .dim{color:#7a8799}.read .sq{display:inline-block;width:12px;height:12px;border-radius:3px;margin:0 7px 0 2px;vertical-align:-1px}
 .bar{position:absolute;left:0;right:0;bottom:0;height:8px;background:linear-gradient(90deg,#46327e,#365c8d 18%,#277f8e 36%,#1fa187 54%,#4ac16d 72%,#a0da39 88%,#fde725)}
 .lab{font:600 17px Mono,monospace;fill:#fff;paint-order:stroke;stroke:#05080c;stroke-width:5px}
 .crate{font:600 16px Mono,monospace;fill:#fff;paint-order:stroke;stroke:#05080c;stroke-width:5px}
-.fn{font:500 15px Mono,monospace;fill:#94a1b2}.axis{font:500 14px Mono,monospace;fill:#c3ccd8}.val{font:700 17px Mono,monospace}
-.pin{padding:16px 18px;border:1px solid color-mix(in srgb,var(--k) 60%,transparent);border-radius:14px;background:rgb(8 13 19/.9);box-shadow:0 0 40px color-mix(in srgb,var(--k) 25%,transparent);font:500 17px/1.25 Mono,monospace;color:#c3ccd8}
-.pin p{display:flex;gap:12px;align-items:baseline}.pin p+p{margin-top:8px}
-.pin .pin-call{color:#fff;font-weight:600;font-size:19px;margin-bottom:12px}
-.pin span{width:52px;font-size:14px;letter-spacing:.06em;text-transform:uppercase}.pin .py{color:#6f9ce8}.pin .rs{color:#f0a35e}
-.pin b{color:#fff;font-weight:500}.pin i{font-style:normal;color:#5b6676}.pin small{margin-left:auto;font-size:13px;color:#7a8799;font-weight:500}.pin .pin-u{margin-top:12px;color:#fde725;font-weight:700}
+.fn{font:500 15px Mono,monospace;fill:#94a1b2}.axis{font:500 14px Mono,monospace;fill:#c3ccd8}
+.val{font:700 17px Mono,monospace;paint-order:stroke;stroke:#05080c;stroke-width:5px;stroke-linejoin:round}.val .nm{font-weight:500;fill:#c3ccd8}
+.tick{font:600 18px Mono,monospace;fill:#94a1b2;paint-order:stroke;stroke:#05080c;stroke-width:5px;stroke-linejoin:round}
 .tilt{position:absolute;transform-style:preserve-3d}
+.wall{right:10px;top:14px;display:grid;grid-template-rows:repeat(3,192px);grid-auto-columns:256px;grid-auto-flow:column;gap:14px;transform:perspective(1400px) rotateY(-27deg) rotateX(3deg);transform-origin:100% 50%}
+.g-tile{position:relative;margin:0;border-radius:16px;overflow:hidden;background:#0a1017;border:1px solid rgb(190 210 230/.2);box-shadow:0 24px 60px rgb(0 0 0/.55),inset 0 1px 0 rgb(255 255 255/.06)}
+.g-tile img{position:absolute;inset:0;width:100%;height:100%;display:block}
+.g-tile figcaption{position:absolute;left:10px;bottom:9px;padding:6px 10px;border-radius:8px;border:1px solid rgb(190 210 230/.18);background:rgb(5 8 12/.84);font:600 14px/1 Mono,monospace;color:#e9eef5;letter-spacing:.01em}
 .proof-tilt{right:-34px;top:44px;transform:perspective(1500px) rotateY(-26deg) rotateX(5deg);transform-origin:100% 50%;filter:drop-shadow(0 0 26px rgb(253 231 37/.22))}
 .speed-tilt{right:40px;top:112px;transform:perspective(1500px) rotateY(-18deg) rotateX(3deg);transform-origin:100% 50%}
-.safety-tilt{right:28px;top:120px;display:flex;align-items:center;gap:26px;transform:perspective(1400px) rotateY(-20deg) rotateX(8deg);transform-origin:100% 50%}
-.hexg{padding:20px 22px 22px;border:1px solid rgb(190 210 230/.2);border-radius:18px;background:rgb(8 13 19/.82)}
-.hexl{font:600 16px Mono,monospace;color:#94a1b2;margin-bottom:12px}
-.hex{display:grid;grid-template-columns:repeat(8,26px);row-gap:2px;font:700 33px/1.32 Mono,monospace;text-align:center}
-.hex i{font-style:normal;color:#2c3542}.hex b{color:var(--k);text-shadow:0 0 14px var(--k)}
-.neq{font:800 56px Inter;color:#fff;text-shadow:0 0 24px #fff}
-${bare ? ".grid,.orb,.scrim,.brand,.url,.kick,h1,.foot,.bar{display:none}" : ""}
+.errs{right:34px;top:84px;display:flex;flex-direction:column;align-items:flex-start;gap:6px;transform:perspective(1500px) rotateY(-21deg) rotateX(4deg);transform-origin:100% 50%}
+.ec{display:flex;align-items:center;gap:16px;margin-left:calc((4 - var(--i)) * 52px);padding:7px 20px 7px 11px;border:1px solid rgb(190 210 230/.2);border-radius:16px;background:rgb(8 13 19/.92);box-shadow:0 22px 50px rgb(0 0 0/.55);font-family:Mono,monospace;white-space:nowrap}
+.ec svg{display:block;flex:none}
+.ec-in{font-size:13.5px;font-weight:500;color:#94a1b2}
+.ec-err{font-size:22px;font-weight:600;color:#c3ccd8}.ec-err b{font-weight:700;color:var(--k)}
+.ec-ev{margin-top:4px;font-size:14px;color:#7a8799}
+.ec-front{gap:24px;padding:16px 26px 16px 18px;border-color:color-mix(in srgb,var(--k) 60%,transparent);box-shadow:0 30px 80px rgb(0 0 0/.65),0 0 70px color-mix(in srgb,var(--k) 22%,transparent)}
+.ec-front .ec-in{font-size:16px;color:#c3ccd8}.ec-front .ec-err{margin-top:8px;font-size:30px}.ec-front .ec-err b{text-shadow:0 0 18px color-mix(in srgb,var(--k) 60%,transparent)}.ec-front .ec-ev{margin-top:8px;font-size:15px}
+.gv{font-family:Mono,monospace;font-weight:700;fill:#fff;paint-order:stroke;stroke:#05080c;stroke-width:3px;stroke-linejoin:round}.gv.nan{fill:#ffd6dc}
+${bare ? ".grid,.orb,.scrim,.brand,.url,.kick,.head,.foot,.bar{display:none}" : ""}
 .cert-tilt{right:40px;top:112px;transform:perspective(1600px) rotateY(-15deg) rotateX(5deg);transform-origin:100% 50%}
 .cert{width:620px;padding:22px 26px 20px;border:1px solid color-mix(in srgb,var(--k) 45%,rgb(190 210 230/.2));border-radius:20px;background:rgb(8 13 19/.92);box-shadow:0 30px 80px rgb(0 0 0/.55),0 0 60px color-mix(in srgb,var(--k) 16%,transparent);font-family:Mono,monospace}
 .cert-head{display:flex;align-items:baseline;justify-content:space-between;padding-bottom:14px;border-bottom:1px solid rgb(190 210 230/.14);font-size:21px;font-weight:600;color:#fff}.cert-head em{font-style:normal;font-size:15px;color:#94a1b2;font-weight:500}
@@ -448,7 +681,7 @@ ${bare ? ".grid,.orb,.scrim,.brand,.url,.kick,h1,.foot,.bar{display:none}" : ""}
 </style></head><body><div class="grid"></div><div class="orb o1"></div><div class="orb o2"></div>
 <div class="art">${c.art}</div><div class="scrim"></div>
 <div class="brand">${mark()}FrankenSciPy</div><p class="url">${escape(c.url)}</p>
-<p class="kick">${escape(c.kicker)}</p><h1>${headline}</h1>
+<p class="kick">${escape(c.kicker)}</p><div class="head"><h1>${headline}</h1>${c.sub ? `<p class="sub">${c.sub}</p>` : ""}</div>
 <div class="foot">${c.pills.map(([v, l]) => `<p class="pill"><b>${escape(v)}</b> ${escape(l)}</p>`).join("")}${c.readout ? `<p class="read">${c.readout}</p>` : ""}</div>
 <div class="bar"></div></body></html>`;
 }
@@ -476,7 +709,7 @@ export async function cards(): Promise<Card[]> {
     if (!f) throw Error(`chapter ${id} has no fact ${i}`);
     return f[0];
   };
-  const home = await artHome();
+  const gallery = artGallery();
   const proof = await artProof();
   const casp = await artCasp();
   const ports = artPorts();
@@ -490,14 +723,14 @@ export async function cards(): Promise<Card[]> {
       id: "home",
       kicker: "SciPy, rebuilt in Rust",
       headline: "SciPy’s math, *without the Python*.",
+      sub: "Safe Rust. Checked against SciPy. Runs anywhere, <b>even in a browser tab</b>.",
       pills: [
-        [grouped(t.real), `of ${grouped(t.applicable)} names`],
+        [grouped(t.real), `of ${grouped(t.applicable)} SciPy names`],
         [grouped(t.compared), "checked live"],
         ["0", "lines of unsafe"],
-        [grouped(facts.tests), "tests"],
       ],
       colour: "#2fc6b0",
-      art: home,
+      art: gallery,
       url: "frankenscipy.com",
       gradient: true,
       width: 560,
@@ -532,7 +765,10 @@ export async function cards(): Promise<Card[]> {
     },
     base("ports", ports.svg, [[fact("ports", 3), "classic SciPy codes ported"]], `Nelder–Mead <span class="dim">·</span> ${ports.iterates} iterates <span class="dim">·</span> <span class="ok">SciPy’s exact bits</span>`),
     {
-      ...base("safety", safety.html, [[fact("safety", 0), "crates forbid unsafe"]], `0.0 vs −0.0 <span class="dim">·</span> <span class="ok">${safety.differ} of 64</span> digits change`, "Every call, *fingerprinted*."),
+      ...base("safety", safety, [
+        [fact("safety", 0), "crates forbid unsafe"],
+        [fact("safety", 2), "audited APIs"],
+      ]),
       width: 500,
     },
     {
@@ -543,7 +779,6 @@ export async function cards(): Promise<Card[]> {
           [factor(best), "faster at best"],
           [String(faster.length), "workloads faster"],
         ],
-        `<span class="ok">Same run, same machine</span>`,
       ),
       width: 520,
     },
