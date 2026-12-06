@@ -11,7 +11,7 @@ use fsci_runtime::RuntimeMode;
 use fsci_special::{Complex64, SpecialTensor, gamma, loggamma, rgamma};
 use serde_json::{Map, Value, json};
 
-use super::timed;
+use super::{b64_u8, timed};
 use crate::num::{f, nums, u, vec};
 
 /// The largest grid the page may ask for, and the most single points in one request.
@@ -50,7 +50,7 @@ pub fn handle(req: &Value) -> Result<Value, String> {
         let (values, grid_ms) = timed(|| evaluate(which, zs));
         let values = values?;
         let (bytes, lo, hi) = pack(&values);
-        out.insert("grid".into(), json!(b64(&bytes)));
+        out.insert("grid".into(), json!(b64_u8(&bytes)));
         out.insert("lo".into(), json!(lo));
         out.insert("hi".into(), json!(hi));
         out.insert("w".into(), json!(w));
@@ -115,23 +115,4 @@ fn pack(values: &[Complex64]) -> (Vec<u8>, f64, f64) {
         bytes.push(q);
     }
     (bytes, lo, hi)
-}
-
-/// Standard base64 with padding, for the packed planes: live/mod.rs encodes floats only
-/// (`b64_f32`, `b64_f64`), and these are 16- and 8-bit integers.
-fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let n = (at(0) << 16) | (at(1) << 8) | at(2);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }

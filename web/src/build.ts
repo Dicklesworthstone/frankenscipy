@@ -65,14 +65,18 @@ for (const file of existsSync(dataDir) ? readdirSync(dataDir).filter((f) => f.en
 // The page is rendered first, since its figures say how much room their drawings need (`hold`).
 const body = home();
 // The shared components, then one file per chapter, so that chapters can be written independently,
-// then the room the figures hold for their drawings.
+// then the room the figures hold for their drawings. The files go in order of their names without
+// ".css", so that a shared file comes before its own "-<part>" files (00c-live before
+// 00c-live-svd, where "00c-live.css" would sort after them, "." being above "-"): a part's rule
+// then wins over the shared one it overrides at equal specificity.
 const styles = join(root, "src/styles");
 const css = [
   readFileSync(join(root, "static/home.css"), "utf8"),
   ...readdirSync(styles)
     .filter((f) => f.endsWith(".css"))
+    .map((f) => f.slice(0, -4))
     .sort()
-    .map((f) => `/* ---------- ${f} ---------- */\n` + readFileSync(join(styles, f), "utf8")),
+    .map((name) => `/* ---------- ${name}.css ---------- */\n` + readFileSync(join(styles, `${name}.css`), "utf8")),
   `/* ---------- Room held for drawings (parts.ts hold) ---------- */\n${heldRules()}`,
 ].join("\n");
 const homeCss = `/home.${hash(css)}.css`;
@@ -153,6 +157,20 @@ function share(name: string, alt: string): Shell["share"] {
   };
   return { src: file(name) ?? file("home") ?? "/media/share/home.jpg", wide: file(`${name}-wide`) ?? file("home-wide"), alt };
 }
+/**
+ * The page's fonts, as static/site.css declares them: Inter and JetBrains Mono, variable, each in
+ * its latin and its Greek subset (unicode-range), copied from @fontsource-variable below. The home
+ * and chapter pages draw with all four and preload them: on a phone the mono face's Greek is first
+ * drawn only in the live gallery, long after load, and a face that arrived then would make the
+ * browser lay out the whole page again (the 404 page preloads inter-latin alone).
+ */
+const fonts = [
+  ["inter-latin", "inter", "inter-latin-opsz-normal"],
+  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
+  ["inter-greek", "inter", "inter-greek-opsz-normal"],
+  ["mono-greek", "jetbrains-mono", "jetbrains-mono-greek-wght-normal"],
+] as const;
+const preload = fonts.map(([name]) => name);
 const js = `<script>document.documentElement.classList.add("js")</script>`;
 const head = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`;
 const footer: Shell["footer"] = {
@@ -165,18 +183,30 @@ const page = (o: Omit<Shell, "version" | "release">) =>
   emit(`${o.path}index.html`, shell({ ...o, version: asset, release: facts.version, footer }));
 const plain = (s: string) => s.replace(/\*|`/g, "").replace(/\[(.+?)\]\(.+?\)/g, "$1");
 const homeAlt =
-  "Twenty Bessel functions drawn as stacked ridges in the viridis colors, beside the headline: SciPy’s math, without the Python.";
-page({ path: "/", share: share("home", homeAlt), title: "FrankenSciPy · SciPy’s math, without the Python", body, nav: homeNav, head });
+  "Nine outputs from the live gallery hung on a wall: complex Γ in domain colouring, heat on a plate, the Lorenz attractor, a Voronoi diagram, a chirp’s spectrogram, an SVD-compressed photograph, a damped-wave curve fit, a gamma-distribution fit and splines. Headline: SciPy’s math, without the Python.";
+/** What each chapter's share card shows beside its headline (src/stills.ts draws them). */
+const cardPicture: Record<string, string> = {
+  surface: "Every public SciPy name as one square in an isometric block per module, lit where it is compared against a live SciPy.",
+  proof: "Special functions as strips of 300 values each, coloured by how many digits agree with SciPy.",
+  casp: "A SolveCertificate for a 64 × 64 Wilkinson matrix: the rcond estimate, the posterior, each algorithm’s expected loss, and LU failing before QR answers.",
+  ports: "Nelder–Mead’s path down Rosenbrock’s valley from (−1.2, 1) to the minimum at (1, 1), iterate for iterate SciPy’s.",
+  safety: "Five bad inputs to a linear solve, each drawn as its matrix and stamped with its typed error.",
+  speed: "Each measured win over SciPy as a light trail on a log-scale track from SciPy’s 1× start line.",
+  start: "The library crates as an isometric pile sized by lines of source, with fsci-linalg and fsci-stats lifted out and lit.",
+};
+page({ path: "/", share: share("home", homeAlt), title: "FrankenSciPy · SciPy’s math, without the Python", body, nav: homeNav, head, fonts: preload });
 for (const c of chapters) {
+  const picture = cardPicture[c.id];
   page({
     path: `/${c.id}/`,
-    share: share(c.id, `${c.number} ${c.label}: ${plain(c.card?.headline ?? c.title)}`),
+    share: share(c.id, `${c.number} ${c.label}: ${plain(c.card?.headline ?? c.title)}${picture ? ` ${picture}` : ""}`),
     title: c.label,
     description: c.blurb,
     body,
     nav: homeNav,
     head,
     start: c.id,
+    fonts: preload,
   });
 }
 emit(
@@ -200,12 +230,7 @@ cpSync(join(root, "static"), out, {
   filter: (from) => !from.endsWith("home.css") && !from.includes(`${join(root, "static", "data")}`),
 });
 if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true });
-for (const [font, pkg, file] of [
-  ["inter-latin", "inter", "inter-latin-opsz-normal"],
-  ["inter-greek", "inter", "inter-greek-opsz-normal"],
-  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
-  ["mono-greek", "jetbrains-mono", "jetbrains-mono-greek-wght-normal"],
-] as const) {
+for (const [font, pkg, file] of fonts) {
   const dir = join(root, "node_modules/@fontsource-variable", pkg);
   emit(`fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
   if (!existsSync(join(out, `fonts/${pkg}-license.txt`))) emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));

@@ -25,22 +25,3 @@
 .lvd-u {
   color: var(--faint);
 }
-/* "New sample", beside the slider: the curve-fitting tile's button (00c-live-fit.css .lvf-new). */
-.lvd-new {
-  gap: 0.45rem;
-  padding-inline: 0.75rem 0.9rem;
-  white-space: nowrap;
-}
-.lvd-new svg {
-  width: 1rem;
-  height: 1rem;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  transition: transform 0.4s var(--ease);
-}
-.lvd-new:active svg {
-  transform: rotate(120deg);
-}

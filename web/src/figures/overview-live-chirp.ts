@@ -11,8 +11,7 @@
  * (tools/rec_live_chirp.py), which also drew the still this tile opens on.
  */
 import { call, warm } from "../client/engine";
-import { agreement } from "./lib";
-import { addRange, addToggle, bytes, floats32, frames, oneAtATime, recorded, STAGE, tile, type Digits } from "./_live-common";
+import { addRange, addToggle, bytes, floats32, frames, group, oneAtATime, recorded, STAGE, tally, tile } from "./_live-common";
 
 interface Rec {
   fs: number;
@@ -145,48 +144,9 @@ function envelope(v: ArrayLike<number>) {
 /** Exact doubles from base64 (the engine's `b64_f64`, the recorder's `b64`). */
 const f64 = (b64: string) => new Float64Array(bytes(b64).buffer);
 
-/** A count with grouping commas, without toLocaleString's cost on a slow phone. */
-const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 /** Signed decibels with a true minus sign. */
 const signed = (v: number) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(1)} dB`;
 const ms = (v: number) => (Number.isNaN(v) ? "–" : `${v.toFixed(v < 1 ? 2 : 1)} ms`);
-
-/**
- * How several arrays agree with SciPy's, pooled into one chip: each array by `digits`' measure
- * (_live-common.ts; relative difference, floored at a thousandth of that array's largest value),
- * one array per `add`, so the work can be spread over frames. The median comes from a histogram
- * of hundredths of a digit rather than a sort, which is slow in a tile's cold first frames.
- */
-function tally() {
-  const hist = new Uint32Array(1601);
-  let min = 16;
-  let same = 0;
-  let n = 0;
-  let bad = false;
-  return {
-    add(live: ArrayLike<number>, scipy: ArrayLike<number>) {
-      if (live.length !== scipy.length) bad = true;
-      if (bad) return;
-      let max = 0;
-      for (let i = 0; i < scipy.length; i++) if (Number.isFinite(scipy[i]!)) max = Math.max(max, Math.abs(scipy[i]!));
-      const floor = 1e-3 * max;
-      for (let i = 0; i < scipy.length; i++) {
-        const d = agreement(live[i]!, scipy[i]!, floor);
-        hist[Math.min(1600, Math.floor(d * 100))]!++;
-        if (d < min) min = d;
-        if (Object.is(live[i], scipy[i])) same++;
-      }
-      n += scipy.length;
-    },
-    digits(): Digits {
-      if (bad || !n) return { min: 0, median: 0, same: 0, n };
-      let seen = 0;
-      let bin = 0;
-      while (bin < 1600 && (seen += hist[bin]!) <= n >> 1) bin++;
-      return { min, median: bin / 100, same, n };
-    },
-  };
-}
 
 export default async function mount(root: HTMLElement) {
   const t = tile(root, "fsci-signal");
@@ -224,12 +184,7 @@ export default async function mount(root: HTMLElement) {
   const inPath = svg.querySelector<SVGPathElement>(".lvc-in")!;
   const outPath = svg.querySelector<SVGPathElement>(".lvc-out")!;
   const ticks = [...svg.querySelectorAll<SVGTextElement>(".lvc-hz")];
-  // One positioned box of fixed size around the drawing, contained, so that what changes in it
-  // as the cutoff moves is laid out on its own rather than with the page (00c-live-chirp.css).
-  const box = document.createElement("div");
-  box.className = "lvc-box";
-  box.append(canvas, svg);
-  t.stage.append(box);
+  t.stage.append(canvas, svg);
 
   /* ---------- The controls ---------- */
   let cutoff = OPEN;

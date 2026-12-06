@@ -12,7 +12,7 @@
  */
 import { call, decodeAll, warm } from "../client/engine";
 import { doubles, ease, fit as fitCanvas, mix, sci } from "./lib";
-import { addRange, digits, floats32, loop, oneAtATime, recorded, reduced, STAGE, tile } from "./_live-common";
+import { addRange, digits, floats32, group, loop, oneAtATime, recorded, reduced, STAGE, tile } from "./_live-common";
 
 interface Rec {
   rho: number;
@@ -164,9 +164,6 @@ function trace(path: Path2D, x: Float32Array, y: Float32Array, i0: number, i1: n
   path.lineTo(x[i1]!, y[i1]!);
 }
 
-/** A count with grouping commas, without toLocaleString. */
-const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-/** A distance for the HUD: 4 × 10⁻⁶, 0.53, 18. */
 /**
  * A distance from its log10, for the clock on the canvas: 4e-9, 0.53, 18. Plain digits and an e,
  * all in the mono face's own glyphs: a superscript would send the canvas looking for a fallback

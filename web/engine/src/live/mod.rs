@@ -95,7 +95,7 @@ pub fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
 #[allow(dead_code)]
 pub fn b64_f32(values: impl IntoIterator<Item = f32>) -> String {
     let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
-    b64(&bytes)
+    b64_u8(&bytes)
 }
 
 /// Floats as base64 of little-endian f64: every bit, in a third less text than JSON numbers
@@ -103,7 +103,7 @@ pub fn b64_f32(values: impl IntoIterator<Item = f32>) -> String {
 #[allow(dead_code)]
 pub fn b64_f64(values: impl IntoIterator<Item = f64>) -> String {
     let bytes: Vec<u8> = values.into_iter().flat_map(f64::to_le_bytes).collect();
-    b64(&bytes)
+    b64_u8(&bytes)
 }
 
 /// A base64 field of the request as bytes, at most `max` of them: the compact way for the page to
@@ -138,8 +138,10 @@ pub fn bytes_b64(req: &Value, key: &str, max: usize) -> Result<Vec<u8>, String> 
     Ok(out)
 }
 
-/// Standard base64 with padding: the transport encoding, as `atob` reads it.
-fn b64(bytes: &[u8]) -> String {
+/// Bytes as standard base64 with padding, as `atob` reads them (`_live-common.ts` `bytes`): the
+/// transport encoding of `b64_f32` and `b64_f64`, and of any 8- or 16-bit data a tile packs for
+/// its drawing itself (a picture's pixels, a plane of quantized values).
+pub fn b64_u8(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

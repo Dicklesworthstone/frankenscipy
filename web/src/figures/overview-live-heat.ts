@@ -9,8 +9,7 @@
  * (tools/rec_live_heat.py, which also draws the still from SciPy's answer).
  */
 import { call, warm } from "../client/engine";
-import { agreement } from "./lib";
-import { addRange, bytes, frames, oneAtATime, recorded, STAGE, tile } from "./_live-common";
+import { addRange, bytes, floorOf, frames, group, oneAtATime, recorded, STAGE, tally, tile } from "./_live-common";
 
 interface Rec {
   /** The grid's side: n² unknowns. */
@@ -76,8 +75,6 @@ for (let k = 0; k < 511; k++) {
 /** A temperature's entry in the palette, for a field whose largest |temperature| is m. */
 const index = (t: number, m: number) => (m > 0 ? Math.min(510, Math.max(0, Math.floor(255 + 255 * (t / m) + 0.5))) : 255);
 
-/** A count with grouping commas, without toLocaleString's first-call cost on a slow phone. */
-const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const f2 = (v: number) => v.toFixed(2);
 const minus = (s: string) => s.replace("-", "−");
 /** Base64 of little-endian doubles to a Float64Array, decoded by the browser where it can. */
@@ -335,41 +332,37 @@ export default async function mount(root: HTMLElement) {
   }
 
   /*
-   * The comparison with SciPy, by `digits`' measure (_live-common.ts: lib.ts `agreement`, floored at
-   * a thousandth of SciPy's largest |value|), worked out a block of temperatures a step so that it
-   * never holds a frame on a phone: the first time through, the 4,096 logarithms and the sort
-   * cost a slow phone more than a frame.
+   * The comparison with SciPy, by `digits`' measure (_live-common.ts `tally`: lib.ts `agreement`,
+   * floored at a thousandth of SciPy's largest |value|), a block of temperatures a step so that it
+   * never holds a frame on a phone: the first time through, the 4,096 logarithms cost a slow phone
+   * more than a frame.
    */
-  const scores = new Float64Array(scipy.length);
-  let floor = 0;
-  for (let i = 0; i < scipy.length; i++) if (Number.isFinite(scipy[i]!)) floor = Math.max(floor, Math.abs(scipy[i]!));
-  floor *= 1e-3;
+  const floor = floorOf(scipy);
+  let agree = tally();
   let scored = 0;
-  let same = 0;
   let live: Float64Array = scipy;
   const agreeStart = (temps: Float64Array) => () => {
     live = temps;
-    same = 0;
+    agree = tally();
+    scored = 0;
     // An answer of another size shares no digits with SciPy's, as `digits` has it.
-    scored = live.length === scipy.length ? 0 : scipy.length;
-    if (scored) scores.fill(0);
+    if (live.length !== scipy.length) {
+      agree.add(live, scipy);
+      scored = scipy.length;
+    }
     return true;
   };
   function agreeRun(until: number) {
     while (scored < scipy.length) {
       const end = Math.min(scipy.length, scored + 512);
-      for (let i = scored; i < end; i++) {
-        scores[i] = agreement(live[i]!, scipy[i]!, floor);
-        if (Object.is(live[i], scipy[i])) same++;
-      }
+      agree.add(live.subarray(scored, end), scipy.subarray(scored, end), floor);
       scored = end;
       if (performance.now() > until) return scored === scipy.length;
     }
     return true;
   }
   function agreeEnd() {
-    scores.sort();
-    t.agree({ min: scores[0] ?? 0, median: scores[scores.length >> 1] ?? 0, same, n: scores.length }, "temperatures");
+    t.agree(agree.digits(), "temperatures");
     return true;
   }
 

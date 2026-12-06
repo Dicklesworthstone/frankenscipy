@@ -2,13 +2,6 @@
    layout on the 400×300 stage is the still's (tools/rec_live_chirp.py): the spectrogram's panel at
    (14, 14), 372 by 136, and the waveform's lane at (14, 160), 372 by 94. The canvas sits on the
    panel in percentages of the stage, its corners rounded 6 units as the still clips them. */
-/* The drawing's box: positioned, of the stage's size and contained, so Blink lays it out as a
-   relayout boundary of its own (the stage, a flex item of the tile, cannot be one). */
-.lvc-box {
-  position: absolute;
-  inset: 0;
-  contain: strict;
-}
 .lvc-spec {
   position: absolute;
   left: 3.5%;

@@ -9,8 +9,8 @@
  * values, recorded when the page was built (tools/rec_live_dist.py).
  */
 import { call, decode, warm } from "../client/engine";
-import { agreement, doubles } from "./lib";
-import { addRange, bytes, floats32, frames, oneAtATime, recorded, STAGE, tile, type Digits } from "./_live-common";
+import { doubles } from "./lib";
+import { addButton, addRange, bytes, floats32, frames, group, oneAtATime, recorded, STAGE, tally, tile, type Digits } from "./_live-common";
 
 interface Rec {
   /** The distribution the samples were drawn from. */
@@ -80,7 +80,6 @@ function tone(t: number) {
   return `rgb(${[0, 1, 2].map((k) => Math.round(a[k]! + (b[k]! - a[k]!) * f)).join(",")})`;
 }
 
-const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const ms = (v: number) => (Number.isNaN(v) ? "–" : `${v.toFixed(v < 0.1 ? 2 : v < 10 ? 1 : 0)} ms`);
 /** A p-value in three significant digits, or as a power of ten when it is small. */
 const pv = (p: number) => (p >= 0.001 ? p.toFixed(3) : p.toExponential(1));
@@ -177,19 +176,19 @@ export default async function mount(root: HTMLElement) {
       changed();
     },
   });
-  // The same button as the curve-fitting tile's (overview-live-fit.ts), in the toggle's pill.
-  t.controls.insertAdjacentHTML(
-    "beforeend",
-    `<button type="button" class="toggle lvd-new"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8.6A5.3 5.3 0 1 1 11.6 4.3M12 1.8v2.9H9.1"/></svg>New sample</button>`,
+  // The same button as the curve-fitting tile's (overview-live-fit.ts).
+  const next = addButton(
+    t,
+    "New sample",
+    () => {
+      seed = (seed + 1) % samples;
+      entitle();
+      changed();
+    },
+    "again",
   );
-  const next = t.controls.lastElementChild as HTMLButtonElement;
   const entitle = () => (next.title = `Sample ${seed + 1} of ${samples}. Shows the next of the ${samples} samples NumPy drew`);
   entitle();
-  next.addEventListener("click", () => {
-    seed = (seed + 1) % samples;
-    entitle();
-    changed();
-  });
 
   // Nothing is fetched until the tile is about to be seen; the still holds the stage meanwhile.
   await t.near();
@@ -241,18 +240,14 @@ export default async function mount(root: HTMLElement) {
   }
   /** The engine's answers against SciPy's, value by value: each scalar to its own size, the KDE floored at a thousandth of its peak. */
   function compare(live: Fit, ref: Fit): Digits {
-    const d: number[] = [];
-    let same = 0;
-    const one = (f: number, s: number, floor: number) => {
-      d.push(agreement(f, s, floor));
-      if (Object.is(f, s)) same++;
-    };
-    for (const k of ["a", "scale", "d", "p", "band"] as const) one(live[k], ref[k], 1e-3 * Math.abs(ref[k]));
+    const agree = tally();
+    for (const k of ["a", "scale", "d", "p", "band"] as const) agree.add([live[k]], [ref[k]], 1e-3 * Math.abs(ref[k]));
     let peak = 0;
     for (let i = 0; i < ref.kde.length; i++) peak = Math.max(peak, Math.abs(ref.kde[i]!));
-    for (let i = 0; i < ref.kde.length; i++) one(live.kde[i * EVERY]!, ref.kde[i]!, 1e-3 * peak);
-    d.sort((x, y) => x - y);
-    return { min: d[0] ?? 0, median: d[d.length >> 1] ?? 0, same, n: d.length };
+    const kde = new Float64Array(ref.kde.length);
+    for (let i = 0; i < ref.kde.length; i++) kde[i] = live.kde[i * EVERY]!;
+    agree.add(kde, ref.kde, 1e-3 * peak);
+    return agree.digits();
   }
   report(recordedFit(seed, size), sizes[size]!, seed);
 

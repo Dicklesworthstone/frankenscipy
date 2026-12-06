@@ -106,10 +106,10 @@
   color: var(--faint);
 }
 
-/* Narrow tiles. This file loads before 00c-live.css, so the seg's rules name .seg as well as
-   .lvp-seg to outrank the gallery's own `.lv-controls .seg button`. */
+/* Narrow tiles. The seg's rules match the gallery's own `.lv-controls .seg button`, and win as
+   this file loads after 00c-live.css. */
 @container (width < 380px) {
-  .lv-controls .seg.lvp-seg button {
+  .lv-controls .lvp-seg button {
     gap: 0.3rem;
     padding-inline: 0.5rem;
   }
@@ -119,7 +119,7 @@
 }
 /* The smallest phones: the four choices stay on one line. */
 @container (width < 310px) {
-  .lv-controls .seg.lvp-seg button {
+  .lv-controls .lvp-seg button {
     gap: 0.25rem;
     padding-inline: 0.38rem;
     font-size: 0.74rem;

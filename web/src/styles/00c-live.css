@@ -66,6 +66,12 @@
   transform: scaleX(-1);
 }
 
+/* .lv-body holds the head, the stage, the controls row and the readout strip: one block of the
+   tile's flex column, the foot being the other. A flex item cannot be laid out apart from its flex
+   container, so the stage, the controls row and the strip are children of this block instead:
+   each positioned, of a size fixed from outside and contained, so that Blink lays each out as a
+   relayout boundary of its own, and a new value in a readout, a slider's output or the drawing
+   lays out that box alone rather than the whole page. */
 .lv-head {
   padding: 1.2rem 1.3rem 0.95rem;
 }
@@ -106,8 +112,8 @@
 
 /* ---------- The stage: the drawing, 4:3 at every width ---------- */
 /* Its size comes from the tile's width alone, so it is a containment boundary: what a tile draws
-   inside it never lays out the rest of the page. The controls row and the readout strip, of fixed
-   height, are boundaries in the same way. */
+   inside it, and the chip, never lay out the rest of the page. The controls row and the readout
+   strip, of fixed height, are boundaries in the same way (.lv-body says why they sit in it). */
 .lv-stage {
   position: relative;
   aspect-ratio: 4 / 3;
@@ -246,7 +252,10 @@
 }
 
 /* ---------- Controls and readout: one row each, of fixed height ---------- */
+/* Positioned and contained, each is a relayout boundary. The controls row leaves out paint
+   containment, which would clip a focus ring that reaches past its bottom edge. */
 .lv-controls {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 0.6rem 1rem;
@@ -272,7 +281,27 @@
   min-height: 2.4rem;
   font-size: 0.8rem;
 }
+/* A button in the toggle's pill (_live-common.ts addButton), its glyph before the label. */
+.lv-btn {
+  gap: 0.45rem;
+  padding-inline: 0.75rem 0.9rem;
+  white-space: nowrap;
+}
+.lv-btn svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.4s var(--ease);
+}
+.lv-btn:active svg {
+  transform: rotate(120deg);
+}
 .lv-read {
+  position: relative;
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
@@ -302,6 +331,10 @@
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--faint);
+}
+/* Labels shown as written (readout's keepCase), whose Greek letters capitals would change. */
+.lv-read dt.lv-case {
+  text-transform: none;
 }
 .lv-read dd {
   overflow: hidden;

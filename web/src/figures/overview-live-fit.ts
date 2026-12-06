@@ -12,7 +12,7 @@
  */
 import { call, decodeAll, warm } from "../client/engine";
 import { doubles, ease, viridis } from "./lib";
-import { addRange, digits, frames, latest, recorded, reduced, STAGE, tile } from "./_live-common";
+import { addButton, addRange, digits, frames, latest, recorded, reduced, STAGE, tile } from "./_live-common";
 
 interface Rec {
   true: number[];
@@ -186,18 +186,18 @@ export default async function mount(root: HTMLElement) {
       changed();
     },
   });
-  t.controls.insertAdjacentHTML(
-    "beforeend",
-    `<button type="button" class="toggle lvf-new"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8.6A5.3 5.3 0 1 1 11.6 4.3M12 1.8v2.9H9.1"/></svg>New sample</button>`,
-  );
-  const next = t.controls.lastElementChild as HTMLButtonElement;
   const sampleName = () => `Sample ${seed + 1} of ${SEEDS}`;
+  const next = addButton(
+    t,
+    "New sample",
+    () => {
+      seed = (seed + 1) % SEEDS;
+      next.title = `${sampleName()}. Draws the next of ${SEEDS} recorded samples of noise`;
+      changed();
+    },
+    "again",
+  );
   next.title = `${sampleName()}. Draws the next of ${SEEDS} recorded samples of noise`;
-  next.addEventListener("click", () => {
-    seed = (seed + 1) % SEEDS;
-    next.title = `${sampleName()}. Draws the next of ${SEEDS} recorded samples of noise`;
-    changed();
-  });
 
   // Nothing is fetched until the tile is about to be seen: the recording and the gallery's engine
   // then load side by side. The still holds the stage meanwhile.
@@ -227,17 +227,21 @@ export default async function mount(root: HTMLElement) {
   let nfev = 0;
   let njev = 0;
   function report(p: ArrayLike<number>, e: ArrayLike<number>) {
-    t.readout([
-      [`τ · TRUE ${TRUE[1]}`, pm(p[1]!, e[1]!), `The decay time τ curve_fit recovered, ± one standard error from its covariance; the samples were drawn with τ = ${TRUE[1]}`],
-      [`ω · TRUE ${TRUE[2]}`, pm(p[2]!, e[2]!), `The angular frequency ω curve_fit recovered, ± one standard error; the samples were drawn with ω = ${TRUE[2]}`],
+    // Labels as written, in capitals but for τ and ω, which capitals would turn into Τ and Ω.
+    t.readout(
       [
-        nfev ? `LM ${nfev} EVALS` : "CURVE_FIT",
-        Number.isNaN(fitMs) ? "–" : `${fitMs.toFixed(2)} ms`,
-        nfev
-          ? `fsci-opt’s curve_fit: Levenberg–Marquardt, ${nfev} evaluations of the model and ${njev} of its Jacobian, timed inside the engine in this tab`
-          : "fsci-opt’s curve_fit, Levenberg–Marquardt, timed inside the engine in this tab once it answers",
+        [`τ · TRUE ${TRUE[1]}`, pm(p[1]!, e[1]!), `The decay time τ curve_fit recovered, ± one standard error from its covariance; the samples were drawn with τ = ${TRUE[1]}`],
+        [`ω · TRUE ${TRUE[2]}`, pm(p[2]!, e[2]!), `The angular frequency ω curve_fit recovered, ± one standard error; the samples were drawn with ω = ${TRUE[2]}`],
+        [
+          nfev ? `LM ${nfev} EVALS` : "CURVE_FIT",
+          Number.isNaN(fitMs) ? "–" : `${fitMs.toFixed(2)} ms`,
+          nfev
+            ? `fsci-opt’s curve_fit: Levenberg–Marquardt, ${nfev} evaluations of the model and ${njev} of its Jacobian, timed inside the engine in this tab`
+            : "fsci-opt’s curve_fit, Levenberg–Marquardt, timed inside the engine in this tab once it answers",
+        ],
       ],
-    ]);
+      { keepCase: true },
+    );
     const names = ["A", "τ", "ω", "φ", "c"];
     t.describe(
       `${N} noisy samples of a damped oscillation, noise σ = ${rec.levels[level]!.toFixed(2)}, sample ${seed + 1} of ${SEEDS}, with the true curve dashed and curve_fit’s fit in bold inside its ±1σ band and the decay envelope it found. Fitted ${names.map((n, j) => `${n} = ${plain(p[j]!, e[j]!)}`).join(", ")}; the truth is ${names.map((n, j) => `${n} = ${TRUE[j]}`).join(", ")}. A thin line joins each sample to the fit.`,

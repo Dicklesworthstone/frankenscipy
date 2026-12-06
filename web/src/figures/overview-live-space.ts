@@ -19,7 +19,7 @@
  */
 import { call, decodeAll, warm } from "../client/engine";
 import { C, doubles, ease, fit, reduced, viridis } from "./lib";
-import { addRange, addSeg, bytes, digits, floats32, frames, latest, oneAtATime, recorded, STAGE, tile, type Digits } from "./_live-common";
+import { addRange, addSeg, bytes, digits, floats32, frames, group, latest, oneAtATime, recorded, STAGE, tile, type Digits } from "./_live-common";
 
 interface Rec {
   box: [number, number, number, number];
@@ -53,7 +53,6 @@ type Tab = "vor" | "km" | "edge";
 
 /** A coordinate to two decimals, as the still writes them; quicker than toFixed in the drawing's long loops. */
 const f2 = (v: number) => String(Math.round(v * 100) / 100);
-const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 /** Each cell's place along viridis by the rank of its area, as rec_live_space.py `cell_tones`. */
 function tones(areas: ArrayLike<number>) {
   const n = areas.length;
@@ -148,8 +147,7 @@ export default async function mount(root: HTMLElement) {
     km: t.controls.querySelector('[data-range="k"]')!,
     edge: t.controls.querySelector('[data-range="sigma"]')!,
   };
-  // A narrow tile shows each slider's symbol alone; the input keeps its whole name. No Greek
-  // letters in drawn text: the first one would fetch the fonts' Greek subset and lay out the page again.
+  // A narrow tile shows each slider's symbol alone; the input keeps its whole name.
   perTab.km.querySelector("b")!.innerHTML = `<span class="lvx-long">Clusters </span>k`;
   perTab.edge.querySelector("b")!.innerHTML = `<span class="lvx-long">Gaussian </span>sigma`;
   const layers: Record<Tab, Element> = { vor: vorSvg, km: kmCanvas, edge: edgeCanvas };

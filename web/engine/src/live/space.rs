@@ -20,7 +20,7 @@ use fsci_ndimage::{BoundaryMode, NdArray, gaussian_filter1d, generic_gradient_ma
 use fsci_spatial::{ConvexHull, Delaunay, KDTree, Voronoi};
 use serde_json::{Value, json};
 
-use super::{b64_f32, b64_f64, bytes_b64, timed};
+use super::{b64_f32, b64_f64, b64_u8, bytes_b64, timed};
 use crate::num::{b_or, f, nums, s, u, vec};
 
 /// The most points the Voronoi tab sends, and the most the k-means tab clusters.
@@ -299,7 +299,7 @@ fn kmeans(req: &Value) -> Result<Value, String> {
     Ok(json!({
         "centroids": nums(&centroids.concat()),
         "trail": b64_f32(trail),
-        "labels": bytes_to_b64(&labels),
+        "labels": b64_u8(&labels),
         "steps": steps,
         "inertia": inertia,
         "ms": ms,
@@ -357,7 +357,7 @@ fn edges(req: &Value) -> Result<Value, String> {
     let (mag, scale, regions) = found?;
     let shown: Vec<u8> = mag.data.iter().map(|&m| (255.0 * m / scale).round().clamp(0.0, 255.0) as u8).collect();
     let mut out = json!({
-        "mag": bytes_to_b64(&shown),
+        "mag": b64_u8(&shown),
         "scale": scale,
         "regions": regions,
         "ms": ms,
@@ -378,23 +378,4 @@ fn percentile(values: &[f64], q: f64) -> f64 {
     let k = ((q * v.len() as f64) as usize).min(v.len() - 1);
     let (_, kth, _) = v.select_nth_unstable_by(k, f64::total_cmp);
     if *kth > 0.0 { *kth } else { 1.0 }
-}
-
-/// Standard base64 with padding, for the bytes the page draws (live/mod.rs keeps its own encoder
-/// private, so this tile carries one).
-fn bytes_to_b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let n = (at(0) << 16) | (at(1) << 8) | at(2);
-        for i in 0..4 {
-            out.push(if i <= chunk.len() {
-                char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize])
-            } else {
-                '='
-            });
-        }
-    }
-    out
 }

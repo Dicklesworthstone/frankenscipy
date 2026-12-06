@@ -110,9 +110,10 @@
   opacity: 0.45;
 }
 /* Three tabs and a slider share one row: in a narrow tile the tabs close up and each slider keeps
-   its symbol alone. (This file sorts before 00c-live.css, so its rules here are the more specific.) */
+   its symbol alone. (The tabs' rule matches the gallery's `.lv-controls .seg button`, and wins as
+   this file loads after 00c-live.css.) */
 @container (width < 420px) {
-  .lv-controls .seg.lvx-tabs button {
+  .lv-controls .lvx-tabs button {
     padding-inline: 0.5rem;
   }
   .lv-controls .lvx-long {

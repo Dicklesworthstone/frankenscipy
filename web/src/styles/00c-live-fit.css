@@ -66,34 +66,9 @@
   }
 }
 
-/* The readout's labels carry Greek letters, which an uppercase transform would turn into capitals
-   (τ into Τ): they are written in capitals already. */
-#fig-overview-live-fit .lv-read dt {
-  text-transform: none;
-}
 /* A value's standard error, after it. */
 .lvf-pm {
   font-size: 0.78em;
   letter-spacing: -0.03em;
   color: var(--muted);
-}
-
-/* The next recorded draw of noise. */
-.lvf-new {
-  gap: 0.45rem;
-  padding-inline: 0.75rem 0.9rem;
-  white-space: nowrap;
-}
-.lvf-new svg {
-  width: 1rem;
-  height: 1rem;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  transition: transform 0.4s var(--ease);
-}
-.lvf-new:active svg {
-  transform: rotate(120deg);
 }

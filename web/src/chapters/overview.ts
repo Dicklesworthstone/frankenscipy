@@ -2,9 +2,8 @@
  * The overview between the hero and chapter 01: what is inside, as a live gallery of nine tiles,
  * and what changes for a user, as before-and-after stories. Each tile runs one area of the library
  * in the page, on the gallery's own engine (fsci-live.wasm), and checks its answer against SciPy's
- * recorded one; until its script runs it shows a still. A tile that has no still of its own yet
- * shows its card's picture from before the gallery, drawn here at build time from real data:
- * SciPy's recorded runs and function families, the Hilbert matrix, a Laplacian's actual sparsity.
+ * recorded one; until its script runs it shows its still, the picture its recorder drew from
+ * SciPy's answer for the same input (media/live/<tile>.svg).
  */
 import { brotliCompressSync } from "node:zlib";
 import { existsSync, readFileSync } from "node:fs";
@@ -160,6 +159,9 @@ function still(c: Card) {
  * One tile. Every part has its size before any script runs, so a tile's mount moves nothing: the
  * stage keeps its 4:3 shape, and a live tile's controls row and readout strip their fixed height
  * (00c-live.css). The chip reads as a recording until the tile's script compares its own answer.
+ * The head, the stage, the controls and the readout sit in one block, `.lv-body`, rather than
+ * directly in the tile's flex column, so that each of the last three can lay out on its own when
+ * its contents change (a flex item cannot).
  */
 function tile(c: Card, i: number) {
   const n = counted(c.modules);
@@ -170,10 +172,10 @@ function tile(c: Card, i: number) {
     ? `<div class="lv-draw" data-stage role="img" aria-label="${escape(c.label)}">${still(c)}</div>`
     : `<div class="lv-draw" data-stage>${still(c)}</div>`;
   return `<li class="lv-tile reveal${live ? " is-live" : ""}" id="fig-overview-live-${c.tile}" data-fig="overview-live-${c.tile}" style="--tone:${tone}">
-<header class="lv-head"><p class="lv-verb">${escape(c.verb)}</p><h3>${escape(c.title)}</h3><p class="lv-line">${copy(c.line)}</p></header>
+<div class="lv-body"><header class="lv-head"><p class="lv-verb">${escape(c.verb)}</p><h3>${escape(c.title)}</h3><p class="lv-line">${copy(c.line)}</p></header>
 <div class="lv-stage">${drawing}${live ? `<p class="lv-chip" data-chip><i aria-hidden="true"></i>Recorded by SciPy 1.17.1</p>` : ""}</div>${
     live ? `<div class="lv-controls" data-controls></div><dl class="lv-read" data-read></dl>` : ""
-  }
+  }</div>
 <footer class="lv-foot"><p class="lv-count"><b>${grouped(n.real)}</b> names<i></i><b>${grouped(n.compared)}</b> compared live</p><span class="lv-meter" role="img" aria-label="${share}% of these names compared against a live SciPy"><i style="width:${share}%"></i></span><p class="lv-crates">${c.crates.map((k) => `<a class="tag" href="https://crates.io/crates/${k}">${k}</a>`).join("")}</p></footer></li>`;
 }
 
@@ -194,6 +196,15 @@ const inside = () => {
 /* ---------- What changes for you ---------- */
 
 const engineKB = Math.round(brotliCompressSync(readFileSync(join(root, "engine/dist/fsci-web.wasm"))).length / 1024);
+
+/**
+ * The crates each engine carries, from engine/Cargo.toml: fsci-web.wasm the ones it always links,
+ * and the gallery's fsci-live.wasm those and the ones only its space tile turns on (optional). The
+ * browser story says both counts in words, so the build stops if the manifest no longer agrees.
+ */
+const linked = [...readFileSync(join(root, "engine/Cargo.toml"), "utf8").matchAll(/^fsci-[a-z]+ = \{ path = "[^"]+"(, optional = true)?/gm)];
+const always = linked.filter((m) => !m[1]).length;
+if (always !== 10 || linked.length !== 13) throw Error(`overview: the browser story says ten and thirteen crates; engine/Cargo.toml links ${always} and ${linked.length}`);
 
 /** The batched-fit row of the scoreboard, quoted by the curve-fitting story. */
 const fitMany = speedRows.find((r) => r.id === "curve-fit-many");
@@ -271,7 +282,7 @@ const stories: Story[] = [
     before: ["Python for wasm", "NumPy", "SciPy", "! then the first call"],
     today: "An interpreter and two libraries load before anything runs.",
     after: ["the crates you need", "wasm32", `✓ ${engineKB} KB engine`],
-    with: "This page’s engine carries ten crates in that, compressed.",
+    with: "This page’s main engine carries ten crates in that, compressed; the live gallery brings a second, with thirteen, only when you scroll to it.",
     to: "engine",
     link: "Meet this page’s engine",
   },

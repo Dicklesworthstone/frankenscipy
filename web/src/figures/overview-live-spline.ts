@@ -119,8 +119,7 @@ export default async function mount(root: HTMLElement) {
   svg.setAttribute("class", "lvp-svg");
   svg.setAttribute("aria-hidden", "true");
   // The tag (what to do, then the point last moved) is SVG text, like the size by the mark: text
-  // that changes on every move of a drag stays inside the SVG's own layout, where HTML text would
-  // lay out the page again.
+  // that changes on every move of a drag stays inside the SVG's own layout.
   svg.innerHTML = `<text class="lvp-tag" x="${TAG.x}" y="${TAG.y}"></text><text class="lvp-over" text-anchor="middle"></text><circle class="lvp-ring" r="7.5" fill="none"/><g>${DOT.repeat(POINTS)}</g>`;
   const dotG = svg.querySelector("g")!;
   let dots = [...dotG.querySelectorAll("circle")];
@@ -236,8 +235,8 @@ export default async function mount(root: HTMLElement) {
   /* ---------- The readout, the tag and the description ---------- */
   const coarse = matchMedia("(pointer: coarse)").matches;
   // What was last written, so that a frame in which only a point moved rewrites nothing else; and
-  // when the readout was, which a drag rewrites at most every READ ms: the strip is HTML, and a
-  // change to its text lays out the page again.
+  // when the readout was, which a drag rewrites at most every READ ms: the strip is HTML, which a
+  // slow phone parses and lays out again (the strip alone) at each rewrite.
   let wrote = "";
   let said = "";
   let readAt = 0;

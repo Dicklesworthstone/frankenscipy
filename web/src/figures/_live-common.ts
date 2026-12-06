@@ -6,6 +6,7 @@
  *
  *   const t = tile(root, "fsci-linalg");             the frame's parts and the still-to-live swap
  *   addRange(t, {...}); addToggle(t, ...);           1-2 controls, in the page's markup and style
+ *                                                    (also addSeg, addButton)
  *   await t.near();                                  wait until the tile is about to be seen
  *   const reply = await call("live.<tile>", {...});  fsci-live.wasm, the gallery's own engine
  *   ...draw into t.stage..., then t.live();          the live drawing replaces the still
@@ -13,7 +14,8 @@
  *
  * Every part of the frame has its size before any script runs, so nothing on the page moves when
  * a tile mounts: the stage keeps its aspect ratio, and the controls row and the readout strip keep
- * a fixed height (src/styles/00c-live.css).
+ * a fixed height (src/styles/00c-live.css). Each of the three is also a layout boundary of its
+ * own, so a new value in the readout, a slider's output or the drawing lays out that box alone.
  */
 import { recorded } from "../client/data";
 import { agreement, loop, range as bindRange, reduced, seg as bindSeg, toggle as bindToggle, type Loop, type Slider } from "./lib";
@@ -24,7 +26,7 @@ export { recorded, reduced, loop, type Loop, type Slider };
 export const STAGE = { w: 400, h: 300 };
 
 /** A count with grouping commas, without the cost of toLocaleString's first call on a slow phone. */
-const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+export const group = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 export interface Tile {
@@ -40,8 +42,12 @@ export interface Tile {
   /**
    * Writes the readout strip: what was computed, how big, how long it took in the engine, as
    * [label, value] cells. A value is HTML the tile builds from numbers; three or four cells fit.
+   * The strip shows its labels in capitals. With `keepCase`, they show as written, for labels
+   * with a Greek letter that capitals would change (τ into Τ); write the rest of them in capitals.
+   * A call that would write what the strip already shows does nothing, so a tile may call it on
+   * every frame.
    */
-  readout(cells: [label: string, value: string, title?: string][]): void;
+  readout(cells: [label: string, value: string, title?: string][], options?: { keepCase?: boolean }): void;
   /** Writes the chip from the comparison of the engine's numbers with SciPy's recording (`digits`). */
   agree(d: Digits, what: string): void;
   /** Shows that the engine did not answer. The still stays, so the tile is never empty. */
@@ -64,6 +70,8 @@ export function tile(root: HTMLElement, crate: string): Tile {
   const controls = part("controls");
   const strip = part("read");
   const chip = part("chip");
+  /** What the strip shows, as `readout` last wrote it. */
+  let shown = "";
   return {
     root,
     stage,
@@ -74,10 +82,11 @@ export function tile(root: HTMLElement, crate: string): Tile {
     describe(label) {
       stage.setAttribute("aria-label", label);
     },
-    readout(cells) {
-      strip.innerHTML = cells
-        .map(([label, value, title]) => `<div${title ? ` title="${esc(title)}"` : ""}><dt>${esc(label)}</dt><dd>${value}</dd></div>`)
-        .join("");
+    readout(cells, options) {
+      const dt = options?.keepCase ? '<dt class="lv-case">' : "<dt>";
+      const html = cells.map(([label, value, title]) => `<div${title ? ` title="${esc(title)}"` : ""}>${dt}${esc(label)}</dt><dd>${value}</dd></div>`).join("");
+      if (html === shown) return;
+      strip.innerHTML = shown = html;
     },
     agree(d, what) {
       const all = d.min >= 16;
@@ -92,7 +101,7 @@ export function tile(root: HTMLElement, crate: string): Tile {
       for (const c of controls.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button")) c.disabled = true;
       chip.className = "lv-chip";
       chip.innerHTML = `<i aria-hidden="true"></i>Recorded by SciPy 1.17.1`;
-      strip.innerHTML = `<div class="lv-why"><dt>${esc(crate)}</dt><dd>${esc(error ?? "The engine did not answer.")}</dd></div>`;
+      strip.innerHTML = shown = `<div class="lv-why"><dt>${esc(crate)}</dt><dd>${esc(error ?? "The engine did not answer.")}</dd></div>`;
     },
     near(margin = "250px") {
       return new Promise<void>((resolve) => {
@@ -125,18 +134,92 @@ export interface Digits {
  * a value near zero is not held to digits it cannot carry.
  */
 export function digits(live: ArrayLike<number>, scipy: ArrayLike<number>): Digits {
-  if (live.length !== scipy.length) return { min: 0, median: 0, same: 0, n: scipy.length };
+  const t = tally();
+  t.add(live, scipy);
+  return t.digits();
+}
+
+/** `digits`' floor for an array: a thousandth of the largest finite |value| of SciPy's. */
+export function floorOf(scipy: ArrayLike<number>) {
   let max = 0;
   for (let i = 0; i < scipy.length; i++) if (Number.isFinite(scipy[i]!)) max = Math.max(max, Math.abs(scipy[i]!));
-  const floor = 1e-3 * max;
-  const d: number[] = [];
+  return 1e-3 * max;
+}
+
+/**
+ * Agreement pooled over several comparisons into one chip, by `digits`' measure: `add` one array,
+ * or a block of one, at a time, so that the work can be spread over frames; `digits()` then gives
+ * what `digits` would give for all of them at once. Each `add` floors its values at a thousandth of
+ * the largest of SciPy's it is given, unless `floor` says otherwise: a block of a larger array
+ * passes the whole array's, `floorOf(scipy)`.
+ *
+ * The median comes from a selection over the scores rather than a sort: the same value a sort
+ * would put in the middle, in a tile's first frame on a phone (CPU 4×) about 10 ms for the chirp
+ * tile's 5,835 values where the sort took about 13.
+ */
+export function tally() {
+  let scores = new Float64Array(0);
+  let n = 0;
+  let min = 16;
   let same = 0;
-  for (let i = 0; i < scipy.length; i++) {
-    d.push(agreement(live[i]!, scipy[i]!, floor));
-    if (Object.is(live[i], scipy[i])) same++;
+  /** Values offered, mismatched arrays included: a comparison of arrays of different lengths shares no digits. */
+  let offered = 0;
+  let bad = false;
+  return {
+    add(live: ArrayLike<number>, scipy: ArrayLike<number>, floor = floorOf(scipy)) {
+      offered += scipy.length;
+      if (live.length !== scipy.length) bad = true;
+      if (bad) return;
+      if (n + scipy.length > scores.length) {
+        const more = new Float64Array(Math.max(2 * scores.length, n + scipy.length));
+        more.set(scores.subarray(0, n));
+        scores = more;
+      }
+      for (let i = 0; i < scipy.length; i++) {
+        let d = agreement(live[i]!, scipy[i]!, floor);
+        // NaN only for −0 against 0 where the floor is 0: equal values, apart from the sign of zero.
+        if (d !== d) d = 16;
+        scores[n++] = d;
+        if (d < min) min = d;
+        if (Object.is(live[i], scipy[i])) same++;
+      }
+    },
+    digits(): Digits {
+      if (bad || !n) return { min: 0, median: 0, same: 0, n: offered };
+      // The (n >> 1)-th smallest score, counting from 0, where a sort would place the median.
+      return { min, median: kth(scores.subarray(0, n), n >> 1), same, n };
+    },
+  };
+}
+
+/**
+ * The k-th smallest of `a`, counting from 0, by Hoare's selection with a median-of-three pivot;
+ * `a` is reordered. Runs of equal values, such as the many scores of 16, split evenly.
+ */
+function kth(a: Float64Array, k: number) {
+  let lo = 0;
+  let hi = a.length - 1;
+  while (lo < hi) {
+    const x = a[lo]!;
+    const y = a[(lo + hi) >> 1]!;
+    const z = a[hi]!;
+    const pivot = x < y ? (y < z ? y : x < z ? z : x) : x < z ? x : y < z ? z : y;
+    let i = lo;
+    let j = hi;
+    while (i <= j) {
+      while (a[i]! < pivot) i++;
+      while (a[j]! > pivot) j--;
+      if (i <= j) {
+        const v = a[i]!;
+        a[i++] = a[j]!;
+        a[j--] = v;
+      }
+    }
+    if (k <= j) hi = j;
+    else if (k >= i) lo = i;
+    else return a[k]!;
   }
-  d.sort((a, b) => a - b);
-  return { min: d[0] ?? 0, median: d[d.length >> 1] ?? 0, same, n: d.length };
+  return a[k]!;
 }
 
 /* ---------- Calls ---------- */
@@ -220,6 +303,22 @@ export function addRange(
 export function addToggle(t: Tile, name: string, label: string, on: boolean, onChange: (on: boolean) => void) {
   add(t, `<button type="button" class="toggle" data-toggle="${esc(name)}" aria-pressed="${on}"><i></i>${esc(label)}</button>`);
   return bindToggle(t.controls, name, onChange);
+}
+
+/** Glyphs a button can carry before its label, as SVG paths in a 16 by 16 box: `again`, a turning arrow. */
+const GLYPHS = { again: "M13.2 8.6A5.3 5.3 0 1 1 11.6 4.3M12 1.8v2.9H9.1" };
+
+/**
+ * A button in the controls row, in the toggle's pill (00c-live.css `.lv-btn`), such as "New
+ * sample" with the `again` glyph, which turns as it is pressed.
+ */
+export function addButton(t: Tile, label: string, onClick: () => void, glyph?: keyof typeof GLYPHS) {
+  const button = add(
+    t,
+    `<button type="button" class="toggle lv-btn">${glyph ? `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${GLYPHS[glyph]}"/></svg>` : ""}${esc(label)}</button>`,
+  ) as HTMLButtonElement;
+  button.addEventListener("click", onClick);
+  return button;
 }
 
 /** A row of choices in the controls row (lib.ts `seg`). */
