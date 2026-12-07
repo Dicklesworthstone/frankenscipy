@@ -1,7 +1,9 @@
 {
   // The static build in `out/` (`bun run build`), served as Workers static assets at
-  // frankenscipy.com. worker.js runs first: it sends www. to the apex and gives the
-  // WebAssembly engine its type; everything else goes straight to the assets.
+  // frankenscipy.com. worker.js runs first: it sends www. to the apex, sends the engines,
+  // scripts, recorded data and drawings as the brotli copies the build stores beside them, and
+  // keeps a miss under a hashed path from being cached for a year; everything else goes
+  // straight to the assets.
   "name": "frankenscipy",
   "main": "worker.js",
   "compatibility_date": "2026-11-01",

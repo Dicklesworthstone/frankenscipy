@@ -201,6 +201,13 @@ function share(name: string, alt: string): Shell["share"] {
 const preload = fonts.map(([name]) => fontPath[name]!);
 const js = `<script>document.documentElement.classList.add("js")</script>`;
 const head = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`;
+// The home page opens on the hero, whose first call needs fsci-web.wasm. Its worker would ask for
+// the engine only once the page's scripts have run and the hero's data has come, seconds after a
+// slow phone link has gone quiet while the page is laid out. So the download starts as soon as the
+// document is parsed, at low priority, behind the stylesheets and fonts; the engine is kept a year
+// under its hash, so the worker's own request (engine.ts) is then answered from this browser's
+// cache, or joins this download if it is still under way.
+const engineEarly = `<script>document.addEventListener("readystatechange",function(){document.readyState==="interactive"&&fetch(${JSON.stringify(wasm)},{priority:"low"}).then(function(r){return r.blob()}).catch(function(){})})</script>`;
 const footer: Shell["footer"] = {
   chapters: chapters.map((c) => [c.id, c.label, c.colour]),
   commit: facts.commit,
@@ -222,7 +229,7 @@ const cardPicture: Record<string, string> = {
   speed: "Each measured win over SciPy as a light trail on a log-scale track from SciPy’s 1× start line.",
   start: "The library crates as an isometric pile sized by lines of source, with fsci-linalg and fsci-stats lifted out and lit.",
 };
-page({ path: "/", share: share("home", homeAlt), title: "FrankenSciPy · SciPy’s math, without the Python", body, nav: homeNav, head, fonts: preload });
+page({ path: "/", share: share("home", homeAlt), title: "FrankenSciPy · SciPy’s math, without the Python", body, nav: homeNav, head: engineEarly + head, fonts: preload });
 for (const c of chapters) {
   const picture = cardPicture[c.id];
   page({
