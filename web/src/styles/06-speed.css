@@ -242,19 +242,21 @@
     transform: translateY(var(--y, 0px));
     transition: transform 0.5s var(--ease);
   }
-  /* The notch, level with the picked row. */
+  /* The notch, level with the picked row. It travels by `translate` rather than `top`, so the move
+     runs on the compositor; a moving `top` laid the page out again in every frame of it. */
   .sbc-panel::before {
     content: "";
     position: absolute;
-    top: calc(var(--n, 2rem) - 0.4rem);
+    top: -0.4rem;
     left: -0.43rem;
     width: 0.8rem;
     height: 0.8rem;
     border: solid var(--line-2);
     border-width: 0 0 1px 1px;
     background: rgb(9 14 24);
+    translate: 0 var(--n, 2rem);
     transform: rotate(45deg);
-    transition: top 0.5s var(--ease);
+    transition: translate 0.5s var(--ease);
   }
   .sbc-body {
     margin-top: 0.85rem;
