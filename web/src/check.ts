@@ -1,7 +1,7 @@
 /**
- * Checks a build in out/: every internal link and anchor resolves, every file the scripts name was
- * written, ids are unique, each page has one h1 and a described share card, and every recorded
- * dataset was produced by the pinned SciPy.
+ * Checks a build in out/: every internal link and anchor resolves, every file the scripts and the
+ * stylesheets name was written, ids are unique, each page has one h1 and a described share card,
+ * and every recorded dataset was produced by the pinned SciPy.
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -90,6 +90,18 @@ for (const path of new Bun.Glob("assets/*.js").scanSync({ cwd: out })) {
 assert.deepEqual(unbuilt, [], "Scripts name files the build did not write");
 assert(named > 0, "The scripts name no engine, worker or data files");
 
+// The stylesheets name files as well: site.css loads the fonts by their hashed names.
+let styled = 0;
+const unstyled: string[] = [];
+for (const path of new Bun.Glob("**/*.css").scanSync({ cwd: out })) {
+  for (const [, ref] of readFileSync(join(out, path), "utf8").matchAll(/url\(\s*["']?(\/[^"')?#]+)/g)) {
+    if (!statSync(join(out, decodeURIComponent(ref!)), { throwIfNoEntry: false })?.isFile()) unstyled.push(`/${path} → ${ref}`);
+    styled++;
+  }
+}
+assert.deepEqual(unstyled, [], "Stylesheets name files the build did not write");
+assert(styled > 0, "The stylesheets name no font files");
+
 // Every recorded dataset says which SciPy produced it, and it is the pinned pair.
 let datasets = 0;
 for (const file of readdirSync(join(root, "static/data")).filter((f) => f.endsWith(".json"))) {
@@ -97,4 +109,4 @@ for (const file of readdirSync(join(root, "static/data")).filter((f) => f.endsWi
   assert(p && p.scipy === "1.17.1" && p.numpy === "2.4.3", `${file} was not recorded with SciPy 1.17.1 / NumPy 2.4.3`);
   datasets++;
 }
-console.log(`Checked ${pages.size} pages, ${checked} internal references, ${named} files named by scripts and ${datasets} recorded datasets.`);
+console.log(`Checked ${pages.size} pages, ${checked} internal references, ${named} files named by scripts, ${styled} by stylesheets and ${datasets} recorded datasets.`);

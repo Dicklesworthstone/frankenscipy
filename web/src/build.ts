@@ -12,7 +12,7 @@
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { brotliCompressSync } from "node:zlib";
+import { brotliCompressSync, constants } from "node:zlib";
 import { facts } from "./data";
 import { chapters, home, homeNav, only } from "./home";
 import { origin, shell, type Shell } from "./layout";
@@ -82,10 +82,51 @@ const css = [
 const homeCss = `/home.${hash(css)}.css`;
 emit(homeCss, css);
 
+/* ---------- Fonts ---------- */
+/**
+ * The page's fonts, as static/site.css declares them: Inter and JetBrains Mono, variable, each in
+ * its latin and its Greek subset (unicode-range), copied from @fontsource-variable. The home
+ * and chapter pages draw with all four and preload them: on a phone the mono face's Greek is first
+ * drawn only in the live gallery, long after load, and a face that arrived then would make the
+ * browser lay out the whole page again (the 404 page preloads inter-latin alone). Each is served
+ * under its content hash, as everything kept for a year is, so a new release of a font is a new
+ * address; site.css is written out naming those addresses.
+ */
+const fonts = [
+  ["inter-latin", "inter", "inter-latin-opsz-normal"],
+  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
+  ["inter-greek", "inter", "inter-greek-opsz-normal"],
+  ["mono-greek", "jetbrains-mono", "jetbrains-mono-greek-wght-normal"],
+] as const;
+const fontPath: Record<string, string> = {};
+let siteCss = readFileSync(join(root, "static/site.css"), "utf8");
+for (const [font, pkg, file] of fonts) {
+  const dir = join(root, "node_modules/@fontsource-variable", pkg);
+  const bytes = readFileSync(join(dir, "files", `${file}.woff2`));
+  fontPath[font] = `/fonts/${font}.${hash(bytes)}.woff2`;
+  emit(fontPath[font]!, bytes);
+  if (!existsSync(join(out, `fonts/${pkg}-license.txt`))) emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
+  const named = `url(/fonts/${font}.woff2)`;
+  if (!siteCss.includes(named)) throw Error(`static/site.css does not load ${named}`);
+  siteCss = siteCss.replaceAll(named, `url(${fontPath[font]})`);
+}
+
 const versions = new Map<string, string>();
-/** A static file's address, with its content hash. */
+/** Files from static/ as they are served: site.css names the fonts' hashed addresses. */
+const served: Record<string, string> = { "/site.css": siteCss };
+/**
+ * Where a page's file from static/ (site.css, site.js) is served: under /assets/, named by the hash
+ * of its bytes, so that a returning reader's browser uses its copy without asking again (the
+ * stylesheet holds up the first paint) and a changed file is a new address.
+ */
 function asset(file: string) {
-  if (!versions.has(file)) versions.set(file, `${file}?v=${hash(readFileSync(join(root, "static", file)))}`);
+  if (!versions.has(file)) {
+    const bytes = served[file] ?? readFileSync(join(root, "static", file));
+    const dot = file.lastIndexOf(".");
+    const path = `/assets${file.slice(0, dot)}.${hash(bytes)}${file.slice(dot)}`;
+    emit(path, bytes);
+    versions.set(file, path);
+  }
   return versions.get(file)!;
 }
 
@@ -157,20 +198,7 @@ function share(name: string, alt: string): Shell["share"] {
   };
   return { src: file(name) ?? file("home") ?? "/media/share/home.jpg", wide: file(`${name}-wide`) ?? file("home-wide"), alt };
 }
-/**
- * The page's fonts, as static/site.css declares them: Inter and JetBrains Mono, variable, each in
- * its latin and its Greek subset (unicode-range), copied from @fontsource-variable below. The home
- * and chapter pages draw with all four and preload them: on a phone the mono face's Greek is first
- * drawn only in the live gallery, long after load, and a face that arrived then would make the
- * browser lay out the whole page again (the 404 page preloads inter-latin alone).
- */
-const fonts = [
-  ["inter-latin", "inter", "inter-latin-opsz-normal"],
-  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
-  ["inter-greek", "inter", "inter-greek-opsz-normal"],
-  ["mono-greek", "jetbrains-mono", "jetbrains-mono-greek-wght-normal"],
-] as const;
-const preload = fonts.map(([name]) => name);
+const preload = fonts.map(([name]) => fontPath[name]!);
 const js = `<script>document.documentElement.classList.add("js")</script>`;
 const head = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`;
 const footer: Shell["footer"] = {
@@ -218,6 +246,7 @@ emit(
     body: `<section class="missing"><div class="wrap"><p class="kick"><span class="joint on" aria-hidden="true"></span>LinalgError::IncompatibleShapes</p><h1 class="d2">This page is <em class="g">out of bounds</em>.</h1><p class="lede">Nothing at this address. Nothing was changed, and the fix is one step back.</p><div class="cta"><a class="btn go" href="/">Go to the overview${icon("right")}</a></div></div></section>`,
     head: `${js}<link rel="stylesheet" href="${homeCss}">`,
     solid: true,
+    fonts: [fontPath["inter-latin"]!],
     version: asset,
     release: facts.version,
     footer,
@@ -225,16 +254,13 @@ emit(
 );
 
 /* ---------- Files ---------- */
+// home.css is part of the hashed stylesheet; site.css and site.js went to /assets/ under their hashes.
 cpSync(join(root, "static"), out, {
   recursive: true,
-  filter: (from) => !from.endsWith("home.css") && !from.includes(`${join(root, "static", "data")}`),
+  filter: (from) =>
+    !from.endsWith("home.css") && ![join(root, "static", "site.css"), join(root, "static", "site.js")].includes(from) && !from.includes(`${join(root, "static", "data")}`),
 });
 if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true });
-for (const [font, pkg, file] of fonts) {
-  const dir = join(root, "node_modules/@fontsource-variable", pkg);
-  emit(`fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
-  if (!existsSync(join(out, `fonts/${pkg}-license.txt`))) emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
-}
 emit(
   "sitemap.xml",
   `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${["/", ...chapters.map((c) => `/${c.id}/`)]
@@ -242,10 +268,27 @@ emit(
     .join("")}</urlset>`,
 );
 emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
+// Scripts, recorded data and drawings each go beside a copy compressed with brotli at its highest
+// setting, which worker.js sends to browsers that accept it, as it does the engines: 6-15% smaller
+// than the CDN's on-the-fly zstd. The stylesheets are left to the CDN: on a slow phone link a
+// smaller home.css finishes ahead of the JetBrains Mono preload, and the first paint, which waits
+// for the stylesheets and not the fonts, then sets the mono text in a fallback face first.
+let textBytes = 0;
+let packedBytes = 0;
+for (const path of new Bun.Glob("**/*.{js,json,svg}").scanSync({ cwd: out })) {
+  const bytes = readFileSync(join(out, path));
+  const br = brotliCompressSync(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: constants.BROTLI_MAX_QUALITY, [constants.BROTLI_PARAM_SIZE_HINT]: bytes.length } });
+  if (br.length >= bytes.length) continue;
+  emit(`${path}.br`, br);
+  textBytes += bytes.length;
+  packedBytes += br.length;
+}
+// Kept for a year: only addresses whose name carries the hash of their bytes. The fonts' licence
+// texts keep plain names, so /fonts/ is kept for its .woff2 files alone.
 emit(
   "_headers",
-  ["/assets/*", "/fonts/*", "/wasm/*", "/data/*", "/home.*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
+  ["/assets/*", "/fonts/*.woff2", "/wasm/*", "/data/*", "/home.*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
 );
 console.log(
-  `Built ${out}${only ? ` (hero + ${only} only)` : ""}: engine ${wasm} (${Math.round(wasmBytes.length / 1024)} KB), gallery engine ${live.path} (${Math.round(live.bytes.length / 1024)} KB, ${Math.round(live.br.length / 1024)} KB brotli), ${Object.keys(data).length} recorded datasets, ${figureNames.length} figures, client ${client}.`,
+  `Built ${out}${only ? ` (hero + ${only} only)` : ""}: engine ${wasm} (${Math.round(wasmBytes.length / 1024)} KB), gallery engine ${live.path} (${Math.round(live.bytes.length / 1024)} KB, ${Math.round(live.br.length / 1024)} KB brotli), ${Object.keys(data).length} recorded datasets, ${figureNames.length} figures, client ${client}; text ${Math.round(textBytes / 1024)} KB, ${Math.round(packedBytes / 1024)} KB brotli.`,
 );

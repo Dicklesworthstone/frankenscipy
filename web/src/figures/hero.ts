@@ -2,7 +2,7 @@
  * The hero: four families of curves computed by FrankenSciPy in this tab and compared, value by
  * value, with what SciPy 1.17.1 returned for the same inputs when the page was built.
  */
-import { call, decodeAll } from "../client/engine";
+import { call, decodeAll, warm } from "../client/engine";
 import { recorded } from "../client/data";
 import { $, $$, agreement, doubles, embedded, exact, fmt, loop, reduced, sci, seg, sig, ulps, viridis } from "./lib";
 import { baseline, nearest, ridge, ridgeAt, ridgeTone, scaleFor, VIEW, xAt } from "./_ridges";
@@ -119,6 +119,9 @@ export default async function mount(root: HTMLElement) {
     cap.textContent = `${fam.about}: 20 ridges of 300 points.`;
     root.dataset.family = id;
     delete root.dataset.live;
+    // The call below needs the engine as well as SciPy's values, so both downloads start now rather
+    // than one after the other. The engine is fetched once; later families find it compiled.
+    warm();
     const rec = await recorded<Rec>(`hero-${id}`);
     if (mine !== token) return;
     const scipy = doubles(rec.values);
