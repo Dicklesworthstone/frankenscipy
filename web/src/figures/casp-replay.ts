@@ -117,16 +117,20 @@ export default async function mount(root: HTMLElement) {
     );
   }
 
-  // The tiles play in when the reader reaches them, not while the figure loads off screen.
+  // The tiles play in when the reader reaches them, not while the figure loads off screen. After
+  // that the observer has nothing left to do: `visible` stays true, and each new answer plays its
+  // tiles in by itself (run), so it lets the figure go rather than being checked every frame.
   let visible = false;
-  new IntersectionObserver(
+  const seen = new IntersectionObserver(
     (entries) => {
       if (!entries.some((e) => e.isIntersecting)) return;
+      seen.disconnect();
       visible = true;
       svg.classList.add("run");
     },
     { threshold: 0.2 },
-  ).observe(svg);
+  );
+  seen.observe(svg);
 
   new ResizeObserver(() => {
     if (!svg.isConnected) return;
