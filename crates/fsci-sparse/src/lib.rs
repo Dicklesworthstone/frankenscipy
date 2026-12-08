@@ -18,6 +18,8 @@
 
 pub mod audit;
 pub mod construct;
+mod exponential;
+pub use exponential::expm_sparse;
 pub mod formats;
 pub mod interface;
 #[cfg(feature = "npz")]
