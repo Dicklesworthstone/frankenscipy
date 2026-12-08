@@ -19529,7 +19529,7 @@ fn spmm_row_chunk(
             let v = acc[j];
             seen[j] = false;
             acc[j] = 0.0;
-            if v.abs() > 0.0 {
+            if v != 0.0 {
                 if let Some(prev) = prev_col {
                     sorted_indices &= prev < j;
                 }
@@ -19588,7 +19588,7 @@ fn spmm_row_counts_chunk(
             let v = acc[j];
             seen[j] = false;
             acc[j] = 0.0;
-            if v.abs() > 0.0 {
+            if v != 0.0 {
                 count += 1;
             }
         }
@@ -19817,7 +19817,7 @@ fn sparse_add_row_block(
 
         let mut count = 0usize;
         for (&j, &v) in &row_acc {
-            if v.abs() > 0.0 {
+            if v != 0.0 {
                 cols.push(j);
                 vals.push(v);
                 count += 1;
@@ -22081,6 +22081,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spmm_retains_nan_and_drops_only_exact_zeros() {
+        // Three NaN results: Inf * 0, Inf - Inf, and 0 * NaN.
+        let a = CsrMatrix::from_components(
+            Shape2D::new(4, 5),
+            vec![f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0],
+            vec![0, 1, 2, 3, 4],
+            vec![0, 1, 3, 4, 5],
+            false,
+        )
+        .unwrap();
+        let b = CsrMatrix::from_components(
+            Shape2D::new(5, 1),
+            vec![0.0, 1.0, 1.0, f64::NAN, 1.0],
+            vec![0; 5],
+            (0..=5).collect(),
+            false,
+        )
+        .unwrap();
+        let product = spmm(&a, &b);
+        assert_eq!(product.indptr(), &[0, 1, 2, 3, 3]);
+        assert_eq!(product.indices(), &[0, 0, 0]);
+        assert!(product.data().iter().all(|value| value.is_nan()));
+        assert_eq!(spmm_row_counts_chunk(&a, &b, 1, 5, 0, 4), [1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn sparse_add_retains_nan_and_drops_only_exact_zeros() {
+        let a = CsrMatrix::from_components(
+            Shape2D::new(1, 3),
+            vec![f64::INFINITY, 2.0, f64::NAN],
+            vec![0, 1, 2],
+            vec![0, 3],
+            false,
+        )
+        .unwrap();
+        let b = CsrMatrix::from_components(
+            a.shape(),
+            vec![f64::NEG_INFINITY, -2.0],
+            vec![0, 1],
+            vec![0, 2],
+            false,
+        )
+        .unwrap();
+        let sum = sparse_add(&a, &b);
+        assert_eq!(sum.indices(), &[0, 2]);
+        assert!(sum.data().iter().all(|value| value.is_nan()));
     }
 
     #[test]
