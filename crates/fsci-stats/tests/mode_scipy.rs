@@ -10,9 +10,9 @@ use std::process::{Command, Stdio};
 use fsci_stats::{
     Arcsine, Argus, ContinuousDistribution, CrystalBall, ExponNorm, ExponPow, ExponWeibull,
     FatigueLife, FoldedCauchy, FoldedNormal, GenLogistic, GenNorm, Gompertz, HalfGenNorm,
-    InverseGaussian, JohnsonSU, Kappa3, LaplaceAsymmetric, LocationScale, LogGamma, Moyal,
-    Pearson3, PowerLognorm, PowerNorm, RecipInvGauss, Rice, SkewCauchy, SkewNorm, Trapezoid,
-    TruncExpon, TruncNormal, TruncPareto, TruncWeibullMin,
+    InverseGaussian, JohnsonSB, JohnsonSU, Kappa3, LaplaceAsymmetric, LocationScale, LogGamma, Moyal,
+    Pearson3, PowerLognorm, PowerNorm, RDist, RecipInvGauss, Rice, SkewCauchy, SkewNorm, Trapezoid,
+    TruncExpon, TruncNormal, TruncPareto, TruncWeibullMin, TukeyLambda,
 };
 
 struct ModeCase {
@@ -888,4 +888,71 @@ fn numerical_modes_match_live_scipy_density_maxima() {
 #[test]
 fn additional_distribution_modes_match_live_scipy_density_maxima() {
     compare_modes_to_live_scipy(additional_mode_cases(), 55, 9);
+}
+
+#[test]
+fn bounded_family_modes_respect_unique_and_tied_maxima() {
+    let critical = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(JohnsonSB::new(0.0, critical.next_down()).mode().is_nan());
+    assert_eq!(JohnsonSB::new(0.0, critical).mode(), 0.5);
+    for (a, b) in [(0.2, 0.5), (1.0, 2.0), (0.1, critical)] {
+        let left = JohnsonSB::new(a, b);
+        let right = JohnsonSB::new(-a, b);
+        let x = left.mode();
+        assert!(0.0 < x && x < 0.5);
+        assert!((x + right.mode() - 1.0).abs() < 2e-15);
+        for i in 1..1000 {
+            assert!(left.logpdf(x) >= left.logpdf(f64::from(i) / 1000.0) - 1e-14);
+        }
+    }
+    assert_eq!(JohnsonSB::new(1.0, 1e-300).mode(), 0.0);
+    assert_eq!(JohnsonSB::new(-1.0, 1e-300).mode(), 1.0);
+    assert_eq!(JohnsonSB::new(1.0, 1e300).mode(), 0.5);
+    assert!((JohnsonSB::new(1e300, 1e300).mode() - 1.0 / (1.0 + 1.0_f64.exp())).abs() < 1e-15);
+    for c in [0.0, 0.25, 1.0] {
+        assert_eq!(Trapezoid::new(c, c, -2.0, 4.0).mode(), -2.0 + 4.0 * c);
+    }
+    assert!(Trapezoid::new(0.25, 0.2500001, 0.0, 1.0).mode().is_nan());
+    assert_eq!(RDist::new(2.0_f64.next_up()).mode(), 0.0);
+    for c in [0.5, 2.0] {
+        assert!(RDist::new(c).mode().is_nan());
+    }
+    for lam in [-5.0, 0.0, 1.0_f64.next_down(), 2.0_f64.next_up()] {
+        assert_eq!(TukeyLambda::new(lam).mode(), 0.0);
+    }
+    for lam in [1.0, 1.5, 2.0, f64::NAN] {
+        assert!(TukeyLambda::new(lam).mode().is_nan());
+    }
+}
+
+#[test]
+fn bounded_family_modes_match_live_scipy_density_maxima() {
+    let mut cases = Vec::new();
+    for (a, b) in [(1.0, 1.0), (-0.4, 0.6), (0.4, 0.6), (0.0, 2.0)] {
+        cases.push(case(
+            "johnsonsb",
+            vec![a, b],
+            JohnsonSB::new(a, b),
+            0.0,
+            1.0,
+        ));
+    }
+    cases.push(case(
+        "trapezoid",
+        vec![0.25, 0.25],
+        Trapezoid::new(0.25, 0.25, 0.0, 1.0),
+        0.0,
+        1.0,
+    ));
+    cases.push(case("rdist", vec![3.0], RDist::new(3.0), -1.0, 1.0));
+    for lam in [-0.5, 0.5, 3.0] {
+        cases.push(case(
+            "tukeylambda",
+            vec![lam],
+            TukeyLambda::new(lam),
+            -1.0,
+            1.0,
+        ));
+    }
+    compare_modes_to_live_scipy(cases, 9, 4);
 }

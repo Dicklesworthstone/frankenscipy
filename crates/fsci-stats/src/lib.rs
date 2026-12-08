@@ -19609,6 +19609,20 @@ impl Trapezoid {
 }
 
 impl ContinuousDistribution for Trapezoid {
+    fn mode(&self) -> f64 {
+        // A plateau collapses to a unique triangular peak exactly when c=d.
+        if self.c == self.d
+            && (0.0..=1.0).contains(&self.c)
+            && self.scale.is_finite()
+            && self.scale > 0.0
+            && self.loc.is_finite()
+        {
+            self.scale.mul_add(self.c, self.loc)
+        } else {
+            f64::NAN
+        }
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
@@ -21333,6 +21347,52 @@ impl JohnsonSB {
 }
 
 impl ContinuousDistribution for JohnsonSB {
+    fn mode(&self) -> f64 {
+        let (a, b) = (self.a.abs(), self.b);
+        if !a.is_finite() || !b.is_finite() || b <= 0.0 {
+            return f64::NAN;
+        }
+        let curvature = (-b).mul_add(b, 0.5);
+        if a == 0.0 {
+            return if curvature <= 0.0 { 0.5 } else { f64::NAN };
+        }
+
+        // With t = |logit(x)|, reflection selects the half containing
+        // the global peak (the normal exponent favors logit opposite a).
+        // Its score is b*a + tanh(t/2) - b²*t, concave on t>=0 with
+        // a positive intercept and exactly one positive zero.
+        let score = |t: f64| {
+            if b >= 1.0 {
+                // Divide by b² before evaluating so large shapes stay finite.
+                (a / b - t) + ((0.5 * t).tanh() / b) / b
+            } else if t < 0.01 {
+                // Retain the cubic term at the symmetric bifurcation.
+                let t2 = t * t;
+                let nonlinear = t2 * (-1.0 / 24.0 + t2 * (1.0 / 240.0 - t2 * 17.0 / 40320.0));
+                b.mul_add(a, t * (curvature + nonlinear))
+            } else {
+                b.mul_add(a, (-b * t).mul_add(b, (0.5 * t).tanh()))
+            }
+        };
+        // Outside this logit interval the correctly rounded mode is 0 or 1.
+        let mut high = 750.0;
+        let mut low = 0.0;
+        if score(high) < 0.0 {
+            for _ in 0..96 {
+                let mid = low + (high - low) * 0.5;
+                if mid == low || mid == high {
+                    break;
+                }
+                if score(mid) > 0.0 {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+        }
+        Self::expit(if self.a > 0.0 { -high } else { high })
+    }
+
     fn pdf(&self, x: f64) -> f64 {
         if x <= 0.0 || x >= 1.0 {
             return 0.0;
@@ -31457,6 +31517,15 @@ impl RDist {
 }
 
 impl ContinuousDistribution for RDist {
+    fn mode(&self) -> f64 {
+        // (1-x²)^(c/2-1) has a central peak, a plateau, or two equal poles.
+        if self.c.is_finite() && self.c > 2.0 {
+            0.0
+        } else {
+            f64::NAN
+        }
+    }
+
     fn pdf(&self, x: f64) -> f64 {
         if !(-1.0..=1.0).contains(&x) {
             return 0.0;
@@ -32856,6 +32925,17 @@ impl TukeyLambda {
 }
 
 impl ContinuousDistribution for TukeyLambda {
+    fn mode(&self) -> f64 {
+        // At quantile p, the reciprocal density is p^(lam-1)+(1-p)^(lam-1).
+        // It is strictly convex for lam<1 or lam>2, constant at 1 and 2,
+        // and strictly concave (two symmetric maxima of density) in between.
+        if self.lam.is_finite() && !(1.0..=2.0).contains(&self.lam) {
+            0.0
+        } else {
+            f64::NAN
+        }
+    }
+
     fn ppf_isf_is_cheap(&self) -> bool {
         true
     }
