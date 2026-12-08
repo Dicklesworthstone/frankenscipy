@@ -388,6 +388,79 @@ impl LeastSquaresJacobian {
         }
     }
 
+    /// Differentiate a complex continuation with a known Jacobian sparsity pattern.
+    /// Parameters with disjoint residual dependencies share a single model call.
+    /// The Jacobian stays in CSR format and TRF and Dogbox select LSMR by default.
+    /// Every potentially nonzero derivative must appear in the pattern.
+    /// The model and relative steps have the same requirements as [`Self::complex_step`].
+    pub fn sparse_complex_step<F>(
+        model: F,
+        sparsity: JacobianSparsity,
+        rel_step: Option<DiffStep>,
+    ) -> Self
+    where
+        F: Fn(&[(f64, f64)]) -> Vec<(f64, f64)> + Send + Sync + 'static,
+    {
+        Self::try_sparse_complex_step(move |x| Ok(model(x)), sparsity, rel_step)
+    }
+
+    /// Fallible version of [`Self::sparse_complex_step`]. A model error stops the fit.
+    pub fn try_sparse_complex_step<F>(
+        model: F,
+        sparsity: JacobianSparsity,
+        rel_step: Option<DiffStep>,
+    ) -> Self
+    where
+        F: Fn(&[(f64, f64)]) -> Result<Vec<(f64, f64)>, OptError> + Send + Sync + 'static,
+    {
+        Self::try_new_sparse(move |x| {
+            if x.len() != sparsity.shape.cols {
+                return Err(OptError::InvalidArgument {
+                    detail: format!("complex-step sparsity must have {} columns", x.len()),
+                });
+            }
+            let steps = complex_steps(x, rel_step.as_ref())?;
+            let mut point: Vec<_> = x.iter().map(|&value| (value, 0.0)).collect();
+            let mut data = vec![0.0; sparsity.nnz()];
+            for group in &sparsity.groups {
+                for &column in group {
+                    point[column].1 = steps[column];
+                }
+                let sample = model(&point)?;
+                if sample.len() != sparsity.shape.rows {
+                    return Err(OptError::InvalidArgument {
+                        detail: format!(
+                            "complex-step model returned {} residuals; expected {}",
+                            sample.len(),
+                            sparsity.shape.rows
+                        ),
+                    });
+                }
+                if sample
+                    .iter()
+                    .any(|(re, im)| !re.is_finite() || !im.is_finite())
+                {
+                    return Err(OptError::NonFiniteInput {
+                        detail: String::from("nonfinite complex-step model value"),
+                    });
+                }
+                for &column in group {
+                    for &(row, index) in &sparsity.column_entries[column] {
+                        data[index] = sample[row].1 / steps[column];
+                    }
+                    point[column].1 = 0.0;
+                }
+            }
+            Ok(CsrMatrix::from_components(
+                sparsity.shape,
+                data,
+                sparsity.indices.clone(),
+                sparsity.indptr.clone(),
+                true,
+            )?)
+        })
+    }
+
     /// Supply an analytic CSR Jacobian. The automatic trust-region solver
     /// selects LSMR; all subsequent scaling and products retain sparse storage.
     /// Duplicate entries are summed and unsorted rows are canonicalized before
@@ -1636,32 +1709,10 @@ fn complex_step_jacobian<F>(
 where
     F: Fn(&[(f64, f64)]) -> Result<Vec<(f64, f64)>, OptError>,
 {
-    if x.is_empty() {
-        return Err(OptError::InvalidArgument {
-            detail: String::from("complex-step differentiation requires at least one parameter"),
-        });
-    }
-    if let Some(step) = rel_step {
-        step.validate(x.len())?;
-    }
-    if x.iter().any(|value| !value.is_finite()) {
-        return Err(OptError::NonFiniteInput {
-            detail: String::from("complex-step parameters must be finite"),
-        });
-    }
+    let steps = complex_steps(x, rel_step)?;
     let mut point: Vec<_> = x.iter().map(|&value| (value, 0.0)).collect();
     let mut jacobian = Vec::new();
-    for (column, &value) in x.iter().enumerate() {
-        let h = fd_step_scipy(
-            value,
-            FiniteDiffMethod::TwoPoint,
-            rel_step.map(|step| step.for_parameter(column)),
-        );
-        if !h.is_finite() {
-            return Err(OptError::InvalidArgument {
-                detail: format!("complex-step perturbation overflows at parameter {column}"),
-            });
-        }
+    for (column, h) in steps.into_iter().enumerate() {
         point[column].1 = h;
         let sample = model(&point)?;
         point[column].1 = 0.0;
@@ -1685,6 +1736,37 @@ where
         }
     }
     Ok(jacobian)
+}
+
+fn complex_steps(x: &[f64], rel_step: Option<&DiffStep>) -> Result<Vec<f64>, OptError> {
+    if x.is_empty() {
+        return Err(OptError::InvalidArgument {
+            detail: String::from("complex-step differentiation requires at least one parameter"),
+        });
+    }
+    if let Some(step) = rel_step {
+        step.validate(x.len())?;
+    }
+    if x.iter().any(|value| !value.is_finite()) {
+        return Err(OptError::NonFiniteInput {
+            detail: String::from("complex-step parameters must be finite"),
+        });
+    }
+    let mut steps = Vec::with_capacity(x.len());
+    for (column, &value) in x.iter().enumerate() {
+        let h = fd_step_scipy(
+            value,
+            FiniteDiffMethod::TwoPoint,
+            rel_step.map(|step| step.for_parameter(column)),
+        );
+        if !h.is_finite() {
+            return Err(OptError::InvalidArgument {
+                detail: format!("complex-step perturbation overflows at parameter {column}"),
+            });
+        }
+        steps.push(h);
+    }
+    Ok(steps)
 }
 
 /// Bound-aware, representable points shared by dense and grouped Jacobians.
@@ -7110,6 +7192,96 @@ mod tests {
             assert!((fit.x[1] - expected[1]).abs() < 1e-7, "{fit:?}");
             assert_eq!(calls.load(Ordering::Relaxed), 2 * fit.njev);
         }
+    }
+
+    #[test]
+    fn sparse_complex_step_decodes_colored_columns() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        // Columns 0 and 2 can share a color; column 3 is structurally empty.
+        let pattern = JacobianSparsity::from_rows(vec![vec![1, 0], vec![1, 2], vec![]], 4).unwrap();
+        let jac = LeastSquaresJacobian::sparse_complex_step(
+            move |x| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                vec![
+                    (
+                        x[0].0 * x[1].0 - x[0].1 * x[1].1,
+                        x[0].0 * x[1].1 + x[0].1 * x[1].0,
+                    ),
+                    (x[1].0 + 4.0 * x[2].0, x[1].1 + 4.0 * x[2].1),
+                    (5.0, 0.0),
+                ]
+            },
+            pattern,
+            Some(DiffStep::Scalar(-1e-6)),
+        );
+        let matrix = jac.evaluate(&[2.0, -3.0, 0.0, 11.0], 3).unwrap();
+        let LeastSquaresMatrix::Sparse(csr) = matrix else {
+            panic!("expected CSR");
+        };
+        assert_eq!(csr.indptr(), &[0, 2, 4, 4]);
+        assert_eq!(csr.indices(), &[0, 1, 1, 2]);
+        assert_eq!(csr.data(), &[-3.0, 2.0, 1.0, 4.0]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn sparse_complex_step_solves_diagonal_fits_in_one_sample_per_jacobian() {
+        for method in [LeastSquaresMethod::Trf, LeastSquaresMethod::Dogbox] {
+            let n = 1000;
+            let pattern =
+                JacobianSparsity::from_rows((0..n).map(|i| vec![i]).collect(), n).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            let jac = LeastSquaresJacobian::sparse_complex_step(
+                move |x| {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    x.iter()
+                        .map(|&(re, im)| (re * re - im * im - 4.0, 2.0 * re * im))
+                        .collect()
+                },
+                pattern,
+                None,
+            );
+            let result = least_squares(
+                |x| x.iter().map(|v| v * v - 4.0).collect(),
+                &vec![1.0; n],
+                LeastSquaresOptions {
+                    method: Some(method),
+                    jac: Some(jac),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(result.success);
+            assert!(result.x.iter().all(|&v| (v - 2.0).abs() < 1e-8));
+            assert!(matches!(result.jac, LeastSquaresMatrix::Sparse(_)));
+            assert_eq!(calls.load(Ordering::Relaxed), result.njev);
+        }
+    }
+
+    #[test]
+    fn sparse_complex_step_checks_samples_and_preserves_model_errors() {
+        let pattern = JacobianSparsity::from_rows(vec![vec![0], vec![]], 1).unwrap();
+        // A nonfinite model value is invalid even in a structurally empty row.
+        for sample in [vec![(1.0, 0.0)], vec![(1.0, 0.0), (f64::NAN, 0.0)]] {
+            let jac = LeastSquaresJacobian::sparse_complex_step(
+                move |_| sample.clone(),
+                pattern.clone(),
+                None,
+            );
+            assert!(jac.evaluate(&[1.0], 2).is_err());
+        }
+        let error = OptError::InvalidArgument {
+            detail: String::from("inner model failed"),
+        };
+        let returned = error.clone();
+        let jac = LeastSquaresJacobian::try_sparse_complex_step(
+            move |_| Err(returned.clone()),
+            pattern,
+            None,
+        );
+        assert_eq!(jac.evaluate(&[1.0], 2).unwrap_err(), error);
     }
 
     #[test]
