@@ -8,15 +8,14 @@
 //! - `kmeans`: fsci-cluster's `kmeans2` from the page's initial centroids (SciPy's
 //!   `minit='matrix'`), once for the answer compared with SciPy, and one iteration at a time
 //!   for the drawing, until the labels stop changing.
-//! - `edges`: fsci-ndimage's Gaussian smoothing (`gaussian_filter1d` along each axis, as SciPy's
-//!   `gaussian_filter` runs it), then `generic_gradient_magnitude` with `sobel` along both axes,
+//! - `edges`: fsci-ndimage's Gaussian smoothing (`gaussian_filter`), then `generic_gradient_magnitude` with `sobel` along both axes,
 //!   and `label` of the strongest edges.
 //!
 //! tools/rec_live_space.py records SciPy's answers for the default inputs and draws the still
 //! with the same polygon construction as `cell` here.
 
 use fsci_cluster::{kmeans2, vq};
-use fsci_ndimage::{BoundaryMode, NdArray, gaussian_filter1d, generic_gradient_magnitude, label, sobel};
+use fsci_ndimage::{BoundaryMode, NdArray, gaussian_filter, generic_gradient_magnitude, label, sobel};
 use fsci_spatial::{ConvexHull, Delaunay, KDTree, Voronoi};
 use serde_json::{Value, json};
 
@@ -340,11 +339,7 @@ fn edges(req: &Value) -> Result<Value, String> {
     let img = NdArray::new(pixels.iter().map(|&p| f64::from(p)).collect(), vec![h, w]).map_err(|e| format!("{e}"))?;
 
     let (found, ms) = timed(|| -> Result<(NdArray, f64, usize), String> {
-        // SciPy's gaussian_filter is gaussian_filter1d along each axis in turn, and so is this.
-        // fsci-ndimage's `gaussian_filter` takes a 2-D fast path for mode 'reflect' that starts a
-        // scoped thread even when it needs only one, which a browser's WASI cannot do.
-        let rows = gaussian_filter1d(&img, sigma, 0, 0, BoundaryMode::Reflect, 0.0).map_err(|e| format!("gaussian_filter1d: {e}"))?;
-        let smooth = gaussian_filter1d(&rows, sigma, 1, 0, BoundaryMode::Reflect, 0.0).map_err(|e| format!("gaussian_filter1d: {e}"))?;
+        let smooth = gaussian_filter(&img, sigma, BoundaryMode::Reflect, 0.0).map_err(|e| format!("gaussian_filter: {e}"))?;
         let shape = smooth.shape.clone();
         let mag = generic_gradient_magnitude(&smooth, |a, axis| {
             sobel(a, axis, BoundaryMode::Reflect, 0.0).unwrap_or_else(|_| NdArray::zeros(shape.clone()))

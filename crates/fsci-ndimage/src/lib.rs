@@ -359,7 +359,9 @@ fn gaussian_filter_2d_reflect_order0(input: &NdArray, sigma: f64) -> Result<NdAr
     // only winning from 512² up (work ≈ 4.5M). Require ~2M pixel·tap work before
     // going parallel; byte-identical (thread count never changes the result).
     let par_work = (input.size() as u64).saturating_mul(kernel_len as u64);
-    let nthreads = if par_work < (1 << 21) {
+    let nthreads = if cfg!(all(target_family = "wasm", not(target_feature = "atomics")))
+        || par_work < (1 << 21)
+    {
         1
     } else {
         ndimage_filter_thread_count(input.size(), kernel_len)
@@ -374,105 +376,109 @@ fn gaussian_filter_2d_reflect_order0(input: &NdArray, sigma: f64) -> Result<NdAr
     let kernel = kernel.as_slice();
     let row_sources = row_sources.as_slice();
     let col_sources = col_sources.as_slice();
-    std::thread::scope(|scope| {
-        for (chunk_idx, output_chunk) in output.chunks_mut(row_chunk * cols).enumerate() {
-            let start_row = chunk_idx * row_chunk;
-            scope.spawn(move || {
-                let mut scratch_chunk = vec![0.0; output_chunk.len()];
-                for (local_row, scratch_row) in scratch_chunk.chunks_mut(cols).enumerate() {
-                    let row = start_row + local_row;
-                    let row_plan = &row_sources[row * kernel_len..(row + 1) * kernel_len];
+    let filter_rows = |start_row: usize, output_chunk: &mut [f64]| {
+        let mut scratch_chunk = vec![0.0; output_chunk.len()];
+        for (local_row, scratch_row) in scratch_chunk.chunks_mut(cols).enumerate() {
+            let row = start_row + local_row;
+            let row_plan = &row_sources[row * kernel_len..(row + 1) * kernel_len];
+            if axpy {
+                let center_base = row_plan[mid] * cols;
+                let center_weight = kernel[mid];
+                for (slot, &x) in scratch_row
+                    .iter_mut()
+                    .zip(&input_data[center_base..center_base + cols])
+                {
+                    *slot = center_weight * x;
+                }
+                for offset in 1..=mid {
+                    let lo_tap = mid - offset;
+                    let weight = kernel[lo_tap];
+                    let hi_base = row_plan[mid + offset] * cols;
+                    let lo_base = row_plan[lo_tap] * cols;
+                    let hi_row = &input_data[hi_base..hi_base + cols];
+                    let lo_row = &input_data[lo_base..lo_base + cols];
+                    for ((slot, &hi), &lo) in scratch_row.iter_mut().zip(hi_row).zip(lo_row) {
+                        *slot += weight * (hi + lo);
+                    }
+                }
+            } else {
+                for (col, slot) in scratch_row.iter_mut().enumerate() {
+                    let mut sum = 0.0;
+                    for (&weight, &src_row) in kernel.iter().zip(row_plan) {
+                        sum += weight * input_data[src_row * cols + col];
+                    }
+                    *slot = sum;
+                }
+            }
+        }
+
+        let scratch_data = scratch_chunk.as_slice();
+        // Interior columns [mid, cols-mid) are reflection-free (col_plan is the
+        // identity offset there), so the symmetric fold collapses to a contiguous
+        // axpy across the row — auto-vectorizable, unlike the per-pixel/per-tap
+        // gather. Byte-identical: each output column accumulates center then
+        // offset 1..=mid in the same order as the per-pixel path. Boundary columns
+        // keep the reflected col_plan path. (Mirrors the row pass's axpy form.)
+        let interior_axpy = axpy && cols > 2 * mid;
+        for (local_row, output_row) in output_chunk.chunks_mut(cols).enumerate() {
+            let row_base = local_row * cols;
+            if interior_axpy {
+                let s = &scratch_data[row_base..row_base + cols];
+                let hi = cols - mid;
+                let cw = kernel[mid];
+                for col in mid..hi {
+                    output_row[col] = cw * s[col];
+                }
+                for offset in 1..=mid {
+                    let w = kernel[mid - offset];
+                    for col in mid..hi {
+                        output_row[col] += w * (s[col + offset] + s[col - offset]);
+                    }
+                }
+                for col in (0..mid).chain(hi..cols) {
+                    let col_plan = &col_sources[col * kernel_len..(col + 1) * kernel_len];
+                    let mut sum = cw * scratch_data[row_base + col_plan[mid]];
+                    for offset in 1..=mid {
+                        let lo_tap = mid - offset;
+                        sum += kernel[lo_tap]
+                            * (scratch_data[row_base + col_plan[mid + offset]]
+                                + scratch_data[row_base + col_plan[lo_tap]]);
+                    }
+                    output_row[col] = sum;
+                }
+            } else {
+                for (col, slot) in output_row.iter_mut().enumerate() {
+                    let col_plan = &col_sources[col * kernel_len..(col + 1) * kernel_len];
                     if axpy {
-                        let center_base = row_plan[mid] * cols;
-                        let center_weight = kernel[mid];
-                        for (slot, &x) in scratch_row
-                            .iter_mut()
-                            .zip(&input_data[center_base..center_base + cols])
-                        {
-                            *slot = center_weight * x;
-                        }
+                        let mut sum = kernel[mid] * scratch_data[row_base + col_plan[mid]];
                         for offset in 1..=mid {
                             let lo_tap = mid - offset;
-                            let weight = kernel[lo_tap];
-                            let hi_base = row_plan[mid + offset] * cols;
-                            let lo_base = row_plan[lo_tap] * cols;
-                            let hi_row = &input_data[hi_base..hi_base + cols];
-                            let lo_row = &input_data[lo_base..lo_base + cols];
-                            for ((slot, &hi), &lo) in scratch_row.iter_mut().zip(hi_row).zip(lo_row)
-                            {
-                                *slot += weight * (hi + lo);
-                            }
+                            sum += kernel[lo_tap]
+                                * (scratch_data[row_base + col_plan[mid + offset]]
+                                    + scratch_data[row_base + col_plan[lo_tap]]);
                         }
+                        *slot = sum;
                     } else {
-                        for (col, slot) in scratch_row.iter_mut().enumerate() {
-                            let mut sum = 0.0;
-                            for (&weight, &src_row) in kernel.iter().zip(row_plan) {
-                                sum += weight * input_data[src_row * cols + col];
-                            }
-                            *slot = sum;
+                        let mut sum = 0.0;
+                        for (&weight, &src_col) in kernel.iter().zip(col_plan) {
+                            sum += weight * scratch_data[row_base + src_col];
                         }
+                        *slot = sum;
                     }
                 }
-
-                let scratch_data = scratch_chunk.as_slice();
-                // Interior columns [mid, cols-mid) are reflection-free (col_plan is the
-                // identity offset there), so the symmetric fold collapses to a contiguous
-                // axpy across the row — auto-vectorizable, unlike the per-pixel/per-tap
-                // gather. Byte-identical: each output column accumulates center then
-                // offset 1..=mid in the same order as the per-pixel path. Boundary columns
-                // keep the reflected col_plan path. (Mirrors the row pass's axpy form.)
-                let interior_axpy = axpy && cols > 2 * mid;
-                for (local_row, output_row) in output_chunk.chunks_mut(cols).enumerate() {
-                    let row_base = local_row * cols;
-                    if interior_axpy {
-                        let s = &scratch_data[row_base..row_base + cols];
-                        let hi = cols - mid;
-                        let cw = kernel[mid];
-                        for col in mid..hi {
-                            output_row[col] = cw * s[col];
-                        }
-                        for offset in 1..=mid {
-                            let w = kernel[mid - offset];
-                            for col in mid..hi {
-                                output_row[col] += w * (s[col + offset] + s[col - offset]);
-                            }
-                        }
-                        for col in (0..mid).chain(hi..cols) {
-                            let col_plan = &col_sources[col * kernel_len..(col + 1) * kernel_len];
-                            let mut sum = cw * scratch_data[row_base + col_plan[mid]];
-                            for offset in 1..=mid {
-                                let lo_tap = mid - offset;
-                                sum += kernel[lo_tap]
-                                    * (scratch_data[row_base + col_plan[mid + offset]]
-                                        + scratch_data[row_base + col_plan[lo_tap]]);
-                            }
-                            output_row[col] = sum;
-                        }
-                    } else {
-                        for (col, slot) in output_row.iter_mut().enumerate() {
-                            let col_plan = &col_sources[col * kernel_len..(col + 1) * kernel_len];
-                            if axpy {
-                                let mut sum = kernel[mid] * scratch_data[row_base + col_plan[mid]];
-                                for offset in 1..=mid {
-                                    let lo_tap = mid - offset;
-                                    sum += kernel[lo_tap]
-                                        * (scratch_data[row_base + col_plan[mid + offset]]
-                                            + scratch_data[row_base + col_plan[lo_tap]]);
-                                }
-                                *slot = sum;
-                            } else {
-                                let mut sum = 0.0;
-                                for (&weight, &src_col) in kernel.iter().zip(col_plan) {
-                                    sum += weight * scratch_data[row_base + src_col];
-                                }
-                                *slot = sum;
-                            }
-                        }
-                    }
-                }
-            });
+            }
         }
-    });
+    };
+    if nthreads == 1 {
+        filter_rows(0, &mut output);
+    } else {
+        std::thread::scope(|scope| {
+            for (chunk_idx, chunk) in output.chunks_mut(row_chunk * cols).enumerate() {
+                let filter_rows = &filter_rows;
+                scope.spawn(move || filter_rows(chunk_idx * row_chunk, chunk));
+            }
+        });
+    }
 
     NdArray::new(output, input.shape.clone())
 }
@@ -15631,6 +15637,32 @@ mod tests {
                 "minmax A/B size={size}: deque={dq:.1}us hgw={hg:.1}us  speedup={:.2}x",
                 dq / hg
             );
+        }
+    }
+
+    #[test]
+    fn gaussian_filter_reflected_corner_impulse() {
+        // This small image selects one worker, including on threadless WASI.
+        let mut image = NdArray::zeros(vec![3, 4]);
+        image.data[0] = 1.0;
+        let filtered = gaussian_filter(&image, 1.0, BoundaryMode::Reflect, 0.0).unwrap();
+        // scipy.ndimage.gaussian_filter on the same corner impulse.
+        let expected = [
+            0.4107719282857345,
+            0.18968682737078058,
+            0.037444165055830925,
+            0.003011994300352486,
+            0.18977260141418162,
+            0.0876334535185567,
+            0.01729883694847851,
+            0.0013915118207030355,
+            0.04037038531278235,
+            0.018642292187967858,
+            0.003679987036426246,
+            0.0002960167482052278,
+        ];
+        for (actual, reference) in filtered.data.iter().zip(expected) {
+            assert!((actual - reference).abs() < 2e-15);
         }
     }
 
