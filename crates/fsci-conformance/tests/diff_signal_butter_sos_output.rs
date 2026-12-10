@@ -5,13 +5,11 @@
 //!   * butter_with_output(Ba) reproduces scipy.signal.butter(output='ba')
 //!   * butter_with_output(Sos) returns SOS form whose product (via
 //!     fsci's sos2tf) matches the equivalent (b, a) from scipy
+//!   * SOS coefficients match scipy's nearest-pairing section order,
+//!     including a relative-only check of the first section's gain
+//!   * filtering a shared deterministic signal agrees with scipy's sosfilt
 //!   * butter_sos is a Sos-only convenience wrapper that returns the
 //!     same SOS as butter_with_output(Sos)
-//!
-//! The SOS-form parity is verified through sos2tf rather than direct
-//! coefficient match because SOS pairing and section ordering are
-//! implementation-dependent (scipy pairs by pole magnitude; the
-//! mathematical filter is the same up to permutation).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,12 +20,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fsci_conformance::{ArmCounts, CompareLedger};
 use fsci_signal::{
-    BaCoeffsOrSos, ButterOutput, FilterType, butter_sos, butter_with_output, sos2tf,
+    BaCoeffsOrSos, ButterOutput, FilterType, butter_sos, butter_with_output, sos2tf, sosfilt,
 };
 use serde::{Deserialize, Serialize};
 
 const PACKET_ID: &str = "FSCI-P2C-007";
 const ABS_TOL: f64 = 1.0e-9;
+const SOS_REL_TOL: f64 = 2.0e-12;
+const SOS_ABS_TOL: f64 = 2.0e-14;
+const FILTER_ABS_TOL: f64 = 2.0e-11;
 const REQUIRE_SCIPY_ENV: &str = "FSCI_REQUIRE_SCIPY_ORACLE";
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +42,7 @@ struct CasePoint {
 #[derive(Debug, Clone, Serialize)]
 struct OracleQuery {
     points: Vec<CasePoint>,
+    input: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,6 +51,8 @@ struct OraclePoint {
     case_id: String,
     b: Option<Vec<f64>>,
     a: Option<Vec<f64>>,
+    sos: Option<Vec<[f64; 6]>>,
+    filtered: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,14 +106,16 @@ fn ftype_from(s: &str) -> FilterType {
     match s {
         "lowpass" => FilterType::Lowpass,
         "highpass" => FilterType::Highpass,
+        "bandpass" => FilterType::Bandpass,
+        "bandstop" => FilterType::Bandstop,
         _ => panic!("unsupported btype {s}"),
     }
 }
 
 fn build_query() -> OracleQuery {
     let mut pts = Vec::new();
-    for order in [2_usize, 3, 4] {
-        for &wn in &[0.2_f64, 0.5, 0.7] {
+    for order in 1..=8 {
+        for &wn in &[0.02_f64, 0.2, 0.5, 0.7, 0.98] {
             pts.push(CasePoint {
                 case_id: format!("butter_low_order{order}_wn{wn}"),
                 order,
@@ -123,33 +129,70 @@ fn build_query() -> OracleQuery {
                 btype: "highpass".into(),
             });
         }
+        for wn in [[0.2, 0.4], [0.2, 0.21]] {
+            for btype in ["bandpass", "bandstop"] {
+                pts.push(CasePoint {
+                    case_id: format!("butter_{btype}_order{order}_wn{}_{}", wn[0], wn[1]),
+                    order,
+                    wn: wn.to_vec(),
+                    btype: btype.into(),
+                });
+            }
+        }
     }
-    OracleQuery { points: pts }
+    for order in [12, 16] {
+        for wn in [0.02, 0.98] {
+            for btype in ["lowpass", "highpass"] {
+                pts.push(CasePoint {
+                    case_id: format!("butter_{btype}_order{order}_wn{wn}"),
+                    order,
+                    wn: vec![wn],
+                    btype: btype.into(),
+                });
+            }
+        }
+    }
+    // Pass the exact same samples to both implementations, so the comparison
+    // measures the filters rather than differences between sin/cos libraries.
+    let input = (0..257)
+        .map(|i| {
+            let t = f64::from(i);
+            (0.09 * t).sin() + 0.35 * (0.83 * t).cos() + 0.2 * (2.97 * t).sin()
+        })
+        .collect();
+    OracleQuery { points: pts, input }
 }
 
 fn scipy_oracle_or_skip(q: &OracleQuery) -> Option<OracleResult> {
     let script = r#"
 import json, math, sys
 import numpy as np
-from scipy.signal import butter
+from scipy.signal import butter, sosfilt
 
 q = json.load(sys.stdin)
+x = np.asarray(q["input"], dtype=float)
 out = []
 for c in q["points"]:
     cid = c["case_id"]
+    point = {"case_id": cid, "b": None, "a": None, "sos": None, "filtered": None}
+    wn = c["wn"][0] if len(c["wn"]) == 1 else c["wn"]
     try:
-        wn = c["wn"][0] if len(c["wn"]) == 1 else c["wn"]
         b, a = butter(int(c["order"]), wn, c["btype"], output='ba')
-        if not np.all(np.isfinite(b)) or not np.all(np.isfinite(a)):
-            out.append({"case_id": cid, "b": None, "a": None})
-        else:
-            out.append({
-                "case_id": cid,
-                "b": [float(v) for v in b],
-                "a": [float(v) for v in a],
-            })
+        if np.all(np.isfinite(b)) and np.all(np.isfinite(a)):
+            point["b"] = b.tolist()
+            point["a"] = a.tolist()
     except Exception:
-        out.append({"case_id": cid, "b": None, "a": None})
+        pass
+    try:
+        sos = butter(int(c["order"]), wn, c["btype"], output='sos')
+        if np.all(np.isfinite(sos)):
+            point["sos"] = sos.tolist()
+        y = sosfilt(sos, x)
+        if np.all(np.isfinite(y)):
+            point["filtered"] = y.tolist()
+    except Exception:
+        pass
+    out.append(point)
 
 print(json.dumps({"points": out}))
 "#;
@@ -206,6 +249,24 @@ fn max_abs(a: &[f64], b: &[f64]) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
+fn sos_coefficient_close(actual: f64, expected: f64, abs_tol: f64) -> bool {
+    actual.is_finite()
+        && expected.is_finite()
+        && (actual - expected).abs() <= abs_tol + SOS_REL_TOL * expected.abs()
+}
+
+#[test]
+fn sos_gain_comparison_rejects_erased_tiny_gain() {
+    // At the edge cutoffs, the leading gain is much smaller than an absolute
+    // tolerance. Its dedicated relative check must detect a filter erased to zero.
+    let gain = 1.0e-24;
+    assert!(sos_coefficient_close(gain, gain, 0.0));
+    assert!(!sos_coefficient_close(0.0, gain, 0.0));
+    assert!(!sos_coefficient_close(gain * 1.001, gain, 0.0));
+    assert!(!sos_coefficient_close(f64::NAN, gain, 0.0));
+    assert!(!sos_coefficient_close(f64::INFINITY, gain, 0.0));
+}
+
 #[test]
 fn diff_signal_butter_sos_output() {
     let query = build_query();
@@ -223,6 +284,9 @@ fn diff_signal_butter_sos_output() {
             "ba_a",
             "sos_via_sos2tf_b",
             "sos_via_sos2tf_a",
+            "sos_coefficients",
+            "sos_first_gain",
+            "sos_filtered_output",
             "butter_sos_eq_with_output",
         ],
     );
@@ -305,12 +369,96 @@ fn diff_signal_butter_sos_output() {
                 note: note.clone(),
             });
         }
-        // sos_via_sos2tf check restricted to even orders. For odd N,
-        // fsci pads to even via a degenerate first section, producing
-        // an extra trailing/leading coefficient — the underlying
-        // filter is mathematically equivalent but the explicit
-        // coefficient list has different length from scipys.
-        if c.order.is_multiple_of(2) {
+
+        // Compare the actual SOS representation: a polynomial round trip can
+        // conceal a bad pole pairing and says little about filtering stability.
+        let coefficient_case = format!("{}_sos_coefficients", c.case_id);
+        let scipy_coefficients = o
+            .sos
+            .as_ref()
+            .map(|rows| rows.iter().flatten().copied().collect::<Vec<_>>());
+        let fsci_coefficients = sos
+            .as_ref()
+            .ok()
+            .map(|rows| rows.iter().flatten().copied().collect::<Vec<_>>());
+        if let Some((s, f)) = ledger.slices(
+            "sos_coefficients",
+            &coefficient_case,
+            scipy_coefficients.as_deref(),
+            fsci_coefficients.as_deref(),
+        ) {
+            let pass = f
+                .iter()
+                .zip(s)
+                .all(|(&actual, &expected)| sos_coefficient_close(actual, expected, SOS_ABS_TOL));
+            let (mab, maa) = s.chunks_exact(6).zip(f.chunks_exact(6)).fold(
+                (0.0_f64, 0.0_f64),
+                |(mb, ma), (expected, actual)| {
+                    (
+                        mb.max(max_abs(&actual[..3], &expected[..3])),
+                        ma.max(max_abs(&actual[3..], &expected[3..])),
+                    )
+                },
+            );
+            ledger.compared("sos_coefficients", &coefficient_case, pass);
+            diffs.push(CaseDiff {
+                case_id: coefficient_case,
+                max_abs_diff_b: mab,
+                max_abs_diff_a: maa,
+                pass,
+                note: format!("direct SOS coefficients; {} sections", s.len() / 6),
+            });
+        }
+
+        // A tiny leading gain must never pass solely because it is smaller
+        // than SOS_ABS_TOL. All these reference designs have a nonzero gain.
+        let gain_case = format!("{}_sos_first_gain", c.case_id);
+        let scipy_gain = o.sos.as_ref().and_then(|rows| rows.first()).map(|r| r[0]);
+        let fsci_gain = sos
+            .as_ref()
+            .ok()
+            .and_then(|rows| rows.first())
+            .map(|r| r[0]);
+        if let Some((s, f)) = ledger.pair("sos_first_gain", &gain_case, scipy_gain, fsci_gain) {
+            let pass = s != 0.0 && sos_coefficient_close(f, s, 0.0);
+            ledger.compared("sos_first_gain", &gain_case, pass);
+            diffs.push(CaseDiff {
+                case_id: gain_case,
+                max_abs_diff_b: (f - s).abs(),
+                max_abs_diff_a: 0.0,
+                pass,
+                note: format!("relative-only gain comparison: fsci={f:e}, scipy={s:e}"),
+            });
+        }
+
+        let filtered_case = format!("{}_sos_filtered_output", c.case_id);
+        let filtered = sos
+            .as_ref()
+            .ok()
+            .and_then(|sections| sosfilt(sections, &query.input).ok());
+        if let Some((s, f)) = ledger.slices(
+            "sos_filtered_output",
+            &filtered_case,
+            o.filtered.as_deref(),
+            filtered.as_deref(),
+        ) {
+            let d = max_abs(f, s);
+            let pass = d <= FILTER_ABS_TOL;
+            ledger.compared("sos_filtered_output", &filtered_case, pass);
+            diffs.push(CaseDiff {
+                case_id: filtered_case,
+                max_abs_diff_b: d,
+                max_abs_diff_a: 0.0,
+                pass,
+                note: format!("sosfilt output over {} shared samples", query.input.len()),
+            });
+        }
+
+        // Odd low/high-pass designs have an origin pole and zero inserted for
+        // SOS pairing, so sos2tf includes a trailing zero absent from SciPy's
+        // minimal BA representation. Band transforms double the degree and
+        // therefore support this check for both odd and even prototype orders.
+        if c.order.is_multiple_of(2) || c.wn.len() == 2 {
             let reconstructed = sos.as_ref().ok().map(|s| sos2tf(s));
             let arms = [
                 (
@@ -408,12 +556,20 @@ fn diff_signal_butter_sos_output() {
         "butter_sos/butter_with_output coverage failed: {} cases",
         diffs.len()
     );
-    // The sos2tf arms run on the even orders only (see above); the other arms on every case.
-    ledger.finish(
-        query
-            .points
-            .iter()
-            .filter(|c| c.order.is_multiple_of(2))
-            .count(),
-    );
+    // Preserve the SOS-to-BA minimum and require exact coverage for every arm;
+    // a missing oracle result or skipped comparison cannot reduce the corpus.
+    let reconstructed_cases = query
+        .points
+        .iter()
+        .filter(|c| c.order.is_multiple_of(2) || c.wn.len() == 2)
+        .count();
+    let counts = ledger.finish(reconstructed_cases);
+    for (arm, count) in &counts {
+        let expected = if arm.starts_with("sos_via_sos2tf_") {
+            reconstructed_cases
+        } else {
+            query.points.len()
+        };
+        assert_eq!(count.compared_cases, expected, "{arm}: incomplete coverage");
+    }
 }

@@ -15,6 +15,7 @@ on:
       - "crates/fsci-ndimage/**"
       - "crates/fsci-special/**"
       - "crates/fsci-signal/**"
+      - "crates/fsci-conformance/tests/diff_signal_butter_sos_output.rs"
       - "crates/fsci-conformance/tests/diff_signal_sosfilt.rs"
       - "crates/fsci-conformance/tests/diff_signal_resample.rs"
       - "crates/fsci-conformance/tests/diff_signal_stft_istft.rs"
@@ -205,6 +206,9 @@ jobs:
               cargo test --locked -p fsci-stats --test permutation_scipy -- --nocapture
               ;;
             signal-state)
+              cargo test --locked -p fsci-signal --lib sos_nearest_pairing_tests -- --nocapture
+              cargo test --locked -p fsci-signal --lib butter_ -- --nocapture
+              cargo test --locked -p fsci-conformance --no-default-features --test diff_signal_butter_sos_output -- --nocapture
               cargo test --locked -p fsci-signal --lib cspline1d -- --nocapture
               cargo test --locked -p fsci-signal --test spline_smoothing -- --nocapture
               cargo test --locked -p fsci-signal --test state_space_mimo -- --nocapture

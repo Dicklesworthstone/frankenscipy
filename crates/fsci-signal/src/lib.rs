@@ -6746,19 +6746,7 @@ pub fn lp2bp_zpk(
 
 /// Principal-branch complex square root for a `(re, im)` tuple.
 fn csqrt(c: fsci_fft::Complex64) -> fsci_fft::Complex64 {
-    let (a, b) = c;
-    if b == 0.0 {
-        return if a >= 0.0 {
-            (a.sqrt(), 0.0)
-        } else {
-            (0.0, (-a).sqrt())
-        };
-    }
-    let r = (a * a + b * b).sqrt();
-    let re = ((r + a) * 0.5).sqrt();
-    let im_mag = ((r - a) * 0.5).sqrt();
-    let im = if b >= 0.0 { im_mag } else { -im_mag };
-    (re, im)
+    complex_sqrt(c.0, c.1)
 }
 
 /// Transform a normalized lowpass ZPK prototype to a highpass with
@@ -8414,6 +8402,15 @@ pub fn gammatone(
 ///
 /// Returns (b, a) transfer function coefficients.
 pub fn butter(order: usize, wn: &[f64], btype: FilterType) -> Result<BaCoeffs, SignalError> {
+    Ok(zpk2tf(&butter_zpk(order, wn, btype)?))
+}
+
+/// Design a digital Butterworth filter in zero-pole-gain form.
+///
+/// Matches `scipy.signal.butter(..., output='zpk')`. The prototype gain is
+/// transformed analytically, without evaluating a high-order polynomial at DC.
+/// Use this representation or [`butter_sos`] for high orders and narrow bands.
+pub fn butter_zpk(order: usize, wn: &[f64], btype: FilterType) -> Result<ZpkCoeffs, SignalError> {
     if order == 0 {
         return Err(SignalError::InvalidArgument(
             "order must be >= 1".to_string(),
@@ -8430,7 +8427,7 @@ pub fn butter(order: usize, wn: &[f64], btype: FilterType) -> Result<BaCoeffs, S
         gain: 1.0,
     };
 
-    design_digital_iir(analog_zpk, wn, btype)
+    Ok(design_digital_iir_zpk(analog_zpk, wn, btype))
 }
 
 /// Design a Butterworth IIR filter with an explicit output form.
@@ -8443,10 +8440,9 @@ pub fn butter_with_output(
     btype: FilterType,
     output: ButterOutput,
 ) -> Result<BaCoeffsOrSos, SignalError> {
-    let ba = butter(order, wn, btype)?;
     match output {
-        ButterOutput::Ba => Ok(BaCoeffsOrSos::Ba(ba)),
-        ButterOutput::Sos => Ok(BaCoeffsOrSos::Sos(tf2sos(&ba.b, &ba.a)?)),
+        ButterOutput::Ba => Ok(BaCoeffsOrSos::Ba(butter(order, wn, btype)?)),
+        ButterOutput::Sos => Ok(BaCoeffsOrSos::Sos(butter_sos(order, wn, btype)?)),
     }
 }
 
@@ -8462,15 +8458,14 @@ pub enum BaCoeffsOrSos {
 /// Design a Butterworth IIR filter directly in second-order-section form.
 ///
 /// Matches `scipy.signal.butter(..., output='sos')`.
+/// Zeros and poles stay in factored form throughout the design, avoiding the
+/// loss of precision in a transfer-function-to-root round trip.
 pub fn butter_sos(
     order: usize,
     wn: &[f64],
     btype: FilterType,
 ) -> Result<Vec<SosSection>, SignalError> {
-    match butter_with_output(order, wn, btype, ButterOutput::Sos)? {
-        BaCoeffsOrSos::Sos(sos) => Ok(sos),
-        BaCoeffsOrSos::Ba(_) => unreachable!("ButterOutput::Sos must return SOS"),
-    }
+    try_zpk2sos(&butter_zpk(order, wn, btype)?)
 }
 
 /// Design a Chebyshev Type I IIR filter.
@@ -8923,6 +8918,14 @@ fn design_digital_iir(
     wn: &[f64],
     btype: FilterType,
 ) -> Result<BaCoeffs, SignalError> {
+    let digital_zpk = design_digital_iir_zpk(analog_zpk, wn, btype);
+    let warped: Vec<f64> = wn.iter().map(|&w| prewarp_digital_frequency(w)).collect();
+    let mut ba = zpk2tf(&digital_zpk);
+    normalize_digital_ba(&mut ba, &warped, btype)?;
+    Ok(ba)
+}
+
+fn design_digital_iir_zpk(analog_zpk: ZpkCoeffs, wn: &[f64], btype: FilterType) -> ZpkCoeffs {
     let warped: Vec<f64> = wn.iter().map(|&w| prewarp_digital_frequency(w)).collect();
     let analog_zpk = match btype {
         FilterType::Lowpass => lowpass_zpk(&analog_zpk, warped[0]),
@@ -8931,10 +8934,7 @@ fn design_digital_iir(
         FilterType::Bandstop => bandstop_zpk(&analog_zpk, warped[0], warped[1]),
     };
 
-    let digital_zpk = bilinear_zpk_internal(&analog_zpk);
-    let mut ba = zpk2tf(&digital_zpk);
-    normalize_digital_ba(&mut ba, &warped, btype)?;
-    Ok(ba)
+    bilinear_zpk_internal(&analog_zpk)
 }
 
 fn normalize_digital_ba(
@@ -9256,10 +9256,12 @@ fn butterworth_analog_poles(order: usize) -> (Vec<f64>, Vec<f64>) {
     let mut poles_re = Vec::with_capacity(order);
     let mut poles_im = Vec::with_capacity(order);
     for k in 0..order {
+        // Symmetric angles make conjugacy exact and keep the odd-order real
+        // pole exactly real, even when its digital image is near the origin.
         let theta =
-            std::f64::consts::PI * (2.0 * k as f64 + order as f64 + 1.0) / (2.0 * order as f64);
-        poles_re.push(theta.cos());
-        poles_im.push(theta.sin());
+            std::f64::consts::PI * (2.0 * k as f64 + 1.0 - order as f64) / (2.0 * order as f64);
+        poles_re.push(-theta.cos());
+        poles_im.push(-theta.sin());
     }
     (poles_re, poles_im)
 }
@@ -9582,14 +9584,53 @@ fn complex_magnitude(re: f64, im: f64) -> f64 {
 fn complex_sqrt(re: f64, im: f64) -> (f64, f64) {
     if im == 0.0 {
         if re >= 0.0 {
-            return (re.sqrt(), 0.0);
+            return (re.abs().sqrt(), im);
         }
-        return (0.0, (-re).sqrt());
+        return (0.0, (-re).sqrt().copysign(im));
     }
-    let r = (re * re + im * im).sqrt();
-    let real = ((r + re) / 2.0).sqrt();
-    let imag = ((r - re) / 2.0).sqrt().copysign(im);
-    (real, imag)
+    if im.is_infinite() {
+        return (f64::INFINITY, im);
+    }
+    if re.is_infinite() {
+        return if re.is_sign_positive() {
+            (
+                f64::INFINITY,
+                if im.is_nan() {
+                    im
+                } else {
+                    0.0_f64.copysign(im)
+                },
+            )
+        } else {
+            (
+                if im.is_nan() { im } else { 0.0 },
+                f64::INFINITY.copysign(im),
+            )
+        };
+    }
+    if re.is_nan() || im.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+
+    // Compute the larger component without cancellation, then recover the
+    // smaller from 2*real*imag = im. Subtracting |re| from hypot(re, im) erases
+    // narrow-band damping when the discriminant is almost negative-real.
+    let magnitude = re.hypot(im);
+    let larger = if magnitude.is_normal() {
+        (0.5 * magnitude + 0.5 * re.abs()).sqrt()
+    } else {
+        // The components can be finite while hypot overflows; conversely,
+        // halving a subnormal magnitude can underflow before its square root.
+        let scale = re.abs().max(im.abs());
+        let scaled_re = re / scale;
+        let scaled_im = im / scale;
+        (0.5 * (scaled_re.hypot(scaled_im) + scaled_re.abs())).sqrt() * scale.sqrt()
+    };
+    if re >= 0.0 {
+        (larger, im / (2.0 * larger))
+    } else {
+        (im.abs() / (2.0 * larger), larger.copysign(im))
+    }
 }
 
 /// Compute initial conditions for lfilter for step response steady-state.
@@ -11514,7 +11555,7 @@ pub fn zpk2tf(zpk: &ZpkCoeffs) -> BaCoeffs {
 /// The SOS form is numerically superior for high-order filters.
 pub fn tf2sos(b: &[f64], a: &[f64]) -> Result<Vec<SosSection>, SignalError> {
     let zpk = tf2zpk(b, a)?;
-    Ok(zpk2sos(&zpk))
+    try_zpk2sos(&zpk)
 }
 
 /// Convert second-order sections to transfer function.
@@ -11546,105 +11587,211 @@ pub fn sos2tf(sos: &[SosSection]) -> BaCoeffs {
 
 /// Convert zero-pole-gain to second-order sections.
 ///
-/// Matches `scipy.signal.zpk2sos(z, p, k)`.
+/// Matches the digital, `pairing='nearest'` form of
+/// `scipy.signal.zpk2sos(z, p, k)`.
 ///
-/// Pairs poles and zeros into biquad sections, sorted by proximity to
-/// the unit circle (outermost poles last for numerical stability).
+/// Zeros are paired with nearby poles, placing the poles closest to the unit
+/// circle in the last sections to limit intermediate amplification. Missing
+/// roots are padded at the origin, including an extra pole/zero pair for an
+/// odd-order system. Gain is applied only to the first section.
+///
+/// # Panics
+/// Panics if the root arrays have inconsistent lengths, contain nonfinite
+/// values or unpaired complex roots, or produce unrepresentable coefficients.
+/// Use [`try_zpk2sos`] for fallible conversion of caller-supplied roots.
 pub fn zpk2sos(zpk: &ZpkCoeffs) -> Vec<SosSection> {
-    let n_poles = zpk.poles_re.len();
-    let n_zeros = zpk.zeros_re.len();
-
-    if n_poles == 0 && n_zeros == 0 {
-        return vec![[zpk.gain, 0.0, 0.0, 1.0, 0.0, 0.0]];
-    }
-
-    // Build denominator sections from poles
-    let denom_sections = roots_to_sos_factors(&zpk.poles_re, &zpk.poles_im);
-    // Build numerator sections from zeros
-    let numer_sections = roots_to_sos_factors(&zpk.zeros_re, &zpk.zeros_im);
-
-    let n_sections = denom_sections.len().max(numer_sections.len()).max(1);
-    let mut sections: Vec<SosSection> = Vec::with_capacity(n_sections);
-
-    for i in 0..n_sections {
-        let (b0, b1, b2) = if i < numer_sections.len() {
-            numer_sections[i]
-        } else {
-            (1.0, 0.0, 0.0)
-        };
-        let (a0, a1, a2) = if i < denom_sections.len() {
-            denom_sections[i]
-        } else {
-            (1.0, 0.0, 0.0)
-        };
-        sections.push([b0, b1, b2, a0, a1, a2]);
-    }
-
-    if sections.is_empty() {
-        sections.push([zpk.gain, 0.0, 0.0, 1.0, 0.0, 0.0]);
-    } else {
-        // Apply gain to first section
-        sections[0][0] *= zpk.gain;
-        sections[0][1] *= zpk.gain;
-        sections[0][2] *= zpk.gain;
-    }
-
-    sections
+    try_zpk2sos(zpk)
+        .expect("zpk2sos requires finite, conjugate-paired roots and finite coefficients")
 }
 
-/// Convert roots to second-order section factors.
-/// Groups conjugate pairs and pairs of real roots into (1, c1, c2) tuples.
-fn roots_to_sos_factors(re: &[f64], im: &[f64]) -> Vec<(f64, f64, f64)> {
-    let n = re.len();
-    let mut used = vec![false; n];
-    let mut factors = Vec::new();
-    let mut real_roots: Vec<f64> = Vec::new();
+/// Fallible digital zero-pole-gain conversion with SciPy's nearest pairing.
+///
+/// Complex roots must have conjugate partners within `100 * f64::EPSILON`
+/// relative error. Near-real roots use the same relative tolerance, and the
+/// two members of each conjugate pair are averaged before forming coefficients.
+/// A missing partner is rejected rather than silently changing the filter.
+pub fn try_zpk2sos(zpk: &ZpkCoeffs) -> Result<Vec<SosSection>, SignalError> {
+    if !zpk.gain.is_finite() {
+        return Err(SignalError::NonFiniteInput {
+            detail: "zpk2sos gain must be finite".to_string(),
+        });
+    }
+    let degree = zpk.poles_re.len().max(zpk.zeros_re.len());
+    let n_sections = degree.div_ceil(2);
+    // Equal, even root counts ensure every real root has another real root
+    // available. SciPy's keep_odd/minimal special cases cannot occur for this
+    // default nearest pairing; an origin pole and zero cancel for odd orders.
+    let padded_degree = degree + degree % 2;
+    let mut poles = sos_canonical_roots(&zpk.poles_re, &zpk.poles_im, padded_degree)?;
+    let mut zeros = sos_canonical_roots(&zpk.zeros_re, &zpk.zeros_im, padded_degree)?;
+    if degree == 0 {
+        return Ok(vec![[zpk.gain, 0.0, 0.0, 1.0, 0.0, 0.0]]);
+    }
 
-    // First: pair complex conjugates
-    for i in 0..n {
-        if used[i] {
-            continue;
-        }
-        if im[i].abs() < 1e-14 {
-            real_roots.push(re[i]);
-            used[i] = true;
+    let mut sections = vec![[0.0; 6]; n_sections];
+    // Root vectors contain the positive-imaginary member of each conjugate
+    // pair followed by sorted real roots, as scipy.signal._cplxreal does.
+    // Removing instead of swap-removing keeps equal-distance choices stable.
+    for section in sections.iter_mut().rev() {
+        let p1_index = sos_worst_pole(&poles, false).ok_or_else(sos_pairing_error)?;
+        let p1 = poles.remove(p1_index);
+        let p2 = if p1.1 == 0.0 {
+            let index = sos_worst_pole(&poles, true).ok_or_else(sos_pairing_error)?;
+            poles.remove(index)
         } else {
-            // Find conjugate
-            let mut found = false;
-            for j in (i + 1)..n {
-                if !used[j] && (re[j] - re[i]).abs() < 1e-10 && (im[j] + im[i]).abs() < 1e-10 {
-                    // Conjugate pair: (1 - 2*re*z^-1 + |r|²*z^-2)
-                    let mag2 = re[i] * re[i] + im[i] * im[i];
-                    factors.push((1.0, -2.0 * re[i], mag2));
-                    used[j] = true;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                let mag2 = re[i] * re[i] + im[i] * im[i];
-                factors.push((1.0, -2.0 * re[i], mag2));
-            }
-            used[i] = true;
+            (p1.0, -p1.1)
+        };
+
+        let z1_index = sos_nearest_zero(&zeros, p1, false).ok_or_else(sos_pairing_error)?;
+        let z1 = zeros.remove(z1_index);
+        let z2 = if z1.1 == 0.0 {
+            // SciPy uses distance to p1 for both real zeros, including when
+            // p2 is a different real pole. Pairing each independently with p2
+            // would change section peak gains and the observable coefficients.
+            let index = sos_nearest_zero(&zeros, p1, true).ok_or_else(sos_pairing_error)?;
+            zeros.remove(index)
+        } else {
+            (z1.0, -z1.1)
+        };
+        let numerator = sos_root_pair_coefficients(z1, z2);
+        let denominator = sos_root_pair_coefficients(p1, p2);
+        section[..3].copy_from_slice(&numerator);
+        section[3..].copy_from_slice(&denominator);
+    }
+    if !poles.is_empty() || !zeros.is_empty() {
+        return Err(sos_pairing_error());
+    }
+    for coefficient in &mut sections[0][..3] {
+        *coefficient *= zpk.gain;
+    }
+    if sections.iter().flatten().any(|value| !value.is_finite()) {
+        return Err(SignalError::NumericalFailure(
+            "zpk2sos coefficients exceed the finite floating-point range".to_string(),
+        ));
+    }
+    Ok(sections)
+}
+
+fn sos_pairing_error() -> SignalError {
+    SignalError::InvalidParameter {
+        detail: "zpk2sos complex roots must have matching conjugates".to_string(),
+    }
+}
+
+/// SciPy's `_cplxreal` canonicalization, retaining one representative per
+/// conjugate pair. Sorting and averaging prevent input order and conjugate
+/// roundoff from choosing different real-valued sections.
+fn sos_canonical_roots(
+    re: &[f64],
+    im: &[f64],
+    padded_degree: usize,
+) -> Result<Vec<ComplexSample>, SignalError> {
+    if re.len() != im.len() {
+        return Err(SignalError::InvalidInputShape {
+            detail: "zpk2sos real and imaginary root arrays must have the same length".to_string(),
+        });
+    }
+    if re.iter().chain(im).any(|value| !value.is_finite()) {
+        return Err(SignalError::NonFiniteInput {
+            detail: "zpk2sos roots must be finite".to_string(),
+        });
+    }
+    let tolerance = 100.0 * f64::EPSILON;
+    let mut roots: Vec<_> = re.iter().copied().zip(im.iter().copied()).collect();
+    roots.resize(padded_degree, (0.0, 0.0));
+    roots.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.abs().total_cmp(&b.1.abs())));
+    let mut real = Vec::new();
+    let mut positive = Vec::new();
+    let mut negative = Vec::new();
+    for root in roots {
+        let magnitude = root.0.hypot(root.1);
+        if magnitude.is_finite() && root.1.abs() <= tolerance * magnitude {
+            real.push((root.0, 0.0));
+        } else if root.1 > 0.0 {
+            positive.push(root);
+        } else {
+            negative.push(root);
         }
     }
-
-    // Pair real roots into biquad sections
-    real_roots.sort_unstable_by(|a, b| a.total_cmp(b));
-    let mut i = 0;
-    while i + 1 < real_roots.len() {
-        let r1 = real_roots[i];
-        let r2 = real_roots[i + 1];
-        // (1 - r1*z^-1)(1 - r2*z^-1) = 1 - (r1+r2)*z^-1 + r1*r2*z^-2
-        factors.push((1.0, -(r1 + r2), r1 * r2));
-        i += 2;
+    if positive.len() != negative.len() {
+        return Err(sos_pairing_error());
     }
-    if i < real_roots.len() {
-        // Odd real root out: single first-order section
-        factors.push((1.0, -real_roots[i], 0.0));
+    // Within runs of almost equal real parts, sort each half by imaginary
+    // magnitude. Otherwise a slight real-part error can exchange two nearby
+    // pairs and make correctly paired roots appear to have no conjugate.
+    let mut start = 0;
+    while start < positive.len() {
+        let mut end = start + 1;
+        while end < positive.len()
+            && positive[end].0 - positive[end - 1].0
+                <= tolerance * positive[end - 1].0.hypot(positive[end - 1].1)
+        {
+            end += 1;
+        }
+        positive[start..end].sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        negative[start..end].sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        start = end;
     }
+    let mut paired = Vec::with_capacity(positive.len() + real.len());
+    for (pos, neg) in positive.into_iter().zip(negative) {
+        if (pos.0 - neg.0).hypot(pos.1 + neg.1) > tolerance * neg.0.hypot(neg.1) {
+            return Err(sos_pairing_error());
+        }
+        paired.push((
+            sos_pair_average(pos.0, neg.0),
+            sos_pair_average(pos.1, -neg.1),
+        ));
+    }
+    paired.extend(real);
+    Ok(paired)
+}
 
-    factors
+fn sos_pair_average(first: f64, second: f64) -> f64 {
+    let sum = first + second;
+    if sum.is_finite() {
+        // Adding before halving retains subnormal conjugate components.
+        0.5 * sum
+    } else {
+        0.5 * first + 0.5 * second
+    }
+}
+
+fn sos_worst_pole(poles: &[ComplexSample], real_only: bool) -> Option<usize> {
+    poles
+        .iter()
+        .enumerate()
+        .filter(|(_, pole)| !real_only || pole.1 == 0.0)
+        .min_by(|(_, a), (_, b)| {
+            (1.0 - a.0.hypot(a.1))
+                .abs()
+                .total_cmp(&(1.0 - b.0.hypot(b.1)).abs())
+        })
+        .map(|(index, _)| index)
+}
+
+fn sos_nearest_zero(
+    zeros: &[ComplexSample],
+    pole: ComplexSample,
+    real_only: bool,
+) -> Option<usize> {
+    zeros
+        .iter()
+        .enumerate()
+        .filter(|(_, zero)| !real_only || zero.1 == 0.0)
+        .min_by(|(_, a), (_, b)| {
+            (a.0 - pole.0)
+                .hypot(a.1 - pole.1)
+                .total_cmp(&(b.0 - pole.0).hypot(b.1 - pole.1))
+        })
+        .map(|(index, _)| index)
+}
+
+fn sos_root_pair_coefficients(first: ComplexSample, second: ComplexSample) -> [f64; 3] {
+    [
+        1.0,
+        -(first.0 + second.0),
+        first.0 * second.0 - first.1 * second.1,
+    ]
 }
 
 /// Convert second-order sections to zero-pole-gain form.
@@ -20841,7 +20988,7 @@ fn decimate_sos(q: usize) -> Result<Vec<SosSection>, SignalError> {
         .collect();
     poles.sort_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
     (digital.poles_re, digital.poles_im) = poles.into_iter().unzip();
-    Ok(zpk2sos(&digital))
+    try_zpk2sos(&digital)
 }
 
 /// Decimate (anti-alias + downsample by `q`) along one axis of a rectangular 2-D
@@ -27930,11 +28077,187 @@ mod tests {
                 assert_close(
                     got_coeff,
                     expected_coeff,
-                    1e-7,
+                    2e-13,
                     &format!("section {section_idx} coeff {coeff_idx}"),
                 );
             }
         }
+    }
+
+    #[test]
+    fn butter_sos_preserves_exact_endpoint_zeros() {
+        // Expanding repeated roots at +/-1 into a polynomial and finding its
+        // roots again perturbs these exact factors, even at moderate orders.
+        for order in 1..=16 {
+            for (btype, sign) in [(FilterType::Lowpass, 1.0), (FilterType::Highpass, -1.0)] {
+                let sos = butter_sos(order, &[0.2], btype).expect("direct SOS design");
+                assert_eq!(sos.len(), order.div_ceil(2));
+                for section in sos {
+                    assert!(section[0] > 0.0);
+                    if section[2] == 0.0 {
+                        assert_eq!(section[1], sign * section[0]);
+                    } else {
+                        assert_eq!(section[1], 2.0 * sign * section[0]);
+                        assert_eq!(section[2], section[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn butter_sos_narrow_high_order_retains_analytic_gain() {
+        // scipy.signal.butter(12, 0.02, output='zpk')[2], SciPy 1.17.0.
+        // The old transfer-polynomial DC normalization suffers cancellation
+        // here; recovering roots from those coefficients cannot repair it.
+        let expected_gain = 7.293_933_424_557_193e-19;
+        let zpk = butter_zpk(12, &[0.02], FilterType::Lowpass).expect("ZPK");
+        assert!((zpk.gain / expected_gain - 1.0).abs() < 2e-13);
+        let ba = butter(12, &[0.02], FilterType::Lowpass).expect("BA");
+        assert!((ba.b[0] / expected_gain - 1.0).abs() < 2e-13);
+        let sos = butter_sos(12, &[0.02], FilterType::Lowpass).expect("SOS");
+        assert!((sos[0][0] / expected_gain - 1.0).abs() < 2e-13);
+        let expected_denominators = [
+            [-1.879_074_779_605_408, 0.882_790_035_658_306],
+            [-1.886_609_582_621_506_4, 0.890_339_736_284_024_2],
+            [-1.901_338_166_049_559, 0.905_097_440_670_606_8],
+            [-1.922_564_493_432_805_4, 0.926_365_736_176_754_7],
+            [-1.949_215_958_025_841_7, 0.953_069_895_327_890_9],
+            [-1.979_827_174_605_269_4, 0.983_741_635_580_414_3],
+        ];
+        assert_eq!(sos.len(), expected_denominators.len());
+        let mut dc_gain = 1.0;
+        let mut cutoff_gain = 1.0;
+        for (section, expected) in sos.iter().zip(expected_denominators) {
+            assert_close(section[4], expected[0], 2e-13, "narrow a1");
+            assert_close(section[5], expected[1], 2e-13, "narrow a2");
+            assert!(section[5] < 1.0, "stable conjugate poles");
+            dc_gain *=
+                (section[0] + section[1] + section[2]) / (section[3] + section[4] + section[5]);
+            let (br, bi) = eval_poly_on_unit_circle(&section[..3], 0.02 * std::f64::consts::PI);
+            let (ar, ai) = eval_poly_on_unit_circle(&section[3..], 0.02 * std::f64::consts::PI);
+            cutoff_gain *= br.hypot(bi) / ar.hypot(ai);
+        }
+        assert_close(dc_gain, 1.0, 2e-12, "narrow DC gain");
+        assert_close(
+            cutoff_gain,
+            std::f64::consts::FRAC_1_SQRT_2,
+            2e-12,
+            "cutoff gain",
+        );
+    }
+
+    #[test]
+    fn butter_sos_odd_highpass_and_band_sections_match_scipy() {
+        // Direct SciPy 1.17.0 coefficient references include the odd-order
+        // origin padding and a band-pass section with one zero at each endpoint.
+        let cases = [
+            (
+                5,
+                vec![0.2],
+                FilterType::Highpass,
+                vec![
+                    [
+                        0.354_164_181_093_429_84,
+                        -0.354_164_181_093_429_84,
+                        0.0,
+                        1.0,
+                        -0.509_525_449_494_428_8,
+                        0.0,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.096_579_465_567_961_7,
+                        0.355_446_762_172_390_5,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.369_317_194_683_292_7,
+                        0.692_569_135_387_863_4,
+                    ],
+                ],
+            ),
+            (
+                3,
+                vec![0.2, 0.4],
+                FilterType::Bandpass,
+                vec![
+                    [
+                        0.018_098_933_007_514_45,
+                        0.036_197_866_015_028_9,
+                        0.018_098_933_007_514_45,
+                        1.0,
+                        -0.932_938_034_670_519_8,
+                        0.509_525_449_494_428_8,
+                    ],
+                    [
+                        1.0,
+                        0.0,
+                        -1.0,
+                        1.0,
+                        -0.590_995_085_452_332_5,
+                        0.692_178_609_986_581_2,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.417_934_549_802_186_3,
+                        0.788_414_012_851_447_6,
+                    ],
+                ],
+            ),
+            (
+                3,
+                vec![0.2, 0.4],
+                FilterType::Bandstop,
+                vec![
+                    [
+                        0.527_624_382_501_943_3,
+                        -0.652_179_603_358_752_6,
+                        0.527_624_382_501_943_3,
+                        1.0,
+                        -0.932_938_034_670_519_8,
+                        0.509_525_449_494_428_8,
+                    ],
+                    [
+                        1.0,
+                        -1.236_067_977_499_789_8,
+                        1.0,
+                        1.0,
+                        -0.590_995_085_452_332_8,
+                        0.692_178_609_986_581_6,
+                    ],
+                    [
+                        1.0,
+                        -1.236_067_977_499_789_8,
+                        1.0,
+                        1.0,
+                        -1.417_934_549_802_186,
+                        0.788_414_012_851_447_5,
+                    ],
+                ],
+            ),
+        ];
+        for (order, wn, btype, expected) in cases {
+            let actual = butter_sos(order, &wn, btype).expect("direct SOS design");
+            assert_eq!(actual.len(), expected.len());
+            for (section, reference) in actual.iter().zip(expected) {
+                for (&value, target) in section.iter().zip(reference) {
+                    assert_close(value, target, 2e-13, "direct SOS coefficient");
+                }
+            }
+        }
+        // The exactly-real prototype pole must survive its near-zero digital
+        // image at Wn=0.5 instead of being mistaken for an unpaired complex root.
+        assert_eq!(butter_sos(1, &[0.5], FilterType::Lowpass).unwrap().len(), 1);
     }
 
     #[test]
@@ -38123,5 +38446,400 @@ mod jyfke_trailing_trim_is_exact {
         assert_eq!(guard_sos.entries().len(), 1);
         assert!(guard_sos.entries()[0].outcome.contains("count=1"));
         assert!(guard_sos.entries()[0].outcome.contains("positions_digest="));
+    }
+}
+
+#[cfg(test)]
+mod sos_nearest_pairing_tests {
+    use super::*;
+
+    fn from_roots(zeros: &[ComplexSample], poles: &[ComplexSample], gain: f64) -> ZpkCoeffs {
+        let (zeros_re, zeros_im) = zeros.iter().copied().unzip();
+        let (poles_re, poles_im) = poles.iter().copied().unzip();
+        ZpkCoeffs {
+            zeros_re,
+            zeros_im,
+            poles_re,
+            poles_im,
+            gain,
+        }
+    }
+
+    fn assert_sections(actual: &[SosSection], expected: &[SosSection]) {
+        assert_eq!(actual.len(), expected.len());
+        for (section, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            for (coefficient, (&value, &reference)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    value.is_finite()
+                        && (value - reference).abs() <= 2e-15 * reference.abs().max(1.0),
+                    "section {section}, coefficient {coefficient}: {value:.17e} != {reference:.17e}"
+                );
+            }
+        }
+    }
+
+    fn multiply(a: ComplexSample, b: ComplexSample) -> ComplexSample {
+        (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+    }
+
+    fn assert_response_matches_roots(zpk: &ZpkCoeffs, sections: &[SosSection]) {
+        let response = sosfreqz_with_whole(sections, Some(257), true).expect("finite SOS response");
+        // Evaluate the original first-order factors directly, without expanding
+        // a transfer polynomial or calling the converter's pairing helpers.
+        // Origin padding contributes the factor 1 in this z^-1 convention.
+        for (index, &omega) in response.w.iter().enumerate() {
+            let q = (omega.cos(), -omega.sin());
+            let product = |re: &[f64], im: &[f64]| {
+                re.iter().zip(im).fold((1.0, 0.0), |value, (&re, &im)| {
+                    let rq = multiply((re, im), q);
+                    multiply(value, (1.0 - rq.0, -rq.1))
+                })
+            };
+            let numerator = product(&zpk.zeros_re, &zpk.zeros_im);
+            let denominator = product(&zpk.poles_re, &zpk.poles_im);
+            let norm = denominator.0 * denominator.0 + denominator.1 * denominator.1;
+            let expected = (
+                zpk.gain * (numerator.0 * denominator.0 + numerator.1 * denominator.1) / norm,
+                zpk.gain * (numerator.1 * denominator.0 - numerator.0 * denominator.1) / norm,
+            );
+            let actual = (
+                response.h_mag[index] * response.h_phase[index].cos(),
+                response.h_mag[index] * response.h_phase[index].sin(),
+            );
+            let error = (actual.0 - expected.0).hypot(actual.1 - expected.1);
+            assert!(
+                error <= 2e-12 * expected.0.hypot(expected.1).max(1.0),
+                "frequency {omega}: SOS {actual:?}, roots {expected:?}, error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_pairing_matches_scipy_documented_odd_order_example() {
+        // scipy.signal.zpk2sos's documented nearest example. The added zero
+        // and pole at the origin belong to DIFFERENT sections; independently
+        // grouping conjugates gives the keep_odd-like, incorrect coefficient order.
+        let expected = [
+            [1.0, 1.0, 0.5, 1.0, -0.75, 0.0],
+            [1.0, 1.0, 0.0, 1.0, -1.6, 0.65],
+        ];
+        let mut zeros = [(-1.0, 0.0), (-0.5, -0.5), (-0.5, 0.5)];
+        let mut poles = [(0.75, 0.0), (0.8, 0.1), (0.8, -0.1)];
+        for _ in 0..3 {
+            zeros.rotate_left(1);
+            for _ in 0..3 {
+                poles.rotate_right(1);
+                let zpk = from_roots(&zeros, &poles, 1.0);
+                let sections = try_zpk2sos(&zpk).expect("valid conjugates");
+                assert_sections(&sections, &expected);
+                assert_response_matches_roots(&zpk, &sections);
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_pairing_matches_scipy_real_poles_and_nearby_zeros() {
+        // Captured from scipy.signal.zpk2sos, SciPy 1.17.0. The real poles
+        // -.95 and .8 form the last section; sorting real roots numerically
+        // and pairing adjacent roots does not produce these sections.
+        let zpk = from_roots(
+            &[(0.2, 0.0), (-0.8, 0.0), (-0.4, 0.0), (0.9, 0.0)],
+            &[(0.1, 0.0), (-0.95, 0.0), (0.8, 0.0), (-0.4, 0.0)],
+            -0.37,
+        );
+        let sections = try_zpk2sos(&zpk).unwrap();
+        assert_sections(
+            &sections,
+            &[
+                [-0.37, 0.407, -0.0666, 1.0, 0.3, -0.04],
+                [1.0, 1.2, 0.32, 1.0, 0.15, -0.76],
+            ],
+        );
+        assert_response_matches_roots(&zpk, &sections);
+    }
+
+    #[test]
+    fn nearest_pairing_matches_scipy_unequal_degrees_and_one_sided_roots() {
+        // SciPy pads the shorter root vector at the origin before pairing.
+        // Both directions matter: this includes FIR filters with no poles.
+        let cases = [
+            (
+                from_roots(&[(-1.0, 0.0)], &[(0.6, 0.2), (0.6, -0.2), (0.1, 0.0)], 2.0),
+                vec![
+                    [2.0, 2.0, 0.0, 1.0, -0.1, 0.0],
+                    [1.0, 0.0, 0.0, 1.0, -1.2, 0.4],
+                ],
+            ),
+            (
+                from_roots(
+                    &[(-0.2, 0.4), (-0.2, -0.4), (-0.7, 0.0)],
+                    &[(0.8, 0.0)],
+                    0.4,
+                ),
+                vec![
+                    [0.4, 0.16, 0.08, 1.0, 0.0, 0.0],
+                    [1.0, 0.7, 0.0, 1.0, -0.8, 0.0],
+                ],
+            ),
+            (
+                from_roots(&[(-0.2, 0.4), (-0.2, -0.4), (-0.7, 0.0)], &[], 0.4),
+                vec![
+                    [0.4, 0.16, 0.08, 1.0, 0.0, 0.0],
+                    [1.0, 0.7, 0.0, 1.0, 0.0, 0.0],
+                ],
+            ),
+            (
+                from_roots(&[], &[(0.6, 0.2), (0.6, -0.2), (0.1, 0.0)], 0.4),
+                vec![
+                    [0.4, 0.0, 0.0, 1.0, -0.1, 0.0],
+                    [1.0, 0.0, 0.0, 1.0, -1.2, 0.4],
+                ],
+            ),
+            (
+                from_roots(&[], &[], -2.5),
+                vec![[-2.5, 0.0, 0.0, 1.0, 0.0, 0.0]],
+            ),
+        ];
+        for (zpk, expected) in cases {
+            let sections = try_zpk2sos(&zpk).unwrap();
+            assert_sections(&sections, &expected);
+            assert_response_matches_roots(&zpk, &sections);
+        }
+    }
+
+    #[test]
+    fn nearest_pairing_matches_scipy_documented_elliptic_filter() {
+        // Primary oracle: scipy.signal.ellip(6, .087, 90, .25, output='zpk')
+        // followed by zpk2sos, SciPy 1.17.0. These are the documented example's
+        // roots, independent of FrankenSciPy's elliptic design implementation.
+        let mut zeros = [
+            (-0.878_594_828_388_103_5, 0.477_567_929_754_164_8),
+            (-0.364_884_367_687_934_6, 0.931_052_843_944_411_2),
+            (-0.088_039_262_372_709_94, 0.996_117_005_316_578_9),
+            (-0.878_594_828_388_103_5, -0.477_567_929_754_164_8),
+            (-0.364_884_367_687_934_6, -0.931_052_843_944_411_2),
+            (-0.088_039_262_372_709_94, -0.996_117_005_316_578_9),
+        ];
+        let mut poles = [
+            (0.662_720_126_829_287_4, -0.175_219_261_302_334_14),
+            (0.630_591_468_363_522, -0.478_135_585_215_262_6),
+            (0.628_536_150_626_914_9, -0.683_328_697_270_447_5),
+            (0.662_720_126_829_287_4, 0.175_219_261_302_334_14),
+            (0.630_591_468_363_522, 0.478_135_585_215_262_6),
+            (0.628_536_150_626_914_9, 0.683_328_697_270_447_5),
+        ];
+        let expected = [
+            [
+                0.001_415_196_272_018_584_8,
+                0.002_486_768_251_499_304_8,
+                0.001_415_196_272_018_584_8,
+                1.0,
+                -1.325_440_253_658_574_8,
+                0.469_899_756_035_962_46,
+            ],
+            [
+                1.0,
+                0.729_768_735_375_869_2,
+                1.0,
+                1.0,
+                -1.261_182_936_727_044,
+                0.626_259_237_822_004_4,
+            ],
+            [
+                1.0,
+                0.176_078_524_745_419_88,
+                1.0,
+                1.0,
+                -1.257_072_301_253_829_8,
+                0.861_995_801_158_226_8,
+            ],
+        ];
+        // Independently reverse and rotate both input lists: the sections must
+        // still be canonical, with the most resonant pole pair placed last.
+        for _ in 0..6 {
+            zeros.rotate_left(1);
+            poles.rotate_right(1);
+            poles.reverse();
+            let zpk = from_roots(&zeros, &poles, 0.001_415_196_272_018_584_8);
+            let sections = try_zpk2sos(&zpk).unwrap();
+            assert_sections(&sections, &expected);
+            assert_response_matches_roots(&zpk, &sections);
+        }
+    }
+
+    #[test]
+    fn nearest_pairing_uses_relative_realness_and_conjugate_tolerances() {
+        // Absolute 1e-14 classification would erase these complex zeros and
+        // halve the constant coefficient. Their imaginary parts are large
+        // relative to their magnitude, so their conjugates must be retained.
+        let tiny = from_roots(
+            &[(1e-20, 1e-20), (1e-20, -1e-20)],
+            &[(0.5, 0.2), (0.5, -0.2)],
+            1.0,
+        );
+        let sections = try_zpk2sos(&tiny).unwrap();
+        assert!((sections[0][2] - 2e-40).abs() <= 1e-55);
+        assert_eq!(sections[0][1], -2e-20);
+
+        let near_real = from_roots(&[(2.0, 1e-14)], &[(0.3, 0.0)], 0.4);
+        assert_sections(
+            &try_zpk2sos(&near_real).unwrap(),
+            &[[0.4, -0.8, 0.0, 1.0, -0.3, 0.0]],
+        );
+
+        // Slightly inconsistent conjugate real parts exchange their sort order.
+        // _cplxreal sorts the near-equal run by imaginary magnitude before pairing.
+        let eps = f64::EPSILON;
+        let paired = sos_canonical_roots(
+            &[0.4, 0.4, 0.4 + 2.0 * eps, 0.4 - 2.0 * eps],
+            &[0.1, 0.2, -0.2, -0.1],
+            4,
+        )
+        .unwrap();
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0], (0.4 - eps, 0.1));
+        assert_eq!(paired[1], (0.4 + eps, 0.2));
+
+        let smallest = f64::from_bits(1);
+        assert_eq!(
+            sos_canonical_roots(&[0.0, 0.0], &[smallest, -smallest], 2).unwrap(),
+            vec![(0.0, smallest)]
+        );
+    }
+
+    #[test]
+    fn fallible_zpk2sos_rejects_malformed_roots_without_inventing_conjugates() {
+        let valid = from_roots(&[(-1.0, 0.0)], &[(0.5, 0.2), (0.5, -0.2)], 1.0);
+        assert!(try_zpk2sos(&valid).is_ok());
+
+        let mut mismatched = valid.clone();
+        mismatched.zeros_im.clear();
+        assert!(matches!(
+            try_zpk2sos(&mismatched),
+            Err(SignalError::InvalidInputShape { .. })
+        ));
+        let mut mismatched = valid.clone();
+        mismatched.poles_im.pop();
+        assert!(matches!(
+            try_zpk2sos(&mismatched),
+            Err(SignalError::InvalidInputShape { .. })
+        ));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut zpk = valid.clone();
+            zpk.gain = bad;
+            assert!(matches!(
+                try_zpk2sos(&zpk),
+                Err(SignalError::NonFiniteInput { .. })
+            ));
+            zpk = valid.clone();
+            zpk.zeros_re[0] = bad;
+            assert!(matches!(
+                try_zpk2sos(&zpk),
+                Err(SignalError::NonFiniteInput { .. })
+            ));
+            zpk = valid.clone();
+            zpk.poles_im[0] = bad;
+            assert!(matches!(
+                try_zpk2sos(&zpk),
+                Err(SignalError::NonFiniteInput { .. })
+            ));
+        }
+        for poles in [
+            vec![(0.5, 0.2)],
+            vec![(0.5, 0.2), (0.5, -0.200_000_000_01)],
+            vec![(1e-20, 1e-20)],
+            vec![(1.3e308, 1.3e308)],
+        ] {
+            let zpk = from_roots(&[], &poles, 1.0);
+            assert!(matches!(
+                try_zpk2sos(&zpk),
+                Err(SignalError::InvalidParameter { .. })
+            ));
+        }
+        let overflow = from_roots(&[], &[(1e200, 1e200), (1e200, -1e200)], 1.0);
+        assert!(matches!(
+            try_zpk2sos(&overflow),
+            Err(SignalError::NumericalFailure(_))
+        ));
+    }
+
+    #[test]
+    fn complex_square_root_preserves_small_components_and_branch_cut_signs() {
+        for (input, expected) in [
+            ((-1.0, 1e-12), (5e-13, 1.0)),
+            ((1.0, -1e-12), (1.0, -5e-13)),
+            (
+                (1e300, -1e300),
+                (1.098_684_113_467_81e150, -4.550_898_605_622_274e149),
+            ),
+            (
+                (0.0, f64::from_bits(1)),
+                (1.571_727_784_702_628_8e-162, 1.571_727_784_702_628_5e-162),
+            ),
+        ] {
+            let actual = complex_sqrt(input.0, input.1);
+            assert!(actual.0.is_finite() && actual.1.is_finite());
+            assert!((actual.0 - expected.0).abs() <= 4e-15 * expected.0.abs());
+            assert!((actual.1 - expected.1).abs() <= 4e-15 * expected.1.abs());
+            assert_eq!(
+                csqrt(input),
+                actual,
+                "public ZPK transforms share the stable helper"
+            );
+        }
+        for sign in [0.0_f64, -0.0_f64] {
+            let negative = complex_sqrt(-4.0, sign);
+            assert_eq!(negative.0.to_bits(), 0.0_f64.to_bits());
+            assert_eq!(negative.1.to_bits(), 2.0_f64.copysign(sign).to_bits());
+            let positive = complex_sqrt(4.0, sign);
+            assert_eq!(positive.0, 2.0);
+            assert_eq!(positive.1.to_bits(), sign.to_bits());
+        }
+    }
+
+    #[test]
+    fn narrow_bandstop_design_retains_scipy_damping() {
+        // SciPy 1.17.0: butter(4, [.4, .4001], btype='bandstop', output='sos').
+        // The old discriminant square root lost its small real component in
+        // sqrt((hypot + re)/2), moving poles and altering the narrow stopband.
+        let sections = butter_sos(4, &[0.4, 0.4001], FilterType::Bandstop).unwrap();
+        assert_sections(
+            &sections,
+            &[
+                [
+                    0.999_589_615_367_650_5,
+                    -0.617_481_696_495_752_2,
+                    0.999_589_615_367_650_5,
+                    1.0,
+                    -0.617_531_238_551_457_3,
+                    0.999_709_791_134_255_4,
+                ],
+                [
+                    1.0,
+                    -0.617_735_205_530_963_4,
+                    1.0,
+                    1.0,
+                    -0.617_759_899_313_165_2,
+                    0.999_709_802_462_760_2,
+                ],
+                [
+                    1.0,
+                    -0.617_735_205_530_963_4,
+                    1.0,
+                    1.0,
+                    -0.617_422_022_656_582_9,
+                    0.999_879_778_016_766_6,
+                ],
+                [
+                    1.0,
+                    -0.617_735_205_530_963_4,
+                    1.0,
+                    1.0,
+                    -0.617_974_100_536_822,
+                    0.999_879_789_347_197_6,
+                ],
+            ],
+        );
     }
 }
