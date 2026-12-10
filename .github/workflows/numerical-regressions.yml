@@ -209,6 +209,7 @@ jobs:
             signal-state)
               cargo test --locked -p fsci-signal --lib sos_nearest_pairing_tests -- --nocapture
               cargo test --locked -p fsci-signal --lib butter_ -- --nocapture
+              cargo test --locked -p fsci-signal --lib iir_direct_output_tests -- --nocapture
               cargo test --locked -p fsci-conformance --no-default-features --test diff_signal_butter_sos_output -- --nocapture
               cargo test --locked -p fsci-signal --lib cspline1d -- --nocapture
               cargo test --locked -p fsci-signal --test spline_smoothing -- --nocapture

@@ -8824,11 +8824,40 @@ pub fn iirdesign(
     gstop: f64,
     family: IirFamily,
 ) -> Result<BaCoeffs, SignalError> {
-    let (wp, ws) = match (wp.into(), ws.into()) {
+    let (order, wn, btype) = iirdesign_parameters(wp.into(), ws.into(), gpass, gstop, family)?;
+    iirfilter(order, &wn, btype, family, Some(gpass), Some(gstop))
+}
+
+/// Design a minimum-order digital IIR filter directly as second-order sections.
+///
+/// Matches `scipy.signal.iirdesign(..., output='sos')` for scalar low-pass and
+/// high-pass edges or paired band-pass and band-stop edges. The same order and
+/// frequency selection as [`iirdesign`] is used; the selected analog prototype
+/// stays in zero-pole-gain form through the frequency and bilinear transforms.
+/// This avoids recovering roots from high-order transfer-function coefficients.
+pub fn iirdesign_sos(
+    wp: impl Into<IirBandEdges>,
+    ws: impl Into<IirBandEdges>,
+    gpass: f64,
+    gstop: f64,
+    family: IirFamily,
+) -> Result<Vec<SosSection>, SignalError> {
+    let (order, wn, btype) = iirdesign_parameters(wp.into(), ws.into(), gpass, gstop, family)?;
+    iirfilter_sos(order, &wn, btype, family, Some(gpass), Some(gstop))
+}
+
+fn iirdesign_parameters(
+    wp: IirBandEdges,
+    ws: IirBandEdges,
+    gpass: f64,
+    gstop: f64,
+    family: IirFamily,
+) -> Result<(usize, Vec<f64>, FilterType), SignalError> {
+    let (wp, ws) = match (wp, ws) {
         (IirBandEdges::Single(wp), IirBandEdges::Single(ws)) => (wp, ws),
         (IirBandEdges::Pair(wp), IirBandEdges::Pair(ws)) => {
             let (order, wn, btype) = ord_band_design(wp, ws, gpass, gstop, family)?;
-            return iirfilter(order as usize, &wn, btype, family, Some(gpass), Some(gstop));
+            return Ok((order as usize, wn.to_vec(), btype));
         }
         _ => {
             return Err(SignalError::InvalidArgument(
@@ -8853,14 +8882,7 @@ pub fn iirdesign(
     } else {
         FilterType::Highpass
     };
-    iirfilter(
-        order as usize,
-        &[wn],
-        btype,
-        family,
-        Some(gpass),
-        Some(gstop),
-    )
+    Ok((order as usize, vec![wn], btype))
 }
 
 /// General IIR filter design dispatcher.
@@ -8903,6 +8925,113 @@ pub fn iirfilter(
             ellip(order, rp_val, rs_val, wn, btype)
         }
     }
+}
+
+/// Design a digital IIR filter directly in zero-pole-gain form.
+///
+/// Matches `scipy.signal.iirfilter(..., output='zpk')` for all [`IirFamily`]
+/// variants. Frequencies are normalized to Nyquist and use the same conventions
+/// as [`iirfilter`]. Chebyshev-I requires `rp`, Chebyshev-II requires `rs`, and
+/// elliptic design requires both. Bessel uses phase normalization.
+///
+/// Prototype gains are transformed analytically. In particular, even-order
+/// Chebyshev-I and elliptic filters retain their specified passband ripple gain
+/// instead of being normalized to unit gain after polynomial expansion.
+pub fn iirfilter_zpk(
+    order: usize,
+    wn: &[f64],
+    btype: FilterType,
+    family: IirFamily,
+    rp: Option<f64>,
+    rs: Option<f64>,
+) -> Result<ZpkCoeffs, SignalError> {
+    if family == IirFamily::Butterworth {
+        // This prototype uses exactly symmetric angles, including the real
+        // pole of odd orders whose digital image can be arbitrarily near zero.
+        return butter_zpk(order, wn, btype);
+    }
+    let ripple = match family {
+        IirFamily::Chebyshev1 => Some(rp.ok_or_else(|| {
+            SignalError::InvalidArgument("cheby1 requires passband ripple rp".to_string())
+        })?),
+        IirFamily::Elliptic => Some(rp.ok_or_else(|| {
+            SignalError::InvalidArgument("elliptic requires passband ripple rp".to_string())
+        })?),
+        _ => None,
+    };
+    let attenuation = match family {
+        IirFamily::Chebyshev2 => Some(rs.ok_or_else(|| {
+            SignalError::InvalidArgument("cheby2 requires stopband attenuation rs".to_string())
+        })?),
+        IirFamily::Elliptic => Some(rs.ok_or_else(|| {
+            SignalError::InvalidArgument("elliptic requires stopband attenuation rs".to_string())
+        })?),
+        _ => None,
+    };
+    if order == 0 {
+        return Err(SignalError::InvalidArgument(
+            "order must be >= 1".to_string(),
+        ));
+    }
+    if ripple.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+        return Err(SignalError::InvalidArgument(
+            "rp must be finite and > 0 dB".to_string(),
+        ));
+    }
+    if attenuation.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+        return Err(SignalError::InvalidArgument(
+            "rs must be finite and > 0 dB".to_string(),
+        ));
+    }
+    validate_iir_wn(wn, btype)?;
+    let prototype_order = u32::try_from(order).map_err(|_| {
+        SignalError::InvalidArgument("order exceeds the supported prototype range".to_string())
+    })?;
+    let (zeros, poles, gain) = match family {
+        IirFamily::Chebyshev1 => cheb1ap(prototype_order, ripple.unwrap())?,
+        IirFamily::Chebyshev2 => cheb2ap(prototype_order, attenuation.unwrap())?,
+        IirFamily::Elliptic => ellipap(prototype_order, ripple.unwrap(), attenuation.unwrap())?,
+        IirFamily::Bessel => besselap(prototype_order, BesselNorm::Phase)?,
+        IirFamily::Butterworth => unreachable!("Butterworth was handled above"),
+    };
+    let (zeros_re, zeros_im) = zeros.into_iter().unzip();
+    let (poles_re, poles_im) = poles.into_iter().unzip();
+    let prototype = ZpkCoeffs {
+        zeros_re,
+        zeros_im,
+        poles_re,
+        poles_im,
+        gain,
+    };
+    let digital = design_digital_iir_zpk(prototype, wn, btype);
+    if !digital.gain.is_finite() {
+        return Err(SignalError::NumericalFailure(
+            "IIR design produced a non-finite gain".to_string(),
+        ));
+    }
+    // Validate actual computed roots using the same relative tolerance as the
+    // SOS converter. A failed prototype solve must not become a plausible filter
+    // by inventing missing conjugates or dropping non-finite components.
+    sos_canonical_roots(&digital.zeros_re, &digital.zeros_im, digital.zeros_re.len())?;
+    sos_canonical_roots(&digital.poles_re, &digital.poles_im, digital.poles_re.len())?;
+    Ok(digital)
+}
+
+/// Design a digital IIR filter directly as second-order sections.
+///
+/// Matches `scipy.signal.iirfilter(..., output='sos')`. All five filter families
+/// and all four band types are supported. The analog prototype, frequency
+/// transform, bilinear transform, and nearest pole/zero pairing operate in
+/// factored form, retaining precision for high orders and narrow bands.
+pub fn iirfilter_sos(
+    order: usize,
+    wn: &[f64],
+    btype: FilterType,
+    family: IirFamily,
+    rp: Option<f64>,
+    rs: Option<f64>,
+) -> Result<Vec<SosSection>, SignalError> {
+    try_zpk2sos(&iirfilter_zpk(order, wn, btype, family, rp, rs)?)
 }
 
 fn cheby1_passband_reference_gain(order: usize, rp: f64) -> f64 {
@@ -9302,7 +9431,7 @@ fn highpass_zpk(zpk: &ZpkCoeffs, wo: f64) -> ZpkCoeffs {
         zeros_im,
         poles_re,
         poles_im,
-        gain: zpk.gain,
+        gain: inverted_prototype_gain(zpk),
     }
 }
 
@@ -9406,8 +9535,22 @@ fn bandstop_zpk(zpk: &ZpkCoeffs, w1: f64, w2: f64) -> ZpkCoeffs {
         zeros_im,
         poles_re,
         poles_im,
-        gain: zpk.gain,
+        gain: inverted_prototype_gain(zpk),
     }
+}
+
+fn inverted_prototype_gain(zpk: &ZpkCoeffs) -> f64 {
+    // Both s -> wo/s and s -> s*bw/(s^2+wo^2) invert each finite
+    // prototype root. The resulting gain is k * Re(prod(-z)/prod(-p));
+    // copying k is only valid when the prototype root products cancel.
+    let product = |re: &[f64], im: &[f64]| {
+        re.iter().zip(im).fold((1.0, 0.0), |(ar, ai), (&br, &bi)| {
+            complex_mul(ar, ai, -br, -bi)
+        })
+    };
+    let numerator = product(&zpk.zeros_re, &zpk.zeros_im);
+    let denominator = product(&zpk.poles_re, &zpk.poles_im);
+    zpk.gain * complex_div(numerator.0, numerator.1, denominator.0, denominator.1).0
 }
 
 fn bilinear_zpk_internal(zpk: &ZpkCoeffs) -> ZpkCoeffs {
@@ -38840,6 +38983,980 @@ mod sos_nearest_pairing_tests {
                     0.999_879_789_347_197_6,
                 ],
             ],
+        );
+    }
+}
+
+#[cfg(test)]
+mod iir_direct_output_tests {
+    use super::*;
+
+    fn magnitude(sos: &[SosSection], normalized_frequency: f64) -> f64 {
+        let omega = std::f64::consts::PI * normalized_frequency;
+        let (sin1, cos1) = omega.sin_cos();
+        let (sin2, cos2) = (2.0 * omega).sin_cos();
+        sos.iter().fold(1.0, |response, section| {
+            let numerator = (section[0] + section[1] * cos1 + section[2] * cos2)
+                .hypot(section[1] * sin1 + section[2] * sin2);
+            let denominator = (section[3] + section[4] * cos1 + section[5] * cos2)
+                .hypot(section[4] * sin1 + section[5] * sin2);
+            response * numerator / denominator
+        })
+    }
+
+    fn assert_stable_sections(sos: &[SosSection]) {
+        for section in sos {
+            assert!(section.iter().all(|value| value.is_finite()), "{section:?}");
+            assert_eq!(section[3], 1.0);
+            // Jury's conditions for both roots of z^2 + a1*z + a2.
+            assert!(section[5].abs() < 1.0, "{section:?}");
+            assert!(1.0 + section[4] + section[5] > 0.0, "{section:?}");
+            assert!(1.0 - section[4] + section[5] > 0.0, "{section:?}");
+        }
+    }
+
+    #[test]
+    fn every_family_and_band_matches_scipy_sections() {
+        // Independent SciPy 1.17.0 iirfilter(4, Wn, rp=1.25, rs=48,
+        // ftype=family, btype=band, output="sos") fixtures. Comparing the
+        // sections themselves catches gain and pairing errors hidden by a
+        // polynomial expansion or normalization at a single frequency.
+        let cases: &[(IirFamily, FilterType, &[SosSection])] = &[
+            (
+                IirFamily::Butterworth,
+                FilterType::Lowpass,
+                &[
+                    [
+                        0.007_733_382_898_789_38,
+                        0.01546676579757876,
+                        0.007_733_382_898_789_38,
+                        1.0,
+                        -0.931_252_483_871_622_2,
+                        0.241486123288917,
+                    ],
+                    [
+                        1.0,
+                        2.0,
+                        1.0,
+                        1.0,
+                        -1.197234340009925,
+                        0.596_076_085_905_170_9,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Butterworth,
+                FilterType::Highpass,
+                &[
+                    [
+                        0.3793208377606111,
+                        -0.758_641_675_521_222_2,
+                        0.3793208377606111,
+                        1.0,
+                        -0.931_252_483_871_622_2,
+                        0.241486123288917,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.1972343400099248,
+                        0.596_076_085_905_170_6,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Butterworth,
+                FilterType::Bandpass,
+                &[
+                    [
+                        0.010_209_480_791_203_14,
+                        0.020_418_961_582_406_28,
+                        0.010_209_480_791_203_14,
+                        1.0,
+                        -0.569_186_107_411_191_7,
+                        0.413_251_917_780_950_7,
+                    ],
+                    [
+                        1.0,
+                        2.0,
+                        1.0,
+                        1.0,
+                        -1.0456795423478449,
+                        0.507_475_824_631_785_1,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -0.313_512_628_254_391_5,
+                        0.708_067_082_178_087_9,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.447056334992316,
+                        0.810_745_096_803_653_8,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Butterworth,
+                FilterType::Bandstop,
+                &[
+                    [
+                        0.346_821_807_846_938_2,
+                        -0.39228901698826624,
+                        0.346_821_807_846_938_2,
+                        1.0,
+                        -0.569_186_107_411_191_7,
+                        0.413_251_917_780_950_7,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -1.0456795423478449,
+                        0.507_475_824_631_785_1,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -0.313_512_628_254_391_5,
+                        0.708_067_082_178_087_9,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -1.447056334992316,
+                        0.810_745_096_803_653_8,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev1,
+                FilterType::Lowpass,
+                &[
+                    [
+                        0.0028116936257214695,
+                        0.005623387251442939,
+                        0.0028116936257214695,
+                        1.0,
+                        -1.5154720383856126,
+                        0.6317597738850671,
+                    ],
+                    [
+                        1.0,
+                        2.0,
+                        1.0,
+                        1.0,
+                        -1.396269670281032,
+                        0.843_008_873_723_798,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev1,
+                FilterType::Highpass,
+                &[
+                    [
+                        0.2824769337474704,
+                        -0.564_953_867_494_940_8,
+                        0.2824769337474704,
+                        1.0,
+                        -0.364_999_473_856_877_6,
+                        0.263_624_249_861_347_7,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.3654613821502772,
+                        0.839_200_511_755_265_7,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev1,
+                FilterType::Bandpass,
+                &[
+                    [
+                        0.0038505130858873683,
+                        0.0077010261717747365,
+                        0.0038505130858873683,
+                        1.0,
+                        -0.722_425_740_389_099_2,
+                        0.756_142_877_085_564_7,
+                    ],
+                    [
+                        1.0,
+                        2.0,
+                        1.0,
+                        1.0,
+                        -1.2395296885722877,
+                        0.800_954_906_681_440_5,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -0.31586599245220465,
+                        0.892_093_532_369_042_5,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.5571119940739466,
+                        0.933_682_553_928_891_2,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev1,
+                FilterType::Bandstop,
+                &[
+                    [
+                        0.25337149637343814,
+                        -0.286_587_674_120_676_2,
+                        0.25337149637343814,
+                        1.0,
+                        0.20782570462394861,
+                        0.38266336325508943,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -1.4825240553718146,
+                        0.6613638236427043,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -0.286_739_373_180_956_7,
+                        0.888_963_141_761_058_7,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -1.5667463520922058,
+                        0.932_699_511_964_669_5,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev2,
+                FilterType::Lowpass,
+                &[
+                    [
+                        0.006_100_318_148_691_054,
+                        -0.000_154_473_973_784_609_7,
+                        0.006_100_318_148_691_053,
+                        1.0,
+                        -1.4659480525681414,
+                        0.547_739_637_545_587_9,
+                    ],
+                    [
+                        1.0,
+                        -1.426762356579536,
+                        0.999_999_999_999_999_8,
+                        1.0,
+                        -1.7222087700784596,
+                        0.806_634_493_146_957_7,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev2,
+                FilterType::Highpass,
+                &[
+                    [
+                        0.13722695044524424,
+                        -0.263_211_151_342_228_8,
+                        0.13722695044524424,
+                        1.0,
+                        -0.14942247144525536,
+                        0.051696522206072536,
+                    ],
+                    [
+                        1.0,
+                        -1.5654618669409874,
+                        0.999_999_999_999_999_9,
+                        1.0,
+                        -0.11797985591635551,
+                        0.478_052_053_540_801_3,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev2,
+                FilterType::Bandpass,
+                &[
+                    [
+                        0.006_637_291_511_077_045,
+                        0.005_546_538_966_707_802,
+                        0.006_637_291_511_077_045,
+                        1.0,
+                        -0.852_698_313_549_785_9,
+                        0.706_414_683_108_916_4,
+                    ],
+                    [
+                        1.0,
+                        -1.8773934066876543,
+                        1.0,
+                        1.0,
+                        -1.0820080660719928,
+                        0.7315002617320332,
+                    ],
+                    [
+                        1.0,
+                        -0.24094449988246808,
+                        1.0,
+                        1.0,
+                        -0.7914441892567553,
+                        0.878_186_903_316_898_4,
+                    ],
+                    [
+                        1.0,
+                        -1.6426311952879316,
+                        1.0,
+                        1.0,
+                        -1.295870164439211,
+                        0.900_571_926_064_692_4,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Chebyshev2,
+                FilterType::Bandstop,
+                &[
+                    [
+                        0.11800471900375838,
+                        -0.09955558278603592,
+                        0.1180047190037584,
+                        1.0,
+                        0.11494494900361461,
+                        0.10584397578573088,
+                    ],
+                    [
+                        1.0,
+                        -1.3630885525891463,
+                        1.0,
+                        1.0,
+                        -1.2763457363761186,
+                        0.44654969756905527,
+                    ],
+                    [
+                        1.0,
+                        -0.379_645_489_201_346_2,
+                        1.0000000000000002,
+                        1.0,
+                        0.563_938_546_723_373_5,
+                        0.586_350_819_120_88,
+                    ],
+                    [
+                        1.0,
+                        -1.5935763476364946,
+                        1.0,
+                        1.0,
+                        -1.6851432701386875,
+                        0.813_242_562_514_300_2,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Elliptic,
+                FilterType::Lowpass,
+                &[
+                    [
+                        0.013782885656369528,
+                        0.012291745313843402,
+                        0.013782885656369528,
+                        1.0,
+                        -1.4811236174838178,
+                        0.617_308_063_164_056,
+                    ],
+                    [
+                        1.0,
+                        -0.647_060_310_588_255_3,
+                        1.0,
+                        1.0,
+                        -1.4102446102813562,
+                        0.867_502_455_878_602_6,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Elliptic,
+                FilterType::Highpass,
+                &[
+                    [
+                        0.325_859_695_977_887_2,
+                        -0.641_614_844_304_806_9,
+                        0.325_859_695_977_887_2,
+                        1.0,
+                        -0.47314458115243785,
+                        0.291_825_181_068_389_1,
+                    ],
+                    [
+                        1.0,
+                        -1.846566070302319,
+                        1.0,
+                        1.0,
+                        -1.3896390464447563,
+                        0.865_328_787_504_031_4,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Elliptic,
+                FilterType::Bandpass,
+                &[
+                    [
+                        0.015982864690261726,
+                        0.02236471731371005,
+                        0.015982864690261726,
+                        1.0,
+                        -0.684_310_044_899_916_1,
+                        0.743_359_426_653_072_6,
+                    ],
+                    [
+                        1.0,
+                        -1.9462951897694336,
+                        1.0000000000000002,
+                        1.0,
+                        -1.2562160912519582,
+                        0.794_821_609_314_044_3,
+                    ],
+                    [
+                        1.0,
+                        0.403_966_033_140_987_4,
+                        1.0,
+                        1.0,
+                        -0.31224073629038107,
+                        0.909_268_535_357_593_9,
+                    ],
+                    [
+                        1.0,
+                        -1.8054336058485094,
+                        1.0,
+                        1.0,
+                        -1.5682991422011676,
+                        0.944_615_532_280_069_6,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Elliptic,
+                FilterType::Bandstop,
+                &[
+                    [
+                        0.29681591156477743,
+                        -0.285_287_012_052_056_3,
+                        0.296_815_911_564_777_4,
+                        1.0,
+                        0.1339962584491185,
+                        0.41470310714456093,
+                    ],
+                    [
+                        1.0,
+                        -1.2799954420612571,
+                        1.0000000000000002,
+                        1.0,
+                        -1.4705295561644989,
+                        0.670_568_220_123_714_9,
+                    ],
+                    [
+                        1.0,
+                        -0.722_831_713_600_844_3,
+                        1.0,
+                        1.0,
+                        -0.29258575481591276,
+                        0.907_499_238_443_357_8,
+                    ],
+                    [
+                        1.0,
+                        -1.435_892_225_138_148,
+                        1.0,
+                        1.0,
+                        -1.574_873_553_928_199,
+                        0.944_065_123_247_539_3,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Bessel,
+                FilterType::Lowpass,
+                &[
+                    [
+                        0.006_794_495_744_677_518,
+                        0.013588991489355036,
+                        0.006_794_495_744_677_518,
+                        1.0,
+                        -0.963_644_015_564_471_2,
+                        0.24493225402449614,
+                    ],
+                    [1.0, 2.0, 1.0, 1.0, -1.0139405386062743, 0.4004193068264027],
+                ],
+            ),
+            (
+                IirFamily::Bessel,
+                FilterType::Highpass,
+                &[
+                    [
+                        0.33051609464419107,
+                        -0.661_032_189_288_382_1,
+                        0.33051609464419107,
+                        1.0,
+                        -0.871_909_046_937_823_5,
+                        0.20425036443136135,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.1113634913350803,
+                        0.435_771_129_132_021,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Bessel,
+                FilterType::Bandpass,
+                &[
+                    [
+                        0.008_908_553_477_572_195,
+                        0.01781710695514439,
+                        0.008_908_553_477_572_195,
+                        1.0,
+                        -0.647_845_361_665_919_4,
+                        0.42820523349529527,
+                    ],
+                    [
+                        1.0,
+                        2.0,
+                        1.0,
+                        1.0,
+                        -0.986_777_934_542_199_4,
+                        0.495_297_783_090_065_2,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -0.328_956_006_114_358_5,
+                        0.543_838_605_923_882_7,
+                    ],
+                    [
+                        1.0,
+                        -2.0,
+                        1.0,
+                        1.0,
+                        -1.3281255567180394,
+                        0.685_940_509_351_958_3,
+                    ],
+                ],
+            ),
+            (
+                IirFamily::Bessel,
+                FilterType::Bandstop,
+                &[
+                    [
+                        0.30022340282911625,
+                        -0.33958171287972544,
+                        0.30022340282911625,
+                        1.0,
+                        -0.598_633_027_156_399_5,
+                        0.37754985137207914,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -0.981_894_539_052_975,
+                        0.45875504649384696,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -0.406_688_789_239_516,
+                        0.580_577_902_465_550_5,
+                    ],
+                    [
+                        1.0,
+                        -1.1310967422250273,
+                        1.0,
+                        1.0,
+                        -1.3090194404218838,
+                        0.701_502_330_791_408_4,
+                    ],
+                ],
+            ),
+        ];
+        for &(family, band, expected) in cases {
+            let wn: &[f64] = match band {
+                FilterType::Lowpass | FilterType::Highpass => &[0.23],
+                FilterType::Bandpass | FilterType::Bandstop => &[0.2, 0.45],
+            };
+            let actual = iirfilter_sos(4, wn, band, family, Some(1.25), Some(48.0))
+                .unwrap_or_else(|error| panic!("{family:?} {band:?}: {error}"));
+            assert_eq!(actual.len(), expected.len());
+            assert_stable_sections(&actual);
+            let tolerance = match family {
+                IirFamily::Bessel => 2e-10,
+                IirFamily::Elliptic => 2e-11,
+                _ => 2e-13,
+            };
+            for (section, (a, e)) in actual.iter().zip(expected).enumerate() {
+                for (coefficient, (&a, &e)) in a.iter().zip(e).enumerate() {
+                    assert!(
+                        (a - e).abs() <= tolerance * e.abs().max(1.0),
+                        "{family:?} {band:?} [{section}][{coefficient}]: {a} != {e}"
+                    );
+                }
+            }
+            assert!(
+                ((actual[0][0] - expected[0][0]) / expected[0][0]).abs() <= tolerance,
+                "{family:?} {band:?}: first-section gain"
+            );
+            for frequency in [0.0, 0.1, 0.2, 0.23, 0.3, 0.4, 0.45, 0.7, 1.0] {
+                let a = magnitude(&actual, frequency);
+                let e = magnitude(expected, frequency);
+                assert!(
+                    (a - e).abs() <= 10.0 * tolerance,
+                    "{family:?} {band:?} at {frequency}: {a} != {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn high_order_narrow_designs_retain_scipy_gain_and_response() {
+        // SciPy 1.17.0 outputs from direct iirfilter(..., output="sos").
+        // The Chebyshev-I gain is far below an absolute coefficient tolerance.
+        let frequencies = [
+            0.1, 0.3999, 0.4, 0.400025, 0.40005, 0.400075, 0.4001, 0.4002, 0.8, 0.91, 0.97, 0.999,
+        ];
+        let cases: &[(IirFamily, usize, &[f64], FilterType, f64, &[f64])] = &[
+            (
+                IirFamily::Chebyshev1,
+                12,
+                &[0.4, 0.4001],
+                FilterType::Bandpass,
+                2.5373577015828596e-49,
+                &[
+                    3.9109755625391317e-53,
+                    2.9948766177891354e-9,
+                    0.917275935339435,
+                    0.9172759405053295,
+                    0.9172759422061819,
+                    0.9172759404981077,
+                    0.9172759353706131,
+                    3.0000663506051774e-9,
+                    1.1332114065339167e-52,
+                    3.2309696138444685e-57,
+                    5.045899965019555e-63,
+                    9.279216395366853e-81,
+                ],
+            ),
+            (
+                IirFamily::Chebyshev2,
+                13,
+                &[0.91],
+                FilterType::Highpass,
+                0.00032098255044524514,
+                &[
+                    9.135395182940868e-5,
+                    0.0003082847659344629,
+                    0.00030831617387225133,
+                    0.0003083240173940667,
+                    0.00030833185752942693,
+                    0.00030833969427763086,
+                    0.00030834752763797714,
+                    0.0003083788271867504,
+                    0.00011995173397135272,
+                    0.0003162277660168447,
+                    0.9999999999997903,
+                    1.000000000000002,
+                ],
+            ),
+            (
+                IirFamily::Elliptic,
+                12,
+                &[0.4, 0.4001],
+                FilterType::Bandstop,
+                0.9165660246336578,
+                &[
+                    0.9172759527468695,
+                    0.9658081938538049,
+                    0.9172759354215978,
+                    0.0002761611287004085,
+                    0.0003162277614963765,
+                    0.0002761085740404799,
+                    0.917275935515518,
+                    0.9657810714185249,
+                    0.9172759561141449,
+                    0.9172759390120856,
+                    0.91727593577995,
+                    0.9172759353902126,
+                ],
+            ),
+        ];
+        for &(family, order, wn, band, gain, expected) in cases {
+            let actual = iirfilter_sos(order, wn, band, family, Some(0.75), Some(70.0))
+                .unwrap_or_else(|error| panic!("{family:?}: {error}"));
+            assert_stable_sections(&actual);
+            let section_count = if wn.len() == 2 {
+                order
+            } else {
+                order.div_ceil(2)
+            };
+            assert_eq!(actual.len(), section_count);
+            assert!(
+                ((actual[0][0] - gain) / gain).abs() <= 2e-11,
+                "{family:?} gain: {} != {gain}",
+                actual[0][0]
+            );
+            for (&frequency, &expected) in frequencies.iter().zip(expected) {
+                let actual = magnitude(&actual, frequency);
+                assert!(
+                    actual.is_finite() && (actual - expected).abs() <= 3e-8 * expected,
+                    "{family:?} at {frequency}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn minimum_order_sos_designs_meet_passband_and_stopband_specifications() {
+        let families = [
+            IirFamily::Butterworth,
+            IirFamily::Chebyshev1,
+            IirFamily::Chebyshev2,
+            IirFamily::Elliptic,
+        ];
+        // SciPy 1.17.0 section counts for LP, HP, BP, and BS, respectively.
+        let counts = [[5, 5, 8, 8], [3, 3, 5, 5], [3, 3, 5, 5], [2, 2, 4, 4]];
+        let cases = [
+            (
+                IirBandEdges::Single(0.2),
+                IirBandEdges::Single(0.35),
+                vec![(0.0, 0.2)],
+                vec![(0.35, 1.0)],
+            ),
+            (
+                IirBandEdges::Single(0.6),
+                IirBandEdges::Single(0.4),
+                vec![(0.6, 1.0)],
+                vec![(0.0, 0.4)],
+            ),
+            (
+                IirBandEdges::Pair([0.25, 0.55]),
+                IirBandEdges::Pair([0.15, 0.7]),
+                vec![(0.25, 0.55)],
+                vec![(0.0, 0.15), (0.7, 1.0)],
+            ),
+            (
+                IirBandEdges::Pair([0.15, 0.7]),
+                IirBandEdges::Pair([0.25, 0.55]),
+                vec![(0.0, 0.15), (0.7, 1.0)],
+                vec![(0.25, 0.55)],
+            ),
+        ];
+        for (family_index, &family) in families.iter().enumerate() {
+            for (band_index, (wp, ws, passbands, stopbands)) in cases.iter().enumerate() {
+                let sos = iirdesign_sos(*wp, *ws, 1.0, 45.0, family)
+                    .unwrap_or_else(|error| panic!("{family:?} {wp:?}/{ws:?}: {error}"));
+                assert_eq!(sos.len(), counts[family_index][band_index]);
+                assert_stable_sections(&sos);
+                for &(lower, upper) in passbands {
+                    for sample in 0..=64 {
+                        let frequency = lower + (upper - lower) * sample as f64 / 64.0;
+                        let loss = -20.0 * magnitude(&sos, frequency).log10();
+                        assert!(
+                            loss.is_finite() && (-1e-7..=1.0 + 1e-7).contains(&loss),
+                            "{family:?} {wp:?}/{ws:?}: passband loss {loss} at {frequency}"
+                        );
+                    }
+                }
+                for &(lower, upper) in stopbands {
+                    for sample in 0..=64 {
+                        let frequency = lower + (upper - lower) * sample as f64 / 64.0;
+                        let loss = -20.0 * magnitude(&sos, frequency).log10();
+                        assert!(
+                            loss >= 45.0 - 1e-7,
+                            "{family:?} {wp:?}/{ws:?}: stopband loss {loss} at {frequency}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_designs_preserve_validation_errors() {
+        let cases: &[(
+            usize,
+            &[f64],
+            FilterType,
+            IirFamily,
+            Option<f64>,
+            Option<f64>,
+        )] = &[
+            (
+                0,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Butterworth,
+                None,
+                None,
+            ),
+            (
+                0,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Chebyshev1,
+                Some(1.0),
+                None,
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Chebyshev1,
+                None,
+                None,
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Chebyshev2,
+                None,
+                None,
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Elliptic,
+                None,
+                Some(40.0),
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Elliptic,
+                Some(1.0),
+                None,
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Chebyshev1,
+                Some(f64::NAN),
+                None,
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Chebyshev2,
+                None,
+                Some(0.0),
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Elliptic,
+                Some(1.0),
+                Some(f64::INFINITY),
+            ),
+            (
+                4,
+                &[0.2],
+                FilterType::Bandpass,
+                IirFamily::Bessel,
+                None,
+                None,
+            ),
+            (
+                4,
+                &[0.6, 0.2],
+                FilterType::Bandstop,
+                IirFamily::Chebyshev1,
+                Some(1.0),
+                None,
+            ),
+            (
+                4,
+                &[1.0],
+                FilterType::Highpass,
+                IirFamily::Chebyshev2,
+                None,
+                Some(40.0),
+            ),
+        ];
+        for &(order, wn, band, family, rp, rs) in cases {
+            let expected = iirfilter(order, wn, band, family, rp, rs).unwrap_err();
+            let actual = iirfilter_zpk(order, wn, band, family, rp, rs).unwrap_err();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                iirfilter_sos(order, wn, band, family, rp, rs).unwrap_err(),
+                expected
+            );
+        }
+        for family in [
+            IirFamily::Butterworth,
+            IirFamily::Chebyshev1,
+            IirFamily::Chebyshev2,
+            IirFamily::Elliptic,
+            IirFamily::Bessel,
+        ] {
+            let expected = iirdesign([0.2, 0.4], 0.6, 1.0, 40.0, family).unwrap_err();
+            assert_eq!(
+                iirdesign_sos([0.2, 0.4], 0.6, 1.0, 40.0, family).unwrap_err(),
+                expected
+            );
+        }
+        assert!(iirdesign_sos(0.2, 0.35, 1.0, 40.0, IirFamily::Bessel).is_err());
+        assert!(iirdesign_sos([0.2, 0.5], [0.1, 0.7], 1.0, 40.0, IirFamily::Bessel).is_err());
+        assert!(
+            iirfilter_sos(
+                100,
+                &[0.2],
+                FilterType::Lowpass,
+                IirFamily::Bessel,
+                None,
+                None
+            )
+            .is_err()
         );
     }
 }
