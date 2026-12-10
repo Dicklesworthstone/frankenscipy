@@ -11939,88 +11939,229 @@ fn sos_root_pair_coefficients(first: ComplexSample, second: ComplexSample) -> [f
 
 /// Convert second-order sections to zero-pole-gain form.
 ///
-/// Matches `scipy.signal.sos2zpk(sos)`.
+/// Matches `scipy.signal.sos2zpk(sos)`: each section goes through [`tf2zpk`],
+/// including SciPy's absolute numerator trimming and `BadCoefficients` warning,
+/// and contributes exactly two zeros and two poles, padded at the origin.
+/// A small nonzero section gain does not discard that section's poles.
+///
+/// For a conversion that preserves small numerator coefficients rather than
+/// applying SciPy's warning-and-trimming convention, use [`sos2zpk_preserve_gain`].
+///
+/// # Panics
+///
+/// Panics on non-finite coefficients, a zero denominator, or a conversion whose
+/// roots or accumulated gain cannot be represented. Use [`try_sos2zpk`] to
+/// receive those errors instead.
 pub fn sos2zpk(sos: &[SosSection]) -> ZpkCoeffs {
-    let mut all_zeros_re = Vec::new();
-    let mut all_zeros_im = Vec::new();
-    let mut all_poles_re = Vec::new();
-    let mut all_poles_im = Vec::new();
-    let mut gain = 1.0;
+    try_sos2zpk(sos).expect("sos2zpk requires finite coefficients and a representable conversion")
+}
 
+/// Fallible [`sos2zpk`] with SciPy-compatible per-section normalization.
+///
+/// Numerator coefficients within `1e-14` of zero after denominator scaling are
+/// trimmed by [`tf2zpk`]. Consequently, this compatibility path can change the
+/// zeros of a very small-gain section. [`sos2zpk_preserve_gain`] is the explicit
+/// alternative for preserving those coefficients. Non-finite conversion
+/// results and nonzero gain-product underflow are reported as numerical errors.
+pub fn try_sos2zpk(sos: &[SosSection]) -> Result<ZpkCoeffs, SignalError> {
+    let mut result = ZpkCoeffs {
+        zeros_re: Vec::with_capacity(2 * sos.len()),
+        zeros_im: Vec::with_capacity(2 * sos.len()),
+        poles_re: Vec::with_capacity(2 * sos.len()),
+        poles_im: Vec::with_capacity(2 * sos.len()),
+        gain: 1.0,
+    };
     for section in sos {
-        let sec_b = [section[0], section[1], section[2]];
-        let sec_a = [section[3], section[4], section[5]];
-
-        if sec_a[0].abs() > 1e-30 {
-            gain *= if sec_b[0].abs() > 1e-30 {
-                sec_b[0] / sec_a[0]
-            } else {
-                0.0
-            };
-        }
-
-        // Normalize and find roots (skip if leading coeff is zero)
-        let b_norm: Vec<f64> = if sec_b[0].abs() > 1e-30 {
-            sec_b.iter().map(|&v| v / sec_b[0]).collect()
-        } else {
-            continue; // degenerate section, skip
-        };
-        let a_norm: Vec<f64> = if sec_a[0].abs() > 1e-30 {
-            sec_a.iter().map(|&v| v / sec_a[0]).collect()
-        } else {
-            continue;
-        };
-
-        // Trim trailing zeros for root finding
-        let b_trim = trim_trailing_zeros(&b_norm);
-        let a_trim = trim_trailing_zeros(&a_norm);
-
-        // Every trailing coefficient removed is a ROOT AT THE ORIGIN, and trimming
-        // without restoring it deletes that root. `b0 + b1*z^-1 + 0*z^-2` has zeros
-        // `{0, -b1/b0}`, not just `{-b1/b0}`, and SciPy agrees: `sos2zpk` on
-        // `[1, 0.5, 0, ...]` returns `[-0.5+0j, 0+0j]`, and on `[1, 0, 0, ...]`
-        // returns `[0+0j, 0+0j]` — two zeros in both cases.
-        //
-        // The count matters beyond tidiness: a section must report as many zeros as
-        // poles, and every downstream consumer that zips the two lists reads a section
-        // short by one as a different filter.
-        let b_dropped = b_norm.len() - b_trim.len();
-        if b_trim.len() > 1
-            && let Ok((zr, zi)) = poly_roots(&b_trim)
+        validate_sos_zpk_coefficients(section)?;
+        let mut converted = tf2zpk(&section[..3], &section[3..])?;
+        if !converted.gain.is_finite()
+            || converted
+                .zeros_re
+                .iter()
+                .chain(&converted.zeros_im)
+                .chain(&converted.poles_re)
+                .chain(&converted.poles_im)
+                .any(|value| !value.is_finite())
         {
-            all_zeros_re.extend(zr);
-            all_zeros_im.extend(zi);
+            return Err(SignalError::NumericalFailure(
+                "sos2zpk section normalization or roots exceed the finite floating-point range"
+                    .to_string(),
+            ));
         }
-        // Outside the `len() > 1` guard on purpose: a numerator that trims all the way
-        // down to a constant skips root-finding entirely, and its origin roots would
-        // otherwise be the ones most completely lost.
-        for _ in 0..b_dropped {
-            all_zeros_re.push(0.0);
-            all_zeros_im.push(0.0);
+        let gain = result.gain * converted.gain;
+        if !gain.is_finite() || (gain == 0.0 && result.gain != 0.0 && converted.gain != 0.0) {
+            return Err(SignalError::NumericalFailure(
+                "sos2zpk accumulated gain cannot be represented; use sos2zpk_preserve_gain for compensating section gains".to_string(),
+            ));
         }
-        // Same for the denominator: a trimmed trailing coefficient is a POLE at the
-        // origin. Fixing only the zeros would leave the two lists mismatched, which is
-        // its own defect.
-        let a_dropped = a_norm.len() - a_trim.len();
-        if a_trim.len() > 1
-            && let Ok((pr, pi)) = poly_roots(&a_trim)
-        {
-            all_poles_re.extend(pr);
-            all_poles_im.extend(pi);
-        }
-        for _ in 0..a_dropped {
-            all_poles_re.push(0.0);
-            all_poles_im.push(0.0);
-        }
+        result.gain = gain;
+        // This padding is observable SciPy behavior even for leading-zero or
+        // all-zero numerators. Constant polynomials also retain two origin roots.
+        converted.zeros_re.resize(2, 0.0);
+        converted.zeros_im.resize(2, 0.0);
+        converted.poles_re.resize(2, 0.0);
+        converted.poles_im.resize(2, 0.0);
+        result.zeros_re.extend(converted.zeros_re);
+        result.zeros_im.extend(converted.zeros_im);
+        result.poles_re.extend(converted.poles_re);
+        result.poles_im.extend(converted.poles_im);
     }
+    Ok(result)
+}
 
-    ZpkCoeffs {
-        zeros_re: all_zeros_re,
-        zeros_im: all_zeros_im,
-        poles_re: all_poles_re,
-        poles_im: all_poles_im,
-        gain,
+/// Convert SOS to ZPK without SciPy's absolute numerator trimming.
+///
+/// This opt-in conversion preserves small nonzero numerator coefficients and
+/// their section gain. Each numerator and denominator is normalized separately,
+/// and the gain product uses a separate binary exponent so intermediate
+/// overflow or underflow does not erase a representable final gain. This is
+/// deliberately different from [`sos2zpk`]'s SciPy-compatible normalization.
+///
+/// Every section must have a nonzero leading denominator coefficient and either
+/// a nonzero leading numerator coefficient or an entirely zero numerator.
+/// Leading-zero nonzero numerators encode delay; the equally padded SOS/ZPK
+/// representation cannot preserve that delay, so this function rejects them.
+/// Exact trailing zeros remain roots at the origin. An all-zero numerator
+/// retains the section's poles, contributes two origin zeros, and sets gain zero.
+///
+/// Returns an error if coefficients are non-finite, polynomial normalization
+/// loses a nonzero coefficient, roots are not representable, or the final
+/// nonzero gain overflows or rounds to zero.
+pub fn sos2zpk_preserve_gain(sos: &[SosSection]) -> Result<ZpkCoeffs, SignalError> {
+    let mut result = ZpkCoeffs {
+        zeros_re: Vec::with_capacity(2 * sos.len()),
+        zeros_im: Vec::with_capacity(2 * sos.len()),
+        poles_re: Vec::with_capacity(2 * sos.len()),
+        poles_im: Vec::with_capacity(2 * sos.len()),
+        gain: 1.0,
+    };
+    let mut gain = (1.0, 0_i64);
+    for section in sos {
+        validate_sos_zpk_coefficients(section)?;
+        if section[3] == 0.0 {
+            return Err(SignalError::InvalidParameter {
+                detail: "sos2zpk_preserve_gain requires a nonzero leading denominator coefficient"
+                    .to_string(),
+            });
+        }
+        if section[0] == 0.0 && (section[1] != 0.0 || section[2] != 0.0) {
+            return Err(SignalError::InvalidParameter {
+                detail: "sos2zpk_preserve_gain cannot preserve a nonzero numerator with leading delay coefficients".to_string(),
+            });
+        }
+        let (poles_re, poles_im) = sos_untrimmed_roots(&section[3..])?;
+        let (zeros_re, zeros_im) = if section[0] == 0.0 {
+            (vec![0.0; 2], vec![0.0; 2])
+        } else {
+            sos_untrimmed_roots(&section[..3])?
+        };
+        result.zeros_re.extend(zeros_re);
+        result.zeros_im.extend(zeros_im);
+        result.poles_re.extend(poles_re);
+        result.poles_im.extend(poles_im);
+        sos_accumulate_gain(&mut gain, section[0], section[3]);
     }
+    result.gain = sos_finish_gain(gain)?;
+    Ok(result)
+}
+
+fn validate_sos_zpk_coefficients(section: &SosSection) -> Result<(), SignalError> {
+    if section.iter().any(|value| !value.is_finite()) {
+        return Err(SignalError::NonFiniteInput {
+            detail: "SOS coefficients must be finite".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn sos_untrimmed_roots(coefficients: &[f64]) -> Result<(Vec<f64>, Vec<f64>), SignalError> {
+    let normalized: Vec<f64> = coefficients
+        .iter()
+        .map(|value| value / coefficients[0])
+        .collect();
+    if normalized
+        .iter()
+        .zip(coefficients)
+        .any(|(&scaled, &original)| !scaled.is_finite() || (scaled == 0.0 && original != 0.0))
+    {
+        return Err(SignalError::NumericalFailure(
+            "sos2zpk_preserve_gain polynomial normalization cannot preserve every coefficient"
+                .to_string(),
+        ));
+    }
+    let trimmed = trim_trailing_zeros(&normalized);
+    let (mut re, mut im) = if trimmed.len() > 1 {
+        poly_roots(&trimmed)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // Exact trailing zeros are roots at the origin. Solving only the remaining
+    // degree also avoids a needless quadratic discriminant for linear factors.
+    re.resize(2, 0.0);
+    im.resize(2, 0.0);
+    if re.iter().chain(&im).any(|value| !value.is_finite())
+        || (coefficients[2] != 0.0 && re.iter().zip(&im).any(|(&re, &im)| re == 0.0 && im == 0.0))
+    {
+        return Err(SignalError::NumericalFailure(
+            "sos2zpk_preserve_gain polynomial roots cannot be represented faithfully".to_string(),
+        ));
+    }
+    Ok((re, im))
+}
+
+fn sos_accumulate_gain(accumulator: &mut (f64, i64), numerator: f64, denominator: f64) {
+    if numerator == 0.0 || accumulator.0 == 0.0 {
+        *accumulator = (0.0, 0);
+        return;
+    }
+    // Decompose numerator and denominator independently: forming their ratio
+    // first could underflow even when later sections restore a finite gain.
+    let parts = |value: f64| {
+        let (scaled, adjustment) = if value.abs() < f64::MIN_POSITIVE {
+            (value * 18_014_398_509_481_984.0, -54_i64)
+        } else {
+            (value, 0_i64)
+        };
+        let bits = scaled.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i64 - 1023 + adjustment;
+        let mantissa = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52));
+        (mantissa, exponent)
+    };
+    let (numerator, numerator_exponent) = parts(numerator);
+    let (denominator, denominator_exponent) = parts(denominator);
+    accumulator.0 *= numerator / denominator;
+    accumulator.1 += numerator_exponent - denominator_exponent;
+    if accumulator.0.abs() >= 2.0 {
+        accumulator.0 *= 0.5;
+        accumulator.1 += 1;
+    } else if accumulator.0.abs() < 1.0 {
+        accumulator.0 *= 2.0;
+        accumulator.1 -= 1;
+    }
+}
+
+fn sos_finish_gain((mantissa, exponent): (f64, i64)) -> Result<f64, SignalError> {
+    if mantissa == 0.0 {
+        return Ok(0.0);
+    }
+    let power = |exponent: i64| f64::from_bits(((exponent + 1023) as u64) << 52);
+    let gain = if (-1022..=1023).contains(&exponent) {
+        mantissa * power(exponent)
+    } else if (-1075..-1022).contains(&exponent) {
+        // Round subnormals only once. Exponent -1075 can still round upward
+        // to the smallest subnormal when the mantissa is greater than one.
+        (mantissa * power(exponent + 1074)) * f64::from_bits(1)
+    } else {
+        return Err(SignalError::NumericalFailure(
+            "sos2zpk_preserve_gain final gain is outside the representable range".to_string(),
+        ));
+    };
+    if !gain.is_finite() || gain == 0.0 {
+        return Err(SignalError::NumericalFailure(
+            "sos2zpk_preserve_gain final gain is outside the representable range".to_string(),
+        ));
+    }
+    Ok(gain)
 }
 
 // ── Filter conversion helpers ───────────────────────────────
@@ -39958,5 +40099,270 @@ mod iir_direct_output_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod sos2zpk_gain_preservation_tests {
+    use super::*;
+
+    fn assert_roots(re: &[f64], im: &[f64], expected: &[(f64, f64)]) {
+        let mut actual: Vec<_> = re.iter().copied().zip(im.iter().copied()).collect();
+        let mut expected = expected.to_vec();
+        let compare =
+            |a: &(f64, f64), b: &(f64, f64)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1));
+        actual.sort_by(compare);
+        expected.sort_by(compare);
+        assert_eq!(actual.len(), expected.len());
+        for ((ar, ai), (er, ei)) in actual.into_iter().zip(expected) {
+            assert!(
+                (ar - er).hypot(ai - ei) <= 2e-15 * er.hypot(ei).max(1.0),
+                "root ({ar}, {ai}) != ({er}, {ei})"
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_conversion_retains_scipy_gain_poles_and_padding() {
+        // Independent SciPy 1.17.0 sos2zpk outputs. Its tiny-numerator
+        // normalization intentionally returns origin zeros, but must retain
+        // the nonzero last coefficient as gain and both denominator poles.
+        let ordinary_poles = &[(0.25, -0.25), (0.25, 0.25)];
+        let origin_zeros = &[(0.0, 0.0), (0.0, 0.0)];
+        let cases: &[(SosSection, &[(f64, f64)], &[(f64, f64)], f64)] = &[
+            (
+                [1e-49, 2e-49, 1e-49, 1.0, -0.5, 0.125],
+                origin_zeros,
+                ordinary_poles,
+                1e-49,
+            ),
+            (
+                [0.0, 0.0, 0.0, 1.0, -0.5, 0.125],
+                origin_zeros,
+                ordinary_poles,
+                0.0,
+            ),
+            (
+                [2.0, 0.0, 0.0, 2.0, -1.0, 0.25],
+                origin_zeros,
+                ordinary_poles,
+                1.0,
+            ),
+            (
+                [0.0, 1.0, 2.0, 1.0, -0.5, 0.125],
+                &[(-2.0, 0.0), (0.0, 0.0)],
+                ordinary_poles,
+                1.0,
+            ),
+            (
+                [0.0, 0.0, 2.0, 1.0, -0.5, 0.125],
+                origin_zeros,
+                ordinary_poles,
+                2.0,
+            ),
+            (
+                [1.0, 2.0, 3.0, 0.0, -0.5, 0.125],
+                &[
+                    (-1.0, -std::f64::consts::SQRT_2),
+                    (-1.0, std::f64::consts::SQRT_2),
+                ],
+                &[(0.0, 0.0), (0.25, 0.0)],
+                -2.0,
+            ),
+        ];
+        for &(section, zeros, poles, gain) in cases {
+            let actual = try_sos2zpk(&[section]).expect("valid SciPy-compatible section");
+            assert_eq!(actual.gain, gain);
+            assert_roots(&actual.zeros_re, &actual.zeros_im, zeros);
+            assert_roots(&actual.poles_re, &actual.poles_im, poles);
+            assert_eq!(sos2zpk(&[section]), actual);
+        }
+        let empty = try_sos2zpk(&[]).unwrap();
+        assert!(empty.zeros_re.is_empty() && empty.poles_re.is_empty());
+        assert_eq!(empty.gain, 1.0);
+    }
+
+    #[test]
+    fn opt_in_conversion_preserves_tiny_and_subnormal_sections_exactly() {
+        for gain in [1e-49, 1e-300, f64::MIN_POSITIVE, f64::from_bits(1)] {
+            // Polynomial roots are exactly -1 twice, independent of gain.
+            // The denominator is (z - (1+i)/4)(z - (1-i)/4).
+            let section = [gain, 2.0 * gain, gain, 1.0, -0.5, 0.125];
+            let actual = sos2zpk_preserve_gain(&[section]).unwrap();
+            assert_eq!(actual.gain.to_bits(), gain.to_bits());
+            assert_roots(
+                &actual.zeros_re,
+                &actual.zeros_im,
+                &[(-1.0, 0.0), (-1.0, 0.0)],
+            );
+            assert_roots(
+                &actual.poles_re,
+                &actual.poles_im,
+                &[(0.25, -0.25), (0.25, 0.25)],
+            );
+            assert_eq!(try_zpk2sos(&actual).unwrap(), vec![section]);
+        }
+        let tiny = f64::from_bits(1);
+        let constant = [tiny, 0.0, 0.0, 1.0, -0.5, 0.0];
+        let actual = sos2zpk_preserve_gain(&[constant]).unwrap();
+        assert_eq!(actual.gain, tiny);
+        assert_roots(
+            &actual.zeros_re,
+            &actual.zeros_im,
+            &[(0.0, 0.0), (0.0, 0.0)],
+        );
+        assert_roots(
+            &actual.poles_re,
+            &actual.poles_im,
+            &[(0.0, 0.0), (0.5, 0.0)],
+        );
+        assert_eq!(try_zpk2sos(&actual).unwrap(), vec![constant]);
+
+        // A first-order factor has no discriminant to square. Its large root
+        // remains finite even though treating it as a quadratic would overflow.
+        let linear = [1.0, 1e300, 0.0, 1.0, 0.0, 0.0];
+        let actual = sos2zpk_preserve_gain(&[linear]).unwrap();
+        assert_roots(
+            &actual.zeros_re,
+            &actual.zeros_im,
+            &[(-1e300, 0.0), (0.0, 0.0)],
+        );
+        assert_eq!(try_zpk2sos(&actual).unwrap(), vec![linear]);
+    }
+
+    #[test]
+    fn gain_accumulation_recovers_compensating_scales_and_rounds_subnormals() {
+        let inverse_scales = [
+            [1e-300, 0.0, 0.0, 1e300, 0.0, 0.0],
+            [1e300, 0.0, 0.0, 1e-300, 0.0, 0.0],
+        ];
+        let actual = sos2zpk_preserve_gain(&inverse_scales).unwrap();
+        assert!((actual.gain - 1.0).abs() <= 4e-16);
+        assert_eq!(actual.zeros_re.len(), 4);
+        assert_eq!(actual.poles_re.len(), 4);
+        for gains in [
+            [1e-200, 1e-200, 1e200, 1e200],
+            [1e200, 1e200, 1e-200, 1e-200],
+        ] {
+            let sections: Vec<SosSection> = gains
+                .into_iter()
+                .map(|gain| [gain, 2.0 * gain, gain, 1.0, 0.0, 0.0])
+                .collect();
+            let actual = sos2zpk_preserve_gain(&sections).unwrap();
+            assert!((actual.gain - 1.0).abs() <= 8e-16, "{}", actual.gain);
+            assert_eq!(actual.zeros_re.len(), 8);
+            assert_eq!(actual.poles_re.len(), 8);
+            assert!(matches!(
+                try_sos2zpk(&sections),
+                Err(SignalError::NumericalFailure(_))
+            ));
+        }
+        let tiny = f64::from_bits(1);
+        let rounded = sos2zpk_preserve_gain(&[[3.0 * tiny, 0.0, 0.0, 2.0, 0.0, 0.0]]).unwrap();
+        assert_eq!(rounded.gain.to_bits(), 2); // ties-to-even at 1.5 subnormal units
+        let zero = sos2zpk_preserve_gain(&[
+            [1e300, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1e300, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, -0.5, 0.125],
+        ])
+        .unwrap();
+        assert_eq!(zero.gain, 0.0);
+        assert_eq!(zero.poles_re.len(), 6);
+        assert_roots(
+            &zero.poles_re[4..],
+            &zero.poles_im[4..],
+            &[(0.25, -0.25), (0.25, 0.25)],
+        );
+    }
+
+    fn response(sos: &[SosSection], frequency: f64) -> (f64, f64) {
+        let omega = std::f64::consts::PI * frequency;
+        let (s1, c1) = omega.sin_cos();
+        let (s2, c2) = (2.0 * omega).sin_cos();
+        let mut total = (1.0, 0.0);
+        for row in sos {
+            let nr = row[0] + row[1] * c1 + row[2] * c2;
+            let ni = -row[1] * s1 - row[2] * s2;
+            let dr = row[3] + row[4] * c1 + row[5] * c2;
+            let di = -row[4] * s1 - row[5] * s2;
+            let norm = dr * dr + di * di;
+            let hr = (nr * dr + ni * di) / norm;
+            let hi = (ni * dr - nr * di) / norm;
+            total = (total.0 * hr - total.1 * hi, total.0 * hi + total.1 * hr);
+        }
+        total
+    }
+
+    #[test]
+    fn narrow_chebyshev_cascade_survives_preserving_zpk_roundtrip() {
+        let original = iirfilter_sos(
+            12,
+            &[0.4, 0.4001],
+            FilterType::Bandpass,
+            IirFamily::Chebyshev1,
+            Some(0.75),
+            Some(70.0),
+        )
+        .unwrap();
+        assert!(original[0][0] > 0.0 && original[0][0] < 1e-40);
+        let preserved = sos2zpk_preserve_gain(&original).unwrap();
+        assert_eq!(preserved.zeros_re.len(), 24);
+        assert_eq!(preserved.poles_re.len(), 24);
+        assert_eq!(preserved.gain, original[0][0]);
+        let reconstructed = try_zpk2sos(&preserved).unwrap();
+        for frequency in [
+            0.1, 0.3999, 0.4, 0.400025, 0.40005, 0.400075, 0.4001, 0.4002, 0.8, 0.999,
+        ] {
+            let expected = response(&original, frequency);
+            let actual = response(&reconstructed, frequency);
+            let error = (actual.0 - expected.0).hypot(actual.1 - expected.1);
+            assert!(
+                error <= 1e-8 * expected.0.hypot(expected.1),
+                "frequency {frequency}: {actual:?} != {expected:?}, error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_errors_are_explicit_and_never_drop_a_section() {
+        for section in [
+            [f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0, f64::INFINITY, 0.0],
+        ] {
+            assert!(matches!(
+                try_sos2zpk(&[section]),
+                Err(SignalError::NonFiniteInput { .. })
+            ));
+            assert!(matches!(
+                sos2zpk_preserve_gain(&[section]),
+                Err(SignalError::NonFiniteInput { .. })
+            ));
+        }
+        assert!(try_sos2zpk(&[[1.0, 2.0, 1.0, 0.0, 0.0, 0.0]]).is_err());
+        for section in [
+            [0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        ] {
+            assert!(matches!(
+                sos2zpk_preserve_gain(&[section]),
+                Err(SignalError::InvalidParameter { .. })
+            ));
+        }
+        let tiny = f64::from_bits(1);
+        for section in [
+            [tiny, 1.0, 1.0, 1.0, 0.0, 0.0],       // normalization overflow
+            [1.0, 0.0, 0.0, 1e308, 1e-308, 1e308], // normalization erases coefficient
+            [1.0, 1e20, 1.0, 1.0, 0.0, 0.0],       // quadratic cancellation loses a root
+            [tiny, 0.0, 0.0, 2.0, 0.0, 0.0],       // final gain rounds to zero
+            [f64::MAX, 0.0, 0.0, 0.5, 0.0, 0.0],   // final gain overflows
+        ] {
+            assert!(
+                matches!(
+                    sos2zpk_preserve_gain(&[section]),
+                    Err(SignalError::NumericalFailure(_))
+                ),
+                "section {section:?} must report a numerical failure"
+            );
+        }
     }
 }

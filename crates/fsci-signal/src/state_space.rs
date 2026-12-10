@@ -287,8 +287,8 @@ impl StateSpaceMimo {
     ///
     /// ZOH retains physical state coordinates. FOH returns the causal
     /// realization z[k] = x[k] - H u[k], where H is the input-slope block of
-    /// the augmented exponential. GBT returns z[k] = (I-alpha*dt*A)x[k]
-    /// - alpha*dt*B*u[k]. Initial states for those realizations therefore
+    /// the augmented exponential. GBT returns `z[k] = (I-alpha*dt*A)x[k] - alpha*dt*B*u[k]`.
+    /// Initial states for those realizations therefore
     /// differ from the physical continuous state when the initial input
     /// is nonzero. The resulting matrices follow SciPy's convention.
     pub fn to_discrete(
