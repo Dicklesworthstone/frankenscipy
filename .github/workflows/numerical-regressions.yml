@@ -188,6 +188,7 @@ jobs:
               cargo test --locked -p fsci-stats --test von_mises_concentration -- --nocapture
               ;;
             matrix-functions)
+              cargo test --locked -p fsci-sparse --no-default-features --lib exponential::tests -- --nocapture
               cargo test --locked -p fsci-linalg --test differential_linalg generalized_ -- --nocapture
               cargo test --locked -p fsci-linalg --lib complex::tests -- --nocapture
               cargo test --locked -p fsci-linalg --lib matrix_functions_ -- --nocapture
