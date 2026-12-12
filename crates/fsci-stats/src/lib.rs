@@ -9546,6 +9546,63 @@ impl DirichletMultinomial {
     }
 }
 
+/// Numerical integration controls for [`MultivariateT::cdf_with_options`].
+///
+/// The seed selects reproducible integration points, not SciPy's random stream.
+/// `max_points` is a hard integrand-evaluation budget; higher-dimensional
+/// integration uses eight independently shifted Sobol nets (ordinary Monte
+/// Carlo above 33 constrained coordinates). Increasing the budget improves the
+/// estimate, but the reported error is an estimate rather than a rigorous bound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultivariateTCdfOptions {
+    /// Maximum integrand evaluations, at least 32. Exact reductions use none.
+    pub max_points: usize,
+    /// Requested absolute error, finite and nonnegative.
+    pub abs_tol: f64,
+    /// Requested relative error, finite and nonnegative.
+    pub rel_tol: f64,
+    /// Reproducible seed for the independently randomized integration batches.
+    pub seed: u64,
+}
+
+impl Default for MultivariateTCdfOptions {
+    fn default() -> Self {
+        Self {
+            max_points: 131_072,
+            abs_tol: 1e-8,
+            rel_tol: 1e-8,
+            seed: 0,
+        }
+    }
+}
+
+/// A multivariate Student-t probability and its numerical integration diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultivariateTCdfResult {
+    pub value: f64,
+    /// Quadrature error, or three standard errors across eight independently
+    /// randomized batches, with a conservative allowance for unresolved narrow
+    /// transitions. Zero sampled weights or a budget too small for the required
+    /// bivariate panels report a marginal-probability bound instead.
+    pub error: f64,
+    pub evaluations: usize,
+    /// Whether the estimated error meets `max(abs_tol, rel_tol * abs(value))`
+    /// and the integration resolves the conditional probability scales.
+    /// A false value retains the best estimate obtained within the work budget.
+    pub converged: bool,
+}
+
+impl MultivariateTCdfResult {
+    fn exact(value: f64) -> Self {
+        Self {
+            value,
+            error: 0.0,
+            evaluations: 0,
+            converged: true,
+        }
+    }
+}
+
 /// The multivariate Student-t distribution, matching
 /// `scipy.stats.multivariate_t(loc, shape, df)`.
 #[derive(Debug, Clone, PartialEq)]
@@ -9566,6 +9623,9 @@ impl MultivariateT {
                 "loc must be non-empty".to_string(),
             ));
         }
+        if loc.iter().any(|value| !value.is_finite()) {
+            return Err(StatsError::NonFiniteInput { argument: "loc" });
+        }
         if shape.len() != loc.len() {
             return Err(StatsError::InvalidArgument(
                 "shape dimension must match loc".to_string(),
@@ -9584,6 +9644,13 @@ impl MultivariateT {
                     loc.len()
                 )));
             }
+            if row_i.iter().any(|value| !value.is_finite()) {
+                return Err(StatsError::NonFiniteInput { argument: "shape" });
+            }
+        }
+        // Validate every row before indexing its transpose: a later ragged row
+        // must return an error rather than panic during the symmetry check.
+        for (i, row_i) in shape.iter().enumerate() {
             for (j, &val_ij) in row_i.iter().enumerate() {
                 if (val_ij - shape[j][i]).abs() > 1e-12 {
                     return Err(StatsError::InvalidArgument(
@@ -9610,6 +9677,9 @@ impl MultivariateT {
             return Err(StatsError::InvalidArgument(
                 "loc must be non-empty".to_string(),
             ));
+        }
+        if loc.iter().any(|value| !value.is_finite()) {
+            return Err(StatsError::NonFiniteInput { argument: "loc" });
         }
         if cov.dim() != loc.len() {
             return Err(StatsError::InvalidArgument(format!(
@@ -9769,6 +9839,151 @@ impl MultivariateT {
         Ok(self.logpdf(x)?.exp())
     }
 
+    /// Joint cumulative probability `P(X[i] <= x[i] for every i)`.
+    ///
+    /// Uses exact univariate marginals, adaptive quadrature in two dimensions,
+    /// and conditional Student-t quasi-Monte Carlo integration otherwise. The
+    /// shared scale of the Student-t distribution is retained even for diagonal
+    /// shape matrices. Bounds may be infinite; NaNs and wrong dimensions are
+    /// errors. The existing finite-positive-df, positive-definite-shape contract
+    /// of [`new`](Self::new) applies.
+    ///
+    /// This returns the best estimate at the default work budget. Use
+    /// [`cdf_with_options`](Self::cdf_with_options) to inspect the error estimate
+    /// and convergence status or request more integration points.
+    pub fn cdf(&self, x: &[f64]) -> Result<f64, StatsError> {
+        Ok(self
+            .cdf_with_options(x, MultivariateTCdfOptions::default())?
+            .value)
+    }
+
+    /// Joint CDF with an explicit integration budget, tolerances, and seed.
+    pub fn cdf_with_options(
+        &self,
+        x: &[f64],
+        options: MultivariateTCdfOptions,
+    ) -> Result<MultivariateTCdfResult, StatsError> {
+        self.cdf_between_with_options(&vec![f64::NEG_INFINITY; self.dim()], x, options)
+    }
+
+    /// Rectangle probability `P(lower[i] < X[i] <= upper[i] for every i)`.
+    ///
+    /// This is the counterpart of SciPy's `lower_limit` CDF argument. Integration
+    /// is performed directly over the rectangle, avoiding cancellation from
+    /// subtracting CDFs. Reversed bounds are errors; any zero-width interval has
+    /// probability zero. Infinite bounds are allowed.
+    pub fn cdf_between(&self, lower: &[f64], upper: &[f64]) -> Result<f64, StatsError> {
+        Ok(self
+            .cdf_between_with_options(lower, upper, MultivariateTCdfOptions::default())?
+            .value)
+    }
+
+    /// Rectangle probability with numerical integration diagnostics.
+    pub fn cdf_between_with_options(
+        &self,
+        lower: &[f64],
+        upper: &[f64],
+        options: MultivariateTCdfOptions,
+    ) -> Result<MultivariateTCdfResult, StatsError> {
+        if lower.len() != self.dim() || upper.len() != self.dim() {
+            return Err(StatsError::InvalidArgument(
+                "CDF bounds must match the distribution dimension".to_string(),
+            ));
+        }
+        if lower.iter().chain(upper).any(|value| value.is_nan()) {
+            return Err(StatsError::NonFiniteInput {
+                argument: "CDF bounds",
+            });
+        }
+        if lower.iter().zip(upper).any(|(a, b)| a > b) {
+            return Err(StatsError::InvalidArgument(
+                "CDF lower bounds must not exceed upper bounds".to_string(),
+            ));
+        }
+        if options.max_points < 32
+            || !options.abs_tol.is_finite()
+            || !options.rel_tol.is_finite()
+            || options.abs_tol < 0.0
+            || options.rel_tol < 0.0
+            || (options.abs_tol == 0.0 && options.rel_tol == 0.0)
+        {
+            return Err(StatsError::InvalidArgument(
+                "CDF requires max_points >= 32 and finite nonnegative tolerances, at least one positive"
+                    .to_string(),
+            ));
+        }
+        if lower.iter().zip(upper).any(|(a, b)| a == b) {
+            return Ok(MultivariateTCdfResult::exact(0.0));
+        }
+        // Unconstrained coordinates integrate out exactly, retaining the same
+        // degrees of freedom and the principal submatrix of the SHAPE matrix.
+        let mut indices: Vec<usize> = (0..self.dim())
+            .filter(|&i| lower[i] != f64::NEG_INFINITY || upper[i] != f64::INFINITY)
+            .collect();
+        if indices.is_empty() {
+            return Ok(MultivariateTCdfResult::exact(1.0));
+        }
+        let scales: Vec<f64> = (0..self.dim()).map(|i| self.shape[i][i].sqrt()).collect();
+        let standardize = |bound: f64, i: usize| {
+            let centered = bound - self.loc[i];
+            if bound.is_finite() && centered.is_infinite() {
+                bound / scales[i] - self.loc[i] / scales[i]
+            } else {
+                centered / scales[i]
+            }
+        };
+        let a: Vec<f64> = (0..self.dim()).map(|i| standardize(lower[i], i)).collect();
+        let b: Vec<f64> = (0..self.dim()).map(|i| standardize(upper[i], i)).collect();
+        if (0..self.dim()).any(|i| {
+            a[i].is_nan()
+                || b[i].is_nan()
+                || (lower[i].is_finite() && !a[i].is_finite())
+                || (upper[i].is_finite() && !b[i].is_finite())
+        }) {
+            return Err(StatsError::Arithmetic {
+                detail: "standardized Student-t bounds are not representable".to_string(),
+            });
+        }
+        // Integrate the tightest marginal first to reduce the variation of the
+        // conditional probability weights. This is a permutation, not an
+        // independence approximation.
+        indices.sort_by(|&i, &j| {
+            multivariate_t_interval(self.df, a[i], b[i])
+                .1
+                .total_cmp(&multivariate_t_interval(self.df, a[j], b[j]).1)
+        });
+        if indices.len() == 1 {
+            let i = indices[0];
+            let value = multivariate_t_interval(self.df, a[i], b[i]).1;
+            return multivariate_t_checked_result(MultivariateTCdfResult::exact(value));
+        }
+        let correlation: Vec<Vec<f64>> = indices
+            .iter()
+            .map(|&i| {
+                indices
+                    .iter()
+                    .map(|&j| {
+                        if i == j {
+                            1.0
+                        } else {
+                            self.shape[i][j] / scales[i] / scales[j]
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let integrand = MultivariateTIntegrand {
+            lower: indices.iter().map(|&i| a[i]).collect(),
+            upper: indices.iter().map(|&i| b[i]).collect(),
+            chol: cholesky_decompose(&correlation)?,
+            df: self.df,
+        };
+        if indices.len() == 2 {
+            return integrand.integrate_bivariate(options);
+        }
+        integrand.integrate(options)
+    }
+
     /// Log-density at many points. Bit-identical to mapping [`logpdf`](Self::logpdf)
     /// but hoists the per-call `lgamma` normalizer (2 `ln_gamma` calls) out of the
     /// loop and, for dimension `n >= 5`, fans the independent points across threads
@@ -9890,6 +10105,337 @@ impl MultivariateT {
             samples.push(sample);
         }
         samples
+    }
+}
+
+/// Stable lower-tail t probability, including finite bounds whose square would
+/// overflow. The leading incomplete-beta tail is used only when its argument
+/// itself underflows; omitted corrections are then below floating-point range.
+fn multivariate_t_cdf_1d(df: f64, x: f64) -> f64 {
+    if x == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if x == f64::INFINITY {
+        return 1.0;
+    }
+    if 0.5 * df == 0.0 {
+        return 0.5;
+    }
+    if x.abs() <= 1e150 {
+        return fsci_special::stdtr(df, x);
+    }
+    let ratio = df.sqrt() / x.abs();
+    let ratio2 = ratio * ratio;
+    let w = ratio2 / (1.0 + ratio2);
+    let tail = if w > 0.0 {
+        0.5 * regularized_incomplete_beta(0.5 * df, 0.5, w)
+    } else {
+        let log_beta =
+            fsci_special::betaln_scalar(0.5 * df, 0.5, RuntimeMode::Strict).unwrap_or(f64::NAN);
+        (0.5 * df * (df.ln() - 2.0 * x.abs().ln()) - df.ln() - log_beta).exp()
+    };
+    if x < 0.0 { tail } else { 1.0 - tail }
+}
+
+/// Return the truncated CDF's start, width, and whether its variate is reflected.
+/// Reflect right-tail intervals so their probability is a difference of small
+/// survival probabilities instead of two CDFs rounded to one.
+fn multivariate_t_interval(df: f64, lower: f64, upper: f64) -> (f64, f64, bool) {
+    let reflected = lower > 0.0;
+    let (a, b) = if reflected {
+        (-upper, -lower)
+    } else {
+        (lower, upper)
+    };
+    let start = multivariate_t_cdf_1d(df, a);
+    let end = multivariate_t_cdf_1d(df, b);
+    let delta = b - a;
+    let nearest = if a <= 0.0 && b >= 0.0 {
+        0.0
+    } else {
+        a.abs().min(b.abs())
+    };
+    let narrow_scale = df.sqrt().hypot(nearest) / (df + 1.0).sqrt();
+    let width = if delta > 0.0 && delta.is_finite() && delta <= 1e-5 * narrow_scale {
+        // Subtracting even stable CDFs loses narrow intervals near the median
+        // (F(1e-20)-F(0) rounds to zero). On this local density scale Simpson's
+        // fourth-order correction is below floating-point precision. Combine
+        // in log space so a tiny density times a large interval can survive.
+        let logs = [a, a.midpoint(b), b].map(|x| -student_t_log_kernel(df, x));
+        let peak = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if peak == f64::NEG_INFINITY {
+            0.0
+        } else {
+            let scaled =
+                (logs[0] - peak).exp() + 4.0 * (logs[1] - peak).exp() + (logs[2] - peak).exp();
+            (log_gamma_ratio_t(df) + delta.ln() + peak + (scaled / 6.0).ln()).exp()
+        }
+    } else {
+        end - start
+    };
+    (start, width, reflected)
+}
+
+fn multivariate_t_checked_result(
+    result: MultivariateTCdfResult,
+) -> Result<MultivariateTCdfResult, StatsError> {
+    if !(0.0..=1.0).contains(&result.value) || !result.error.is_finite() {
+        return Err(StatsError::Arithmetic {
+            detail: "Student-t CDF integration produced a non-finite or invalid probability"
+                .to_string(),
+        });
+    }
+    Ok(result)
+}
+
+/// Separation of variables using the conditional t distribution. If w are
+/// Cholesky innovations, coordinate i has df+i degrees of freedom and scale
+/// sqrt((df + sum(w[..i]^2)) / (df+i)). Store w/r and 1/r, r=hypot(sqrt(df), w),
+/// rather than w and sum(w^2), so even extremely heavy-tailed samples stay finite.
+struct MultivariateTIntegrand {
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+    chol: Vec<Vec<f64>>,
+    df: f64,
+}
+
+impl MultivariateTIntegrand {
+    fn integrate_bivariate(
+        &self,
+        options: MultivariateTCdfOptions,
+    ) -> Result<MultivariateTCdfResult, StatsError> {
+        let (start, width, reflected) =
+            multivariate_t_interval(self.df, self.lower[0], self.upper[0]);
+        if width == 0.0 {
+            return Ok(MultivariateTCdfResult::exact(0.0));
+        }
+        let rho = self.chol[1][0];
+        let mut points = vec![0.0, 1.0];
+        let mut unresolved_mass = 0.0;
+        // Near |rho|=1 the conditional CDF changes in an arbitrarily narrow
+        // region. An unsplit quadrature can miss that region entirely and
+        // incorrectly report zero error. Bracket each bound crossing on
+        // geometrically expanding conditional scales before adapting panels.
+        let guard = 32.0 * f64::EPSILON;
+        if rho != 0.0 {
+            let to_unit = |x: f64| {
+                let p = multivariate_t_cdf_1d(self.df, if reflected { -x } else { x });
+                ((p - start) / width).clamp(0.0, 1.0)
+            };
+            for bound in [self.lower[1], self.upper[1]] {
+                if !bound.is_finite() {
+                    continue;
+                }
+                let center = bound / rho;
+                if !center.is_finite() {
+                    continue;
+                }
+                let mut step = self.df.sqrt().hypot(center) / (self.df + 1.0).sqrt()
+                    * self.chol[1][1]
+                    / rho.abs();
+                points.push(to_unit(center));
+                let mut remainder = width;
+                for _ in 0..512 {
+                    let left = to_unit(center - step);
+                    let right = to_unit(center + step);
+                    points.extend([left, right]);
+                    remainder = width * (left.min(right) + 1.0 - left.max(right));
+                    if left.min(right) <= guard && left.max(right) >= 1.0 - guard {
+                        remainder = 0.0;
+                        break;
+                    }
+                    step *= 4.0;
+                }
+                unresolved_mass += remainder;
+            }
+        }
+        points.sort_by(f64::total_cmp);
+        // Keep panels wide enough to contain representable quadrature nodes.
+        // Account for the unresolved endpoint / coalesced mass in the error.
+        let guard_error = if points.len() > 2 {
+            width * guard * points.len() as f64
+        } else {
+            0.0
+        };
+        points.dedup_by(|a, b| (*a - *b).abs() <= guard);
+        if *points.last().expect("nonempty integration partition") < 1.0 {
+            *points.last_mut().expect("nonempty integration partition") = 1.0;
+        }
+        let panels = points.len() - 1;
+        let per_panel = options.max_points / panels;
+        if per_panel < 15 {
+            // The budget cannot even sample all required panels. Retain a
+            // bounded randomized estimate, but do not certify its accuracy.
+            let mut result = self.integrate(options)?;
+            result.error = result.error.max(width);
+            result.converged = false;
+            return Ok(result);
+        }
+        let mut result = MultivariateTCdfResult::exact(0.0);
+        result.error = guard_error + unresolved_mass;
+        for bounds in points.windows(2) {
+            // GK15 uses 15 + 30 * (limit - 1) evaluations per panel.
+            let integral = fsci_integrate::gauss_kronrod_quad(
+                |u| self.evaluate(&[u], &mut [0.0; 2]),
+                bounds[0],
+                bounds[1],
+                fsci_integrate::QuadOptions {
+                    epsabs: options.abs_tol / panels as f64,
+                    epsrel: options.rel_tol,
+                    limit: 1 + (per_panel - 15) / 30,
+                },
+            );
+            result.value += integral.integral;
+            result.error += integral.error;
+            result.evaluations += integral.neval;
+            result.converged &= integral.converged;
+        }
+        result.converged &=
+            result.error <= options.abs_tol.max(options.rel_tol * result.value.abs());
+        multivariate_t_checked_result(result)
+    }
+
+    fn evaluate(&self, point: &[f64], normalized: &mut [f64]) -> f64 {
+        normalized.fill(0.0);
+        let mut inv_radius = 1.0 / self.df.sqrt();
+        let mut weight = 1.0;
+        for i in 0..self.lower.len() {
+            let dof = self.df + i as f64;
+            let root_dof = dof.sqrt();
+            let inv_scale = root_dof * inv_radius;
+            let shift = root_dof * (0..i).map(|j| self.chol[i][j] * normalized[j]).sum::<f64>();
+            let conditional_bound = |bound: f64| {
+                if bound.is_infinite() {
+                    bound
+                } else {
+                    (bound * inv_scale - shift) / self.chol[i][i]
+                }
+            };
+            let (start, width, reflected) = multivariate_t_interval(
+                dof,
+                conditional_bound(self.lower[i]),
+                conditional_bound(self.upper[i]),
+            );
+            weight *= width;
+            if weight == 0.0 || i + 1 == self.lower.len() {
+                return weight;
+            }
+            let p = start + point[i] * width;
+            // stdtrit has an unsigned infinity sentinel at p=0; the limiting
+            // innovation here must have the correct tail sign.
+            let mut t = if p <= 0.0 {
+                f64::NEG_INFINITY
+            } else if p >= 1.0 {
+                f64::INFINITY
+            } else {
+                fsci_special::stdtrit(dof, p)
+            };
+            if reflected {
+                t = -t;
+            }
+            let radius = root_dof.hypot(t);
+            let shrink = root_dof / radius;
+            for z in &mut normalized[..i] {
+                *z *= shrink;
+            }
+            normalized[i] = if t.is_infinite() {
+                t.signum()
+            } else {
+                t / radius
+            };
+            inv_radius *= shrink;
+        }
+        weight
+    }
+
+    fn integrate(
+        &self,
+        options: MultivariateTCdfOptions,
+    ) -> Result<MultivariateTCdfResult, StatsError> {
+        const BATCHES: usize = 8;
+        let dimension = self.lower.len() - 1;
+        let mut rng = StdRng::seed_from_u64(options.seed);
+        let mut samplers: Vec<Option<SobolSampler>> = (0..BATCHES)
+            .map(|_| {
+                if dimension <= 32 {
+                    SobolSampler::with_digital_shift(dimension, rng.random()).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<_, StatsError>>()?;
+        let mut random_streams: Vec<StdRng> = (0..BATCHES)
+            .map(|_| StdRng::seed_from_u64(rng.random()))
+            .collect();
+        let per_batch_budget = options.max_points / BATCHES;
+        let max_per_batch = 1_usize << per_batch_budget.ilog2();
+        let mut target = 32.min(max_per_batch);
+        let mut previous = 0;
+        let mut sums = [0.0; BATCHES];
+        let mut normalized = vec![0.0; self.lower.len()];
+        let first_width = multivariate_t_interval(self.df, self.lower[0], self.upper[0]).1;
+        let conditional_scale = self
+            .chol
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row[i])
+            .fold(self.df.min(1.0), f64::min);
+        loop {
+            for batch in 0..BATCHES {
+                let mut remaining = target - previous;
+                while remaining > 0 {
+                    // Bound temporary memory independently of max_points.
+                    let count = remaining.min(256);
+                    let points = if let Some(sampler) = &mut samplers[batch] {
+                        sampler.sample(count)
+                    } else {
+                        (0..count * dimension)
+                            .map(|_| random_streams[batch].random::<f64>())
+                            .collect()
+                    };
+                    for point in points.chunks_exact(dimension) {
+                        sums[batch] += self.evaluate(point, &mut normalized);
+                    }
+                    remaining -= count;
+                }
+            }
+            let estimates = sums.map(|sum| sum / target as f64);
+            let value = estimates.iter().sum::<f64>() / BATCHES as f64;
+            // hypot retains uncertainty when the probability is so small
+            // that squaring the between-batch differences would underflow.
+            let deviation = estimates
+                .iter()
+                .fold(0.0_f64, |norm, v| norm.hypot(v - value));
+            let mut error = if value == 0.0 {
+                // Zero sampled weights do not prove that a rare rectangle is
+                // empty. Its first marginal is still an upper probability bound.
+                first_width
+            } else {
+                (deviation * (3.0 / ((BATCHES * (BATCHES - 1)) as f64).sqrt()))
+                    .max(8.0 * f64::EPSILON * value.abs())
+            };
+            // A net can miss a thin conditional transition and give identical
+            // batch estimates. Do not certify it before the net resolves the
+            // conditional Cholesky/df scale, even when the estimated variance
+            // is tiny. This is a conservative resolution check, not an error
+            // bound for every possible high-dimensional integrand.
+            let resolved = target as f64 * conditional_scale >= 16.0;
+            if !resolved {
+                error = error.max(first_width * dimension as f64 / target as f64);
+            }
+            let converged = resolved && error <= options.abs_tol.max(options.rel_tol * value.abs());
+            let result = multivariate_t_checked_result(MultivariateTCdfResult {
+                value,
+                error,
+                evaluations: target * BATCHES,
+                converged,
+            })?;
+            if converged || target == max_per_batch {
+                return Ok(result);
+            }
+            previous = target;
+            target *= 2;
+        }
     }
 }
 
@@ -13784,8 +14330,7 @@ mod skellam_fit {
             // r-(mu1+mu2)=(k-mean)*(k+mean)/(r+mu1+mu2).
             // Use shifts from the original rates: computing tilted means first
             // would create a spurious enormous deviance near equal 1e300 rates.
-            let ratio = (0.25 * k as f64 + 0.25 * mean)
-                / (0.25 * radius + 0.25 * mu1 + 0.25 * mu2);
+            let ratio = (0.25 * k as f64 + 0.25 * mean) / (0.25 * radius + 0.25 * mu1 + 0.25 * mu2);
             let first = 0.5 * difference * (1.0 + ratio);
             let second = 0.5 * difference * (ratio - 1.0);
             skellam_shifted_deviance(mu1, first) + skellam_shifted_deviance(mu2, second)
@@ -13801,23 +14346,45 @@ mod skellam_fit {
         const POLYNOMIALS: [&[f64]; 6] = [
             &[-0.20833333333333334, 0.125],
             &[0.3342013888888889, -0.40104166666666669, 0.0703125],
-            &[-1.0258125964506173, 1.8464626736111112, -0.89121093750000002, 0.0732421875],
-            &[4.6695844234262474, -11.207002616222995, 8.78912353515625,
-                -2.3640869140624998, 0.112152099609375],
-            &[-28.212072558200244, 84.636217674600744, -91.818241543240035,
-                42.534998745388457, -7.3687943594796312, 0.22710800170898438],
-            &[212.5701300392171, -765.25246814118157, 1059.9904525279999,
-                -699.57962737613275, 218.19051174421159, -26.491430486951554,
-                0.57250142097473145],
+            &[
+                -1.0258125964506173,
+                1.8464626736111112,
+                -0.89121093750000002,
+                0.0732421875,
+            ],
+            &[
+                4.6695844234262474,
+                -11.207002616222995,
+                8.78912353515625,
+                -2.3640869140624998,
+                0.112152099609375,
+            ],
+            &[
+                -28.212072558200244,
+                84.636217674600744,
+                -91.818241543240035,
+                42.534998745388457,
+                -7.3687943594796312,
+                0.22710800170898438,
+            ],
+            &[
+                212.5701300392171,
+                -765.25246814118157,
+                1059.9904525279999,
+                -699.57962737613275,
+                218.19051174421159,
+                -26.491430486951554,
+                0.57250142097473145,
+            ],
         ];
         let squared = (order / radius).powi(2);
         let inverse = radius.recip();
         let mut power = inverse;
         let mut correction = 0.0;
         for polynomial in POLYNOMIALS {
-            let value = polynomial.iter().fold(0.0, |sum, &coefficient| {
-                sum * squared + coefficient
-            });
+            let value = polynomial
+                .iter()
+                .fold(0.0, |sum, &coefficient| sum * squared + coefficient);
             correction += power * value;
             power *= inverse;
         }
@@ -13842,8 +14409,16 @@ mod skellam_fit {
         if largest == 0.0 {
             return Ok(crate::Skellam { mu1: 0.0, mu2: 0.0 });
         }
-        let positive_total: i128 = data.iter().filter(|&&k| k > 0).map(|&k| i128::from(k)).sum();
-        let negative_total: i128 = data.iter().filter(|&&k| k < 0).map(|&k| -i128::from(k)).sum();
+        let positive_total: i128 = data
+            .iter()
+            .filter(|&&k| k > 0)
+            .map(|&k| i128::from(k))
+            .sum();
+        let negative_total: i128 = data
+            .iter()
+            .filter(|&&k| k < 0)
+            .map(|&k| -i128::from(k))
+            .sum();
         let observed_common = positive_total.min(negative_total) as f64 / data.len() as f64;
         let mut frequencies = std::collections::BTreeMap::<i64, usize>::new();
         for &k in data {
@@ -13870,7 +14445,11 @@ mod skellam_fit {
         };
         let refine = |mut lower: f64, mut upper: f64, logarithmic: bool| {
             let objective = |coordinate: f64| {
-                likelihood(if logarithmic { coordinate.exp() } else { coordinate })
+                likelihood(if logarithmic {
+                    coordinate.exp()
+                } else {
+                    coordinate
+                })
             };
             let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
             let mut left = upper - ratio * (upper - lower);
@@ -13889,7 +14468,11 @@ mod skellam_fit {
                     } else {
                         (right, right_value)
                     };
-                    let common = if logarithmic { coordinate.exp() } else { coordinate };
+                    let common = if logarithmic {
+                        coordinate.exp()
+                    } else {
+                        coordinate
+                    };
                     return Ok((common, value));
                 }
                 if left_value > right_value {
@@ -14110,7 +14693,11 @@ impl Skellam {
 
 impl DiscreteDistribution for Skellam {
     fn support(&self) -> (f64, f64) {
-        let lower = if self.mu2 == 0.0 { 0.0 } else { f64::NEG_INFINITY };
+        let lower = if self.mu2 == 0.0 {
+            0.0
+        } else {
+            f64::NEG_INFINITY
+        };
         let upper = if self.mu1 == 0.0 { 0.0 } else { f64::INFINITY };
         (lower, upper)
     }
@@ -21134,11 +21721,7 @@ impl ContinuousDistribution for JohnsonSU {
             // tanh(2*p)>=p for 0<=p<1/2. This loose bracket
             // preserves tiny modes without relying on rounded atanh(p)
             // close to the singular p=1 boundary.
-            let upper = if product < 0.5 {
-                2.0 * product
-            } else {
-                limit
-            };
+            let upper = if product < 0.5 { 2.0 * product } else { limit };
             let score = |t: f64| {
                 if t < 1.0 {
                     product - b * (b * t) - t.tanh()
@@ -63409,9 +63992,7 @@ impl ContinuousDistribution for ExponPow {
         // t=x^b gives t*expm1(t)=(b-1)/b. Since expm1(t)>=t,
         // sqrt(target) bounds the root even just above the b=1 transition.
         let target = (self.b - 1.0) / self.b;
-        let t = distribution_mode_root(0.0, target.sqrt().next_up(), |t| {
-            target - t * t.exp_m1()
-        });
+        let t = distribution_mode_root(0.0, target.sqrt().next_up(), |t| target - t * t.exp_m1());
         (t.ln() / self.b).exp()
     }
 
@@ -63681,8 +64262,7 @@ impl ContinuousDistribution for ExponWeibull {
                 // An interior t may lie below the floating-point range
                 // while x=t^(1/c) is representable. Here its first-order
                 // root is exact to much better than a relative f64 ulp.
-                return ((LN_2 + excess.ln() - self.c.ln() - self.a.ln_1p()) / self.c)
-                    .exp();
+                return ((LN_2 + excess.ln() - self.c.ln() - self.a.ln_1p()) / self.c).exp();
             }
             let upper = (2.0 * gap / (1.0 + self.a)).next_up();
             distribution_mode_root(0.0, upper, |t| {
@@ -75656,6 +76236,701 @@ mod tests {
             assert_eq!(s.len(), 2);
             assert!(s[0].is_finite() && s[1].is_finite());
         }
+    }
+
+    #[test]
+    fn multivariate_t_cdf_univariate_matches_analytic_and_scipy() {
+        let cauchy = MultivariateT::new(&[2.0], &[vec![9.0]], 1.0).unwrap();
+        for (x, expected) in [(-1.0, 0.25), (2.0, 0.5), (5.0, 0.75)] {
+            assert_close(cauchy.cdf(&[x]).unwrap(), expected, 2e-14, "Cauchy CDF");
+        }
+
+        // scipy 1.17.0 stats.t.cdf(z, df), evaluated independently of the
+        // multivariate integration oracle, which is stochastic even in 1D.
+        let cases = [
+            (
+                0.5,
+                [-2.0, 0.5, 3.0],
+                [0.22275744509156564, 0.6213409635352818, 0.8163459220070283],
+            ),
+            (
+                2.5,
+                [-2.0, 0.5, 3.0],
+                [0.07869574787898295, 0.6711510400651426, 0.9637119522254841],
+            ),
+            (
+                30.0,
+                [-2.0, 0.5, 3.0],
+                [0.027312522481491547, 0.6896384975574363, 0.9973050179671741],
+            ),
+        ];
+        for (df, zs, expected) in cases {
+            let distribution = MultivariateT::new(&[2.0], &[vec![9.0]], df).unwrap();
+            for (z, expected) in zs.into_iter().zip(expected) {
+                let result = distribution
+                    .cdf_with_options(&[2.0 + 3.0 * z], MultivariateTCdfOptions::default())
+                    .unwrap();
+                assert_close(result.value, expected, 2e-12, "univariate t CDF");
+                assert_eq!(result.evaluations, 0);
+                assert_eq!(result.error, 0.0);
+                assert!(result.converged);
+            }
+        }
+    }
+
+    #[test]
+    fn multivariate_t_cdf_boundaries_and_marginal_reduction() {
+        let distribution = MultivariateT::new(
+            &[1.0, -2.0, 0.5],
+            &[
+                vec![2.0, 0.5, -0.2],
+                vec![0.5, 1.0, 0.3],
+                vec![-0.2, 0.3, 1.5],
+            ],
+            2.5,
+        )
+        .unwrap();
+        assert_eq!(distribution.cdf(&[f64::INFINITY; 3]).unwrap(), 1.0);
+        assert_eq!(
+            distribution.cdf(&[0.0, f64::NEG_INFINITY, 1.0]).unwrap(),
+            0.0
+        );
+        for coordinate in 0..3 {
+            let mut upper = [f64::INFINITY; 3];
+            upper[coordinate] = distribution.loc()[coordinate];
+            let result = distribution
+                .cdf_with_options(&upper, MultivariateTCdfOptions::default())
+                .unwrap();
+            assert_eq!(result.value, 0.5);
+            assert_eq!(result.evaluations, 0);
+        }
+        let marginal = distribution.marginal(&[0, 2]).unwrap();
+        assert_close(
+            distribution.cdf(&[0.4, f64::INFINITY, 1.1]).unwrap(),
+            marginal.cdf(&[0.4, 1.1]).unwrap(),
+            1e-12,
+            "unbounded coordinate integrates out",
+        );
+        assert_eq!(
+            distribution
+                .cdf_between(&[f64::NEG_INFINITY; 3], &[f64::INFINITY; 3])
+                .unwrap(),
+            1.0,
+        );
+        assert_eq!(
+            distribution
+                .cdf_between(&[-1.0, 0.0, -1.0], &[1.0, 0.0, 1.0])
+                .unwrap(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_bivariate_orthant_identity() {
+        // Every centrally symmetric elliptical Student-t has this orthant
+        // probability, independently of its radial distribution / df.
+        for df in [0.01, 0.5, 1.0, 5.0, 30.0] {
+            for rho in [-0.95_f64, -0.5, 0.0, 0.5, 0.95] {
+                let distribution = MultivariateT::new(
+                    &[1.0, -2.0],
+                    &[vec![4.0, 6.0 * rho], vec![6.0 * rho, 9.0]],
+                    df,
+                )
+                .unwrap();
+                let expected = 0.25 + rho.asin() / (2.0 * PI);
+                assert_close(
+                    distribution.cdf(&[1.0, -2.0]).unwrap(),
+                    expected,
+                    1e-7,
+                    "bivariate orthant identity",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multivariate_t_cdf_bivariate_numerical_references() {
+        // References: scipy 1.17.0 integrate.quad over (-inf, a] of
+        // t.pdf(s, df) * t.cdf((b-rho*s)/sqrt((df+s*s)*(1-rho*rho)/(df+1)), df+1),
+        // epsabs=epsrel=2e-13. This integrates the original density rather
+        // than this implementation's transformed unit-cube integrand.
+        let cases = [
+            (2.5, -0.8, [0.25, -0.5], 0.06094155876044766),
+            (10000.0, 0.0, [0.5, 1.0], 0.5817474449941236),
+            (1.5, 0.6, [-5.0, -3.0], 0.021421698729809938),
+        ];
+        for (df, rho, x, expected) in cases {
+            let distribution =
+                MultivariateT::new(&[0.0, 0.0], &[vec![1.0, rho], vec![rho, 1.0]], df).unwrap();
+            assert_close(
+                distribution.cdf(&x).unwrap(),
+                expected,
+                1e-7,
+                "bivariate numerical reference",
+            );
+        }
+
+        let shifted =
+            MultivariateT::new(&[0.5, -1.0], &[vec![1.3, 0.2], vec![0.2, 2.0]], 5.0).unwrap();
+        assert_close(
+            shifted.cdf(&[1.0, -0.5]).unwrap(),
+            0.4357284658359425,
+            1e-7,
+            "noncentral location and shape",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_fractional_df_density_reference() {
+        // Independent 50-digit mpmath quadrature of the marginal density
+        // times conditional CDF, with x=-exp(z) to resolve the heavy tail:
+        // 0.181889332046816702280015366873109935229163392345.
+        // SciPy 1.17.0's multivariate_t.cdf uses max(1,sqrt(df)) when scaling
+        // bounds and returns 0.21229331736 here for df<1; the mathematical
+        // reference is also confirmed by 4M direct normal/chi-square draws
+        // (0.1817615, standard error 0.0001928). Do not copy that SciPy defect.
+        let distribution =
+            MultivariateT::new(&[0.0, 0.0], &[vec![1.0, 0.7], vec![0.7, 1.0]], 0.5).unwrap();
+        assert_close(
+            distribution.cdf(&[-2.0, 0.3]).unwrap(),
+            0.18188933204681670,
+            1e-7,
+            "fractional-df density integral",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_nearly_singular_correlations() {
+        // Independent 60-digit mpmath integration of Plackett's identity:
+        // dF/drho = (1 + Q/(df*(1-rho^2)))^(-df/2)/(2*pi*sqrt(1-rho^2)),
+        // with rho=sin(theta) and the exactly representable f64 correlations.
+        // Unsplit unit-interval quadrature misses the narrow region here,
+        // returning about 6e-14 instead of 3.77e-5 for the first case.
+        for (df, rho, x, expected) in [
+            (5.0, -1.0 + 1e-10, [-0.1, 0.1001], 0.000037734578135157216),
+            (30.0, -1.0 + 1e-10, [-0.1, 0.1001], 0.00003935916625217875),
+            (5.0, -1.0 + 1e-12, [-0.1, 0.1001], 0.000037733586972733475),
+            (5.0, -1.0 + 1e-12, [0.0, 0.0], 0.00000022507658945733088),
+        ] {
+            let distribution =
+                MultivariateT::new(&[0.0; 2], &[vec![1.0, rho], vec![rho, 1.0]], df).unwrap();
+            let result = distribution
+                .cdf_with_options(
+                    &x,
+                    MultivariateTCdfOptions {
+                        abs_tol: 1e-11,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_close(
+                result.value,
+                expected,
+                1e-10,
+                "near-negative-unit correlation",
+            );
+            assert!(result.converged);
+        }
+        let rho = 1.0 - 1e-10;
+        let distribution =
+            MultivariateT::new(&[0.0; 2], &[vec![1.0, rho], vec![rho, 1.0]], 5.0).unwrap();
+        assert_close(
+            distribution
+                .cdf_between(&[-0.2, -0.1], &[0.1, 0.2])
+                .unwrap(),
+            0.07576985884533963,
+            1e-10,
+            "near-positive-unit correlation rectangle",
+        );
+        let tail = distribution
+            .cdf_between_with_options(
+                &[-0.2, 0.1001],
+                &[0.1, 0.2],
+                MultivariateTCdfOptions {
+                    abs_tol: 1e-13,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_close(
+            tail.value,
+            9.911636077081789e-10,
+            1e-13,
+            "narrow correlated tail",
+        );
+        assert!(tail.converged);
+        let limited = distribution
+            .cdf_between_with_options(
+                &[-0.2, 0.1001],
+                &[0.1, 0.2],
+                MultivariateTCdfOptions {
+                    max_points: 32,
+                    abs_tol: 1e-13,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(limited.evaluations <= 32);
+        assert!(!limited.converged);
+        assert!(limited.error > limited.value);
+    }
+
+    #[test]
+    fn multivariate_t_cdf_extreme_finite_heavy_tail() {
+        // 60-digit mpmath regularized incomplete beta at df/(df+x*x).
+        // Squaring this finite x overflows f64; the tail remains substantial.
+        let distribution = MultivariateT::new(&[0.0], &[vec![1.0]], 0.001).unwrap();
+        assert_close(
+            distribution.cdf(&[-1e200]).unwrap(),
+            0.31417321248611507,
+            2e-13,
+            "finite extreme lower tail",
+        );
+        assert_close(
+            distribution.cdf(&[1e200]).unwrap(),
+            1.0 - 0.31417321248611507,
+            2e-13,
+            "finite extreme upper tail",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_above_sobol_dimension_limit() {
+        // A diagonal t has independent SIGNS even though its magnitudes share
+        // a scale. Exercise the documented Monte Carlo fallback above 33D.
+        let dimension = 34;
+        let mut shape = vec![vec![0.0; dimension]; dimension];
+        for (i, row) in shape.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        let distribution = MultivariateT::new(&vec![0.0; dimension], &shape, 2.5).unwrap();
+        let options = MultivariateTCdfOptions {
+            max_points: 256,
+            ..Default::default()
+        };
+        let first = distribution
+            .cdf_with_options(&vec![0.0; dimension], options)
+            .unwrap();
+        let second = distribution
+            .cdf_with_options(&vec![0.0; dimension], options)
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.value, 2.0_f64.powi(-34));
+        assert!(first.evaluations > 0 && first.evaluations <= 256);
+        assert!(first.converged);
+    }
+
+    #[test]
+    fn multivariate_t_cdf_diagonal_shape_preserves_radial_dependence() {
+        // For a bivariate standard Cauchy, F(1,1)=7/12. Multiplying two
+        // univariate Cauchy CDFs instead gives (3/4)^2=9/16 and is incorrect.
+        let distribution =
+            MultivariateT::new(&[0.0, 0.0], &[vec![1.0, 0.0], vec![0.0, 1.0]], 1.0).unwrap();
+        let value = distribution.cdf(&[1.0, 1.0]).unwrap();
+        assert_close(value, 7.0 / 12.0, 1e-7, "common radial scale");
+        assert!((value - 9.0 / 16.0).abs() > 0.02);
+
+        // X_i=Z_i/|Z_0| implies Phi(|Z_0|) is uniform on [1/2,1].
+        // Hence F(1,...,1)=(2-2^(-d))/(d+1), F(-1,...,-1)=2^(-d)/(d+1),
+        // and P(-1<X_i<=1 for all i)=1/(d+1). These also exercise QMC.
+        for dimension in [3, 5] {
+            let mut shape = vec![vec![0.0; dimension]; dimension];
+            for (i, row) in shape.iter_mut().enumerate() {
+                row[i] = 1.0;
+            }
+            let distribution = MultivariateT::new(&vec![0.0; dimension], &shape, 1.0).unwrap();
+            let tail = 2.0_f64.powi(-(dimension as i32));
+            let denominator = (dimension + 1) as f64;
+            assert_close(
+                distribution.cdf(&vec![1.0; dimension]).unwrap(),
+                (2.0 - tail) / denominator,
+                2e-5,
+                "multivariate Cauchy positive threshold",
+            );
+            assert_close(
+                distribution.cdf(&vec![-1.0; dimension]).unwrap(),
+                tail / denominator,
+                2e-5,
+                "multivariate Cauchy negative threshold",
+            );
+            assert_close(
+                distribution
+                    .cdf_between(&vec![-1.0; dimension], &vec![1.0; dimension])
+                    .unwrap(),
+                1.0 / denominator,
+                2e-5,
+                "multivariate Cauchy central box",
+            );
+        }
+    }
+
+    #[test]
+    fn multivariate_t_cdf_rectangles_and_right_tail() {
+        // Independent marginal-density quadrature, as above, with conditional
+        // survival-function differences for a stable right-tail reference.
+        let shifted =
+            MultivariateT::new(&[0.5, -1.0], &[vec![1.3, 0.2], vec![0.2, 2.0]], 5.0).unwrap();
+        assert_close(
+            shifted.cdf_between(&[-1.0, -2.0], &[1.3, 0.7]).unwrap(),
+            0.39337018406694424,
+            1e-7,
+            "finite rectangle",
+        );
+        let tail = MultivariateT::new(&[0.0, 0.0], &[vec![1.0, 0.6], vec![0.6, 1.0]], 4.0).unwrap();
+        let result = tail
+            .cdf_between_with_options(
+                &[6.0, 7.0],
+                &[8.0, 10.0],
+                MultivariateTCdfOptions {
+                    abs_tol: 1e-12,
+                    rel_tol: 1e-10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_close(
+            result.value,
+            0.0001491427570990858,
+            1e-11,
+            "right-tail rectangle",
+        );
+        assert!(result.converged);
+        assert_close(
+            tail.cdf_between(&[-8.0, -10.0], &[-6.0, -7.0]).unwrap(),
+            result.value,
+            1e-8,
+            "rectangle reflection symmetry",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_location_scale_and_covariance_constructor() {
+        let shape = [vec![1.3, 0.2], vec![0.2, 2.0]];
+        let base = MultivariateT::new(&[0.0, 0.0], &shape, 5.0).unwrap();
+        let expected = base.cdf(&[0.5, 0.5]).unwrap();
+        let scale = [1e-80, 1e80];
+        let scaled_shape = [
+            vec![shape[0][0] * scale[0] * scale[0], shape[0][1]],
+            vec![shape[1][0], shape[1][1] * scale[1] * scale[1]],
+        ];
+        let scaled = MultivariateT::new(&[0.0, 0.0], &scaled_shape, 5.0).unwrap();
+        assert_close(
+            scaled.cdf(&[0.5 * scale[0], 0.5 * scale[1]]).unwrap(),
+            expected,
+            1e-10,
+            "coordinate scaling",
+        );
+
+        let diagonal = Covariance::from_diagonal(&[1.3, 2.0]).unwrap();
+        let represented = MultivariateT::from_covariance(&[0.5, -1.0], &diagonal, 5.0).unwrap();
+        let direct =
+            MultivariateT::new(&[0.5, -1.0], &[vec![1.3, 0.0], vec![0.0, 2.0]], 5.0).unwrap();
+        assert_close(
+            represented.cdf(&[1.0, -0.5]).unwrap(),
+            direct.cdf(&[1.0, -0.5]).unwrap(),
+            1e-13,
+            "Covariance constructor",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_trivariate_orthant_identity() {
+        let correlations = [0.4_f64, -0.2, 0.3];
+        let shape = [
+            vec![1.0, correlations[0], correlations[1]],
+            vec![correlations[0], 1.0, correlations[2]],
+            vec![correlations[1], correlations[2], 1.0],
+        ];
+        let expected = 0.125 + correlations.into_iter().map(f64::asin).sum::<f64>() / (4.0 * PI);
+        for df in [0.5, 3.0, 30.0] {
+            let distribution = MultivariateT::new(&[0.0; 3], &shape, df).unwrap();
+            assert_close(
+                distribution.cdf(&[0.0; 3]).unwrap(),
+                expected,
+                2e-5,
+                "trivariate orthant identity",
+            );
+        }
+    }
+
+    #[test]
+    fn multivariate_t_cdf_qmc_matches_scipy_references() {
+        // SciPy 1.17.0 multivariate_t.cdf with maxpts=4_000_000 and
+        // default_rng seeds 431,432,433: the independent estimates span
+        // [0.1899874262188685,0.18998743243741867] and
+        // [0.20718941092795093,0.20718941396574406], respectively.
+        let three = MultivariateT::new(
+            &[1.0, -2.0, 0.5],
+            &[
+                vec![2.0, 0.5, -0.2],
+                vec![0.5, 1.0, 0.3],
+                vec![-0.2, 0.3, 1.5],
+            ],
+            2.5,
+        )
+        .unwrap();
+        assert_close(
+            three.cdf(&[0.4, -1.3, 1.1]).unwrap(),
+            0.1899874292393486,
+            2e-5,
+            "3D SciPy reference",
+        );
+        let four = MultivariateT::new(
+            &[0.0; 4],
+            &[
+                vec![1.0, 0.5, 0.25, 0.125],
+                vec![0.5, 1.0, 0.5, 0.25],
+                vec![0.25, 0.5, 1.0, 0.5],
+                vec![0.125, 0.25, 0.5, 1.0],
+            ],
+            4.0,
+        )
+        .unwrap();
+        assert_close(
+            four.cdf(&[-0.4, 0.6, 0.2, 1.2]).unwrap(),
+            0.2071894127657424,
+            2e-5,
+            "4D SciPy reference",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_monotonicity_and_permutation() {
+        let distribution =
+            MultivariateT::new(&[0.0, 0.0], &[vec![2.0, -0.4], vec![-0.4, 1.0]], 1.5).unwrap();
+        let mut previous = 0.0;
+        for bound in [-5.0, -1.0, 0.0, 1.0, 5.0] {
+            let value = distribution.cdf(&[bound, 0.7]).unwrap();
+            assert!(value >= previous && value <= 1.0);
+            previous = value;
+        }
+        let permuted = distribution.marginal(&[1, 0]).unwrap();
+        assert_close(
+            distribution.cdf(&[0.4, -0.3]).unwrap(),
+            permuted.cdf(&[-0.3, 0.4]).unwrap(),
+            1e-7,
+            "coordinate permutation",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_seed_budget_and_nonconvergence() {
+        let distribution = MultivariateT::new(
+            &[0.0; 3],
+            &[
+                vec![1.0, 0.7, 0.4],
+                vec![0.7, 1.0, 0.5],
+                vec![0.4, 0.5, 1.0],
+            ],
+            2.5,
+        )
+        .unwrap();
+        let options = MultivariateTCdfOptions {
+            max_points: 256,
+            abs_tol: 0.0,
+            rel_tol: 1e-15,
+            seed: 419,
+        };
+        let first = distribution
+            .cdf_with_options(&[-0.4, 0.6, 0.2], options)
+            .unwrap();
+        let second = distribution
+            .cdf_with_options(&[-0.4, 0.6, 0.2], options)
+            .unwrap();
+        assert_eq!(first.value.to_bits(), second.value.to_bits());
+        assert_eq!(first.error.to_bits(), second.error.to_bits());
+        assert_eq!(first.evaluations, second.evaluations);
+        assert!(first.evaluations > 0 && first.evaluations <= options.max_points);
+        assert!((0.0..=1.0).contains(&first.value));
+        assert!(first.error.is_finite() && first.error > 0.0);
+        assert!(
+            !first.converged,
+            "tiny budget must not claim near-machine accuracy"
+        );
+    }
+
+    #[test]
+    fn multivariate_t_cdf_rejects_invalid_bounds_and_options() {
+        let distribution =
+            MultivariateT::new(&[0.0, 0.0], &[vec![1.0, 0.3], vec![0.3, 1.0]], 5.0).unwrap();
+        for upper in [vec![], vec![1.0], vec![1.0; 3], vec![0.0, f64::NAN]] {
+            assert!(distribution.cdf(&upper).is_err());
+        }
+        assert!(distribution.cdf_between(&[0.0], &[1.0, 1.0]).is_err());
+        assert!(
+            distribution
+                .cdf_between(&[0.0, f64::NAN], &[1.0, 1.0])
+                .is_err()
+        );
+        assert!(distribution.cdf_between(&[0.0, 2.0], &[1.0, 1.0]).is_err());
+        assert!(
+            distribution
+                .cdf_with_options(
+                    &[0.0; 2],
+                    MultivariateTCdfOptions {
+                        max_points: 0,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        for tolerance in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                distribution
+                    .cdf_with_options(
+                        &[0.0; 2],
+                        MultivariateTCdfOptions {
+                            abs_tol: tolerance,
+                            ..Default::default()
+                        }
+                    )
+                    .is_err()
+            );
+            assert!(
+                distribution
+                    .cdf_with_options(
+                        &[0.0; 2],
+                        MultivariateTCdfOptions {
+                            rel_tol: tolerance,
+                            ..Default::default()
+                        }
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn multivariate_t_cdf_constructor_rejects_malformed_parameters() {
+        // All row lengths must be checked before symmetry indexes a later row.
+        assert!(MultivariateT::new(&[0.0, 0.0], &[vec![1.0, 0.0], vec![]], 5.0).is_err());
+        assert!(MultivariateT::new(&[f64::NAN], &[vec![1.0]], 5.0).is_err());
+        assert!(MultivariateT::new(&[f64::INFINITY], &[vec![1.0]], 5.0).is_err());
+        assert!(
+            MultivariateT::new(&[0.0, 0.0], &[vec![1.0, f64::NAN], vec![0.0, 1.0]], 5.0).is_err()
+        );
+        assert!(MultivariateT::new(&[0.0, 0.0], &[vec![1.0, 0.1], vec![0.2, 1.0]], 5.0).is_err());
+        assert!(MultivariateT::new(&[0.0, 0.0], &[vec![1.0, 1.0], vec![1.0, 1.0]], 5.0).is_err());
+    }
+
+    #[test]
+    fn multivariate_t_cdf_narrow_rectangles_preserve_relative_accuracy() {
+        let cauchy = MultivariateT::new(&[0.0], &[vec![1.0]], 1.0).unwrap();
+        for (lower, upper) in [
+            (0.0_f64, 1e-20_f64),
+            (-1e-20, 1e-20),
+            (1.0, 1.0 + 1e-12),
+            (-1.0 - 1e-12, -1.0),
+        ] {
+            // atan(b)-atan(a) = atan((b-a)/(1+a*b)) on these intervals.
+            // This reference never subtracts CDFs rounded to the same value.
+            let expected = ((upper - lower) / (1.0 + lower * upper)).atan() / PI;
+            let result = cauchy
+                .cdf_between_with_options(
+                    &[lower],
+                    &[upper],
+                    MultivariateTCdfOptions {
+                        abs_tol: 0.0,
+                        rel_tol: 2e-13,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(result.value > 0.0);
+            assert!(
+                (result.value / expected - 1.0).abs() < 2e-13,
+                "narrow Cauchy interval ({lower},{upper}]: got {}, expected {expected}",
+                result.value,
+            );
+            assert!(result.converged);
+        }
+
+        // The standard bivariate t density at the origin is 1/(2*pi).
+        // On this tiny square its relative variation is O(side^2), far below
+        // the asserted tolerance. Both conditional interval masses must survive.
+        let bivariate =
+            MultivariateT::new(&[0.0; 2], &[vec![1.0, 0.0], vec![0.0, 1.0]], 1.0).unwrap();
+        let side = 1e-12;
+        let expected = side * side / (2.0 * PI);
+        let value = bivariate.cdf_between(&[0.0; 2], &[side; 2]).unwrap();
+        assert!(value > 0.0);
+        assert!((value / expected - 1.0).abs() < 2e-13);
+    }
+
+    #[test]
+    fn multivariate_t_cdf_qmc_unresolved_correlations_do_not_converge() {
+        // An unrefined net misses the thin conditional transition and reports
+        // eight identical estimates near 1/2. The true orthant probability is
+        // known analytically, so zero sample variance cannot certify accuracy.
+        for rho in [1.0_f64 - 1e-8, 1.0 - 1e-10] {
+            let distribution = MultivariateT::new(
+                &[0.0; 3],
+                &[
+                    vec![1.0, rho, rho],
+                    vec![rho, 1.0, rho],
+                    vec![rho, rho, 1.0],
+                ],
+                5.0,
+            )
+            .unwrap();
+            let expected = 0.125 + 3.0 * rho.asin() / (4.0 * PI);
+            for max_points in [1024, 4096] {
+                let result = distribution
+                    .cdf_with_options(
+                        &[0.0; 3],
+                        MultivariateTCdfOptions {
+                            max_points,
+                            abs_tol: 1e-10,
+                            rel_tol: 1e-10,
+                            seed: 0,
+                        },
+                    )
+                    .unwrap();
+                assert!(!result.converged, "unresolved conditional transition");
+                assert_eq!(result.evaluations, max_points);
+                assert!(result.value.is_finite() && (0.0..=1.0).contains(&result.value));
+                assert!(result.error.is_finite() && result.error > 0.0);
+                assert!(
+                    (result.value - expected).abs() <= result.error,
+                    "reported error {} misses analytic orthant error {}",
+                    result.error,
+                    (result.value - expected).abs(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multivariate_t_cdf_qmc_tiny_probabilities_retain_error_estimate() {
+        let distribution = MultivariateT::new(
+            &[0.0; 3],
+            &[
+                vec![1.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0],
+                vec![0.0, 0.0, 1.0],
+            ],
+            10.0,
+        )
+        .unwrap();
+        let result = distribution
+            .cdf_with_options(
+                &[-1e20; 3],
+                MultivariateTCdfOptions {
+                    max_points: 256,
+                    abs_tol: 0.0,
+                    rel_tol: 1e-8,
+                    seed: 0,
+                },
+            )
+            .unwrap();
+        // Probabilities around 1e-200 are representable, but their squared
+        // deviations are not. Raw variance accumulation would return zero and
+        // falsely claim near-machine relative accuracy after this tiny budget.
+        assert!(result.value.is_finite() && result.value > 0.0 && result.value < 1e-180);
+        assert!(result.error.is_finite() && result.error > 0.0);
+        assert!(result.error / result.value > 1e-4);
+        assert!(!result.converged);
+        assert_eq!(result.evaluations, 256);
     }
 
     #[test]

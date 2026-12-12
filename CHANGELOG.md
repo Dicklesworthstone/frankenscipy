@@ -6,6 +6,11 @@ Commits after the 0.5.2 release commit (`620d9a77e`).
 
 ### Added
 
+- **`fsci-stats`:** `MultivariateT::cdf` and `cdf_between`, with numerical
+  integration of conditional Student-t probabilities, exact univariate marginal
+  reduction, reproducible integration seeds, and `_with_options` variants exposing
+  evaluation budgets, error estimates, and convergence status
+  ([#21](https://github.com/Dicklesworthstone/frankenscipy/issues/21)).
 - **`fsci-sparse`:** `minres_with_options` with `MinresOptions`: shifted
   `(A - shift I)` solves, SPD inverse preconditioners and warm starts for
   sparse and matrix-free operators, with the true residual checked
@@ -16,6 +21,9 @@ Commits after the 0.5.2 release commit (`620d9a77e`).
 
 ### Fixed
 
+- **`fsci-stats`:** `MultivariateT` validates every shape row before symmetry
+  indexing, returning an error for ragged matrices instead of panicking, and
+  rejects non-finite location and shape parameters.
 - **`fsci-stats`:** Bradford is fitted by positive-shape maximum likelihood
   instead of a moment surrogate (`fa0fe4c2a`).
 - **`fsci-opt`:** CASP minimization keeps one objective-evaluation budget

@@ -628,6 +628,54 @@ Every concrete distribution in `fsci-stats` implements `mean` and `var`. The oth
 
 Many of these closed forms have a live-SciPy differential test; coverage is per family rather than uniform.
 
+### Multivariate Student-t probabilities
+
+`MultivariateT` supports joint CDFs and rectangle probabilities for finite positive
+degrees of freedom and positive-definite shape matrices:
+
+```rust
+use fsci_stats::{MultivariateT, MultivariateTCdfOptions};
+
+let distribution = MultivariateT::new(
+    &[0.0, 0.0],
+    &[vec![1.0, 0.6], vec![0.6, 1.0]],
+    5.0,
+)?;
+let probability = distribution.cdf(&[0.5, -1.25])?; // approximately 0.1237858993
+let rectangle = distribution.cdf_between(&[-1.0, -2.0], &[0.5, 1.0])?;
+let estimate = distribution.cdf_with_options(
+    &[0.5, -1.25],
+    MultivariateTCdfOptions {
+        max_points: 262_144,
+        abs_tol: 1e-10,
+        seed: 42,
+        ..Default::default()
+    },
+)?;
+// estimate.value, estimate.error, estimate.evaluations, estimate.converged
+# Ok::<(), fsci_stats::StatsError>(())
+```
+
+The matrix is the distribution's **shape**, not its covariance; diagonal shape
+still gives dependent Student-t coordinates through their common random scale.
+Unbounded coordinates integrate out exactly. The remaining integral uses the
+conditional Student-t distribution, with adaptive quadrature for two coordinates
+and eight independently shifted Sobol nets for three through 33 coordinates.
+Above that range it uses seeded Monte Carlo integration. Infinite bounds are
+accepted; NaNs, dimension mismatches, and reversed rectangle bounds are errors.
+
+`cdf` and `cdf_between` return the best estimate with the default budget of 131,072
+integrand evaluations. Their `_with_options` variants also report an error
+estimate and whether it meets the requested tolerance. For randomized integration,
+the reported error starts with three standard errors across the eight batches and
+includes conservative allowances for unresolved transitions or unsampled rare
+events. It is not a guaranteed bound. Narrow conditional scales, including nearly
+singular correlations, prevent a convergence claim until sufficiently resolved.
+Inspect `converged` and increase `max_points` when needed. A fixed
+seed reproduces this implementation's integration points; it does not reproduce
+NumPy's random stream. Singular shapes and infinite degrees of freedom remain
+outside `MultivariateT`'s constructor contract.
+
 ### Comparison with the prior Rust numerical ecosystem
 
 | Project | Scope | What FrankenSciPy adds |
