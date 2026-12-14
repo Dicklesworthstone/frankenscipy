@@ -631,8 +631,9 @@ Many of these closed forms have a live-SciPy differential test; coverage is per 
 ### Multivariate Student-t probabilities
 
 `MultivariateT` supports joint CDFs and rectangle probabilities for positive
-degrees of freedom and positive-definite shape matrices. Setting `df` to
-`f64::INFINITY` selects the multivariate normal limit:
+degrees of freedom. `new` takes positive-definite shape matrices;
+`from_covariance` also accepts singular positive-semidefinite representations.
+Setting `df` to `f64::INFINITY` selects the multivariate normal limit:
 
 ```rust
 use fsci_stats::{MultivariateT, MultivariateTCdfOptions};
@@ -663,8 +664,8 @@ through their common random scale. At infinite degrees of freedom, `shape` is
 the normal covariance and diagonal matrices give independent coordinates,
 whose rectangle probabilities are computed as products of univariate masses.
 Unbounded coordinates integrate out exactly. The remaining integral uses the
-conditional Student-t distribution, with adaptive quadrature for two coordinates
-and eight independently shifted Sobol nets for three through 33 coordinates.
+conditional Student-t distribution, with adaptive quadrature for two random
+directions and eight independently shifted Sobol nets for three through 33.
 Above that range it uses seeded Monte Carlo integration. Infinite bounds are
 accepted; NaNs, dimension mismatches, and reversed rectangle bounds are errors.
 
@@ -677,9 +678,36 @@ events. It is not a guaranteed bound. Narrow conditional scales, including nearl
 singular correlations, prevent a convergence claim until sufficiently resolved.
 Inspect `converged` and increase `max_points` when needed. A fixed
 seed reproduces this implementation's integration points; it does not reproduce
-NumPy's random stream. Singular shapes remain outside `MultivariateT`'s
-constructor contract. The Gaussian limit also applies to densities, batch
+NumPy's random stream. The Gaussian limit also applies to densities, batch
 densities, covariance, entropy, marginals, and random sampling.
+
+Singular shapes retain exact coordinate relationships and deterministic
+coordinates. The integrator keeps every coordinate constraint while conditioning
+only on the retained random directions. Point masses and rank-one probabilities
+use exact reductions with zero integration evaluations:
+
+```rust
+use fsci_stats::{Covariance, MultivariateT};
+
+let shape = Covariance::from_psd(&[vec![1.0, 1.0], vec![1.0, 1.0]])
+    .expect("positive-semidefinite shape");
+let distribution = MultivariateT::from_covariance(&[0.0, 0.0], &shape, 1.0)?;
+assert_eq!(distribution.rank(), 1); // Both coordinates are the same Cauchy variable.
+let rectangle = distribution.cdf_between(&[-1.0, -1.0], &[1.0, 1.0])?;
+assert!((rectangle - 0.5).abs() < 1e-12);
+# Ok::<(), fsci_stats::StatsError>(())
+```
+
+Rectangle bounds always mean `lower < X <= upper`, including deterministic
+coordinates. Singular densities and entropy use volume on the affine support,
+with the retained rank and pseudo-determinant; this differs from SciPy's
+ambient-dimension pseudo-density for singular finite-df shapes. A rank-zero
+distribution has unit density at its location, zero entropy, and zero covariance.
+Marginals project retained modes, so discarded variance cannot reappear.
+General spectral projections apply `Covariance::from_psd`'s numerical rank
+policy; diagonal projections and full coordinate permutations preserve supplied
+positive modes.
+
 Density calculations use gamma recurrence and scaled radial arithmetic to retain
 accuracy for large finite degrees of freedom and extreme tail observations,
 including cases where the squared Mahalanobis distance is not representable.

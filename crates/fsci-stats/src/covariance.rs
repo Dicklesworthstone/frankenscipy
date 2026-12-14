@@ -374,6 +374,152 @@ impl Covariance {
         self.cholesky_factor.as_deref()
     }
 
+    /// Compact square root of the effective covariance, with shape `dim × rank`.
+    ///
+    /// The retained modes are those of this representation. In particular, a
+    /// PSD representation does not revive eigenvalues discarded by its cutoff,
+    /// and explicit diagonal or spectral representations keep every positive
+    /// scale. Columns retain the orientation used by [`Self::colorize`].
+    pub(crate) fn colorizing_factor(&self) -> Result<Vec<Vec<f64>>, String> {
+        let factor = match &self.transform {
+            CovarianceTransform::Diagonal(scales) => {
+                let active: Vec<usize> = (0..self.dim).filter(|&i| scales[i] > 0.0).collect();
+                let mut factor = vec![vec![0.0; active.len()]; self.dim];
+                for (column, &row) in active.iter().enumerate() {
+                    factor[row][column] = scales[row];
+                }
+                factor
+            }
+            CovarianceTransform::Spectral {
+                vectors, scales, ..
+            } => {
+                let active: Vec<usize> = (0..self.dim).filter(|&i| scales[i] > 0.0).collect();
+                vectors
+                    .iter()
+                    .map(|row| active.iter().map(|&j| row[j] * scales[j]).collect())
+                    .collect()
+            }
+            CovarianceTransform::Cholesky => self
+                .cholesky_factor
+                .clone()
+                .ok_or_else(|| "No Cholesky factor".to_string())?,
+            CovarianceTransform::Precision(_) => {
+                let mut factor = vec![vec![0.0; self.dim]; self.dim];
+                let mut basis = vec![0.0; self.dim];
+                for j in 0..self.dim {
+                    basis[j] = 1.0;
+                    let column = self.colorize(&basis)?;
+                    basis[j] = 0.0;
+                    for (row, value) in factor.iter_mut().zip(column) {
+                        row[j] = value;
+                    }
+                }
+                factor
+            }
+        };
+        if factor.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("colorizing factor is not representable as finite f64".to_string());
+        }
+        Ok(factor)
+    }
+
+    /// Project the effective distribution onto the selected coordinates.
+    ///
+    /// Distinct diagonal selections and full spectral permutations retain the
+    /// supplied rank policy. Other projections of a singular representation
+    /// use [`Self::from_psd`]'s relative cutoff on the projected effective
+    /// covariance. That projection may discard further numerically negligible
+    /// modes, but cannot revive modes already removed by the source colorizer.
+    /// Full-rank projections instead retain the positive-definite convention.
+    pub(crate) fn effective_marginal(&self, indices: &[usize]) -> Result<Self, String> {
+        if indices.is_empty() {
+            return Err("indices must not be empty".to_string());
+        }
+        let mut seen = vec![false; self.dim];
+        let mut unique = true;
+        for &index in indices {
+            if index >= self.dim {
+                return Err(format!(
+                    "index {index} out of bounds for dimension {}",
+                    self.dim
+                ));
+            }
+            unique &= !seen[index];
+            seen[index] = true;
+        }
+        if indices.len() == self.dim && indices.iter().enumerate().all(|(i, &j)| i == j) {
+            return Ok(self.clone());
+        }
+        if unique && matches!(&self.transform, CovarianceTransform::Diagonal(_)) {
+            let diagonal: Vec<f64> = indices.iter().map(|&i| self.cov[i][i]).collect();
+            return Self::from_diagonal(&diagonal);
+        }
+        if unique
+            && indices.len() == self.dim
+            && let CovarianceTransform::Spectral {
+                vectors,
+                scales,
+                null,
+                support_tolerance,
+            } = &self.transform
+        {
+            let cov: Vec<Vec<f64>> = indices
+                .iter()
+                .map(|&i| indices.iter().map(|&j| self.cov[i][j]).collect())
+                .collect();
+            let cholesky_factor = if self.rank_val == self.dim {
+                cholesky(&cov).ok()
+            } else {
+                None
+            };
+            return Ok(Self {
+                dim: self.dim,
+                cov,
+                cholesky_factor,
+                log_pdet_val: self.log_pdet_val,
+                rank_val: self.rank_val,
+                transform: CovarianceTransform::Spectral {
+                    vectors: indices.iter().map(|&i| vectors[i].clone()).collect(),
+                    scales: scales.clone(),
+                    null: null.clone(),
+                    support_tolerance: *support_tolerance,
+                },
+            });
+        }
+
+        let factor = self.colorizing_factor()?;
+        let mut projected = vec![vec![0.0; indices.len()]; indices.len()];
+        for (i, &source_i) in indices.iter().enumerate() {
+            for (j, &source_j) in indices.iter().enumerate().take(i + 1) {
+                let products = || {
+                    factor[source_i]
+                        .iter()
+                        .zip(&factor[source_j])
+                        .map(|(&a, &b)| (a, b))
+                };
+                let ordinary: f64 = products().map(|(a, b)| a * b).sum();
+                // Recover both overflowed cancellation and underflowed products
+                // before applying the documented projected-rank policy.
+                let value = if ordinary.is_normal() {
+                    ordinary
+                } else {
+                    covariance_dot_fallback(ordinary, products(), 1.0)
+                };
+                if !value.is_finite() {
+                    return Err(
+                        "projected covariance is not representable as finite f64".to_string()
+                    );
+                }
+                projected[i][j] = value;
+                projected[j][i] = value;
+            }
+        }
+        if self.rank_val == self.dim && unique {
+            return Self::from_cholesky(&cholesky(&projected)?);
+        }
+        Self::from_psd(&projected)
+    }
+
     /// Whiten a vector using the supplied representation.
     ///
     /// Diagonal covariance divides by standard deviations, Cholesky solves
@@ -1343,5 +1489,154 @@ mod tests {
             unit.colorize(&[-0.0]).expect("signed zero")[0].to_bits(),
             (-0.0_f64).to_bits()
         );
+    }
+
+    #[test]
+    fn compact_colorizer_keeps_effective_modes_at_every_scale() {
+        let tiny = 1e-300_f64;
+        let diagonal = Covariance::from_diagonal(&[4.0, 0.0, tiny]).unwrap();
+        assert_eq!(
+            diagonal.colorizing_factor().unwrap(),
+            vec![vec![2.0, 0.0], vec![0.0, 0.0], vec![0.0, tiny.sqrt()]]
+        );
+
+        let q = 0.5_f64.sqrt();
+        let spectral = Covariance::from_eigendecomposition(
+            &[2.0, 0.0, tiny],
+            &[vec![q, -q, 0.0], vec![q, q, 0.0], vec![0.0, 0.0, 1.0]],
+        )
+        .unwrap();
+        let factor = spectral.colorizing_factor().unwrap();
+        assert!(factor.iter().all(|row| row.len() == 2));
+        assert_eq!(factor[2][1], tiny.sqrt());
+        let colored = spectral.colorize(&[0.5, 7.0, -2.0]).unwrap();
+        for (row, expected) in factor.iter().zip(colored) {
+            assert_eq!(0.5 * row[0] - 2.0 * row[1], expected);
+        }
+
+        let psd = Covariance::from_psd(&[vec![1.0, 0.0], vec![0.0, 1e-12]]).unwrap();
+        assert_eq!(psd.covariance()[1][1], 1e-12);
+        assert_eq!(psd.rank(), 1);
+        assert_eq!(psd.colorizing_factor().unwrap(), vec![vec![1.0], vec![0.0]]);
+
+        for zero in [
+            Covariance::from_diagonal(&[0.0, 0.0]).unwrap(),
+            Covariance::from_psd(&[vec![0.0; 2], vec![0.0; 2]]).unwrap(),
+        ] {
+            let factor = zero.colorizing_factor().unwrap();
+            assert_eq!(factor.len(), 2);
+            assert!(factor.iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn compact_colorizer_matches_cholesky_and_precision_covariance() {
+        let cholesky = Covariance::from_cholesky(&[vec![2.0, 0.0], vec![1.0, 3.0]])
+            .expect("positive Cholesky factor");
+        let precision = Covariance::from_precision(&[vec![2.0, 1.0], vec![1.0, 3.0]])
+            .expect("positive precision");
+        for (covariance, expected) in [
+            (cholesky, [[4.0, 2.0], [2.0, 10.0]]),
+            (precision, [[0.6, -0.2], [-0.2, 0.4]]),
+        ] {
+            let factor = covariance.colorizing_factor().unwrap();
+            assert!(factor.iter().all(|row| row.len() == covariance.rank()));
+            for i in 0..2 {
+                for j in 0..2 {
+                    let actual: f64 = factor[i].iter().zip(&factor[j]).map(|(a, b)| a * b).sum();
+                    assert!((actual - expected[i][j]).abs() < 8e-15);
+                }
+            }
+            for j in 0..2 {
+                let mut unit = [0.0; 2];
+                unit[j] = 1.0;
+                let colored = covariance.colorize(&unit).unwrap();
+                for i in 0..2 {
+                    assert_eq!(factor[i][j], colored[i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_marginal_does_not_revive_discarded_variance() {
+        let source = Covariance::from_psd(&[
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1e-12, 0.0],
+            vec![0.0, 0.0, 0.0],
+        ])
+        .unwrap();
+        assert_eq!(source.rank(), 1);
+        assert!(source.covariance()[1][1] > 0.0);
+        let marginal = source.effective_marginal(&[1, 2]).unwrap();
+        assert_eq!(marginal.rank(), 0);
+        assert_eq!(marginal.covariance(), &[vec![0.0; 2], vec![0.0; 2]]);
+        assert_eq!(marginal.colorize(&[1.0, -2.0]).unwrap(), vec![0.0; 2]);
+        assert_eq!(marginal.log_pdet(), 0.0);
+
+        let retained = source.effective_marginal(&[2, 0]).unwrap();
+        assert_eq!(retained.rank(), 1);
+        assert_eq!(retained.covariance(), &[vec![0.0, 0.0], vec![0.0, 1.0]]);
+        assert!(source.effective_marginal(&[]).is_err());
+        assert!(source.effective_marginal(&[3]).is_err());
+    }
+
+    #[test]
+    fn effective_marginal_preserves_diagonal_modes_and_spectral_permutations() {
+        let source = Covariance::from_diagonal(&[1.0, 1e-300, 0.0]).unwrap();
+        let marginal = source.effective_marginal(&[0, 1]).unwrap();
+        assert_eq!(marginal.rank(), 2);
+        assert_eq!(marginal.covariance(), &[vec![1.0, 0.0], vec![0.0, 1e-300]]);
+        assert_eq!(marginal.log_pdet(), 1e-300_f64.ln());
+        assert_eq!(source.effective_marginal(&[0, 1, 2]).unwrap(), source);
+
+        // The tiny explicit eigenmode is lost if this permutation is rebuilt
+        // from its rounded covariance matrix or subjected to the PSD cutoff.
+        let q = 0.5_f64.sqrt();
+        let spectral = Covariance::from_eigendecomposition(
+            &[1.0, 1e-300, 0.0],
+            &[vec![q, -q, 0.0], vec![q, q, 0.0], vec![0.0, 0.0, 1.0]],
+        )
+        .unwrap();
+        let indices = [2, 1, 0];
+        let permuted = spectral.effective_marginal(&indices).unwrap();
+        assert_eq!(permuted.rank(), spectral.rank());
+        assert_eq!(permuted.log_pdet().to_bits(), spectral.log_pdet().to_bits());
+        let original_factor = spectral.colorizing_factor().unwrap();
+        let permuted_factor = permuted.colorizing_factor().unwrap();
+        for (i, &j) in indices.iter().enumerate() {
+            assert_eq!(permuted_factor[i], original_factor[j]);
+        }
+        let original_tiny = spectral.colorize(&[0.0, 1.0, 0.0]).unwrap();
+        let permuted_tiny = permuted.colorize(&[0.0, 1.0, 0.0]).unwrap();
+        for (i, &j) in indices.iter().enumerate() {
+            assert_eq!(permuted_tiny[i], original_tiny[j]);
+        }
+    }
+
+    #[test]
+    fn effective_marginal_projects_correlations_and_repeated_coordinates() {
+        let q = 0.5_f64.sqrt();
+        let source = Covariance::from_eigendecomposition(
+            &[2.0, 0.0, 9.0],
+            &[vec![q, -q, 0.0], vec![q, q, 0.0], vec![0.0, 0.0, 1.0]],
+        )
+        .unwrap();
+        let marginal = source.effective_marginal(&[0, 2]).unwrap();
+        assert_eq!(marginal.rank(), 2);
+        assert!((marginal.covariance()[0][0] - 1.0).abs() < 1e-14);
+        assert_eq!(marginal.covariance()[0][1], 0.0);
+        assert_eq!(marginal.covariance()[1][1], 9.0);
+        assert!((marginal.log_pdet() - 9.0_f64.ln()).abs() < 1e-14);
+
+        let diagonal = Covariance::from_diagonal(&[4.0, 9.0]).unwrap();
+        let repeated = diagonal.effective_marginal(&[1, 1, 1]).unwrap();
+        assert_eq!(repeated.rank(), 1);
+        assert_eq!(
+            repeated.covariance(),
+            &[vec![9.0; 3], vec![9.0; 3], vec![9.0; 3]]
+        );
+        assert!(repeated.in_support(&[1.0, 1.0, 1.0]).unwrap());
+        assert!(!repeated.in_support(&[1.0, -1.0, 1.0]).unwrap());
     }
 }
