@@ -60,6 +60,8 @@ pub enum SparseBackend {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermutationOrdering {
+    /// COLAMD followed by the postorder of the column elimination tree. Native LU
+    /// applies this to columns only; row permutations come from numerical pivoting.
     Colamd,
     Natural,
     MmdAta,
@@ -96,6 +98,10 @@ impl Default for SolveOptions {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LuOptions {
     pub mode: RuntimeMode,
+    /// Native COLAMD is a column ordering with numerical row pivoting. RCM,
+    /// AMD and the A+Aᵀ minimum-degree route apply symmetric static orderings.
+    /// MmdAta currently substitutes that A+Aᵀ route and reports MmdAtPlusA.
+    /// Dense and spectral substitutions report Natural in `ordering_used`.
     pub ordering: PermutationOrdering,
     pub diag_pivot_thresh: f64,
 }
@@ -300,6 +306,288 @@ pub struct SparseLuFactorization {
     lu_internal: SparseLuInternal,
 }
 
+impl SparseLuFactorization {
+    /// Applied row and column gather maps for native sparse LU, including row
+    /// pivoting: `(L * U)[i, j] = A[row_map[i], column_map[j]]`.
+    ///
+    /// These are the inverses of SciPy/SuperLU's `perm_r` and `perm_c` scatter
+    /// maps. COLAMD permutes columns only before numerical row pivoting. Other
+    /// native fill orderings can include a static symmetric row permutation;
+    /// `row_map` includes both that permutation and numerical pivoting.
+    ///
+    /// Dense and spectral routes return `None`; their `backend_used` and
+    /// `ordering_used` fields report the selected substitution explicitly.
+    #[must_use]
+    pub fn native_permutations(&self) -> Option<(Vec<usize>, Vec<usize>)> {
+        let SparseLuInternal::Native(native) = &self.lu_internal else {
+            return None;
+        };
+        Some((
+            native
+                .rhs_gather
+                .as_ref()
+                .unwrap_or(&native.row_perm)
+                .clone(),
+            native
+                .fill_perm
+                .clone()
+                .unwrap_or_else(|| (0..native.n).collect()),
+        ))
+    }
+
+    /// Stored nonzeros of native `(L, U)`, including L's implicit unit diagonal.
+    /// Dense and spectral routes return `None` because they do not use these
+    /// sparse triangular factors.
+    #[must_use]
+    pub fn native_factor_nonzeros(&self) -> Option<(usize, usize)> {
+        let SparseLuInternal::Native(native) = &self.lu_internal else {
+            return None;
+        };
+        Some((
+            native.lower.values.len() + native.n,
+            native.upper.values.len(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod colamd_lu_tests {
+    use super::*;
+
+    fn asymmetric() -> CsrMatrix {
+        CsrMatrix::from_components(
+            Shape2D::new(5, 5),
+            vec![0.01, 3.0, 2.0, 7.0, 4.0, 9.0, 1.0, 3.0, 6.0, 2.0, 8.0],
+            vec![0, 2, 0, 1, 4, 2, 3, 0, 3, 1, 4],
+            vec![0, 2, 5, 7, 9, 11],
+            false,
+        )
+        .expect("asymmetric CSR")
+    }
+
+    fn product(a: &CsrMatrix, x: &[f64], transpose: bool) -> Vec<f64> {
+        let mut result = vec![0.0; a.shape().rows];
+        for row in 0..a.shape().rows {
+            for index in a.indptr()[row]..a.indptr()[row + 1] {
+                let column = a.indices()[index];
+                if transpose {
+                    result[column] += a.data()[index] * x[row];
+                } else {
+                    result[row] += a.data()[index] * x[column];
+                }
+            }
+        }
+        result
+    }
+
+    fn assert_close(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 5e-12 * expected.abs().max(1.0),
+                "component {index}: {actual} != {expected}"
+            );
+        }
+    }
+
+    fn assert_reconstruction(a: &CsrMatrix, factor: &SparseLuFactorization) {
+        let SparseLuInternal::Native(native) = &factor.lu_internal else {
+            panic!("reconstruction must exercise native LU");
+        };
+        let (rows, columns) = factor.native_permutations().expect("native maps");
+        let n = native.n;
+        let original = csr_to_dense(a);
+        let mut lower = vec![0.0; n * n];
+        let mut upper = vec![0.0; n * n];
+        for row in 0..n {
+            lower[row * n + row] = 1.0;
+            for &(column, value) in &native.l_rows[row] {
+                lower[row * n + column] = value;
+            }
+            for &(column, value) in &native.u_rows[row] {
+                upper[row * n + column] = value;
+            }
+        }
+        for row in 0..n {
+            for column in 0..n {
+                let value: f64 = (0..n)
+                    .map(|k| lower[row * n + k] * upper[k * n + column])
+                    .sum();
+                let expected = original[rows[row] * n + columns[column]];
+                assert!(
+                    (value - expected).abs() <= 5e-13 * expected.abs().max(1.0),
+                    "L*U[{row},{column}]={value}, permuted A={expected}"
+                );
+            }
+        }
+        assert_eq!(
+            factor.native_factor_nonzeros(),
+            Some((
+                n + native.l_rows.iter().map(Vec::len).sum::<usize>(),
+                native.u_rows.iter().map(Vec::len).sum::<usize>()
+            ))
+        );
+    }
+
+    #[test]
+    fn colamd_uses_distinct_columns_and_tracks_original_diagonal_pivots() {
+        let a = asymmetric();
+        // Independently captured from SciPy/SuperLU COLAMD plus sp_preorder.
+        // RCM gives [3, 2, 0, 1, 4] for this asymmetric pattern.
+        let columns = vec![2, 3, 0, 1, 4];
+        assert_ne!(reverse_cuthill_mckee(&a), columns);
+        for (threshold, expected_rows) in [(0.0, columns.clone()), (1.0, vec![2, 3, 1, 4, 0])] {
+            let factor = splu_native(
+                &a.to_csc().expect("CSC"),
+                LuOptions {
+                    diag_pivot_thresh: threshold,
+                    ..LuOptions::default()
+                },
+            )
+            .expect("native COLAMD factor");
+            assert_eq!(factor.ordering_used, PermutationOrdering::Colamd);
+            assert_eq!(
+                factor.native_permutations(),
+                Some((expected_rows, columns.clone()))
+            );
+            assert_reconstruction(&a, &factor);
+            let SparseLuInternal::Native(native) = &factor.lu_internal else {
+                unreachable!();
+            };
+            assert!(native.rhs_gather.is_none(), "COLAMD has no static row map");
+        }
+    }
+
+    #[test]
+    fn colamd_reconstructs_and_solves_scalar_transpose_and_panels() {
+        let a = asymmetric();
+        let csc = a.to_csc().expect("CSC");
+        let expected = vec![
+            vec![0.125, -2.0, 3.25, 0.5, -0.75],
+            vec![2.0, 0.0, -1.0, 4.0, 0.25],
+        ];
+        for mode in [RuntimeMode::Strict, RuntimeMode::Hardened] {
+            for threshold in [0.0, 0.2, 1.0] {
+                let factor = splu_native(
+                    &csc,
+                    LuOptions {
+                        mode,
+                        diag_pivot_thresh: threshold,
+                        ..LuOptions::default()
+                    },
+                )
+                .expect("native COLAMD");
+                assert_reconstruction(&a, &factor);
+                for transpose in [false, true] {
+                    let rhs: Vec<_> = expected.iter().map(|x| product(&a, x, transpose)).collect();
+                    let panel = if transpose {
+                        splu_solve_transpose_many(&factor, &rhs)
+                    } else {
+                        splu_solve_many(&factor, &rhs)
+                    }
+                    .expect("panel solve");
+                    for ((b, solution), expected) in rhs.iter().zip(&panel).zip(&expected) {
+                        let scalar = if transpose {
+                            splu_solve_transpose(&factor, b)
+                        } else {
+                            splu_solve(&factor, b)
+                        }
+                        .expect("scalar solve");
+                        assert_close(solution, expected);
+                        assert_close(&scalar, expected);
+                        assert_close(&product(&a, solution, transpose), b);
+                        assert_eq!(
+                            solution.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            scalar.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colamd_keeps_zero_structure_and_coalesces_duplicates() {
+        // Numerically diagonal, but with the same stored pattern as asymmetric().
+        // Each zero still contributes to COLAMD's structural graph.
+        let a = CsrMatrix::from_components(
+            Shape2D::new(5, 5),
+            vec![1.0, 0.0, 0.0, 2.0, 0.0, 3.0, 0.0, 0.0, 4.0, 0.0, 5.0],
+            vec![0, 2, 0, 1, 4, 2, 3, 0, 3, 1, 4],
+            vec![0, 2, 5, 7, 9, 11],
+            false,
+        )
+        .expect("stored zeros");
+        // Unsorted duplicate entries sum to those same explicit zeros.
+        let duplicate = CsrMatrix::from_components(
+            Shape2D::new(5, 5),
+            vec![
+                1.0, 1.0, -1.0, 4.0, 0.0, 2.0, -4.0, 3.0, 0.0, 0.0, 4.0, 0.0, 5.0,
+            ],
+            vec![2, 0, 2, 4, 0, 1, 4, 2, 3, 0, 3, 1, 4],
+            vec![0, 3, 7, 9, 11, 13],
+            false,
+        )
+        .expect("duplicates");
+        for matrix in [&a, &duplicate] {
+            let native = NativeSparseLu::factorize_csr(matrix, 1.0, PermutationOrdering::Colamd)
+                .expect("zero-pattern native LU");
+            assert_eq!(native.fill_perm, Some(vec![2, 3, 0, 1, 4]));
+            assert_close(
+                &native.solve(&[1.0, 4.0, 9.0, 16.0, 25.0]).expect("solve"),
+                &[1.0, 2.0, 3.0, 4.0, 5.0],
+            );
+        }
+    }
+
+    #[test]
+    fn colamd_handles_empty_identity_disconnected_and_singular_patterns() {
+        for n in [0, 1, 7] {
+            let identity = eye(n).expect("identity");
+            let factor = splu_native(&identity.to_csc().expect("CSC"), LuOptions::default())
+                .expect("identity COLAMD");
+            let expected: Vec<f64> = (0..n).map(|i| i as f64 + 0.25).collect();
+            assert_close(&splu_solve(&factor, &expected).expect("solve"), &expected);
+            assert_eq!(
+                factor.native_permutations(),
+                Some(((0..n).collect(), (0..n).collect()))
+            );
+        }
+
+        let a = asymmetric();
+        let mut data = a.data().to_vec();
+        data.extend([2.0, 3.0]);
+        let mut indices = a.indices().to_vec();
+        indices.extend([5, 6]);
+        let mut indptr = a.indptr().to_vec();
+        indptr.extend([12, 13]);
+        let disconnected =
+            CsrMatrix::from_components(Shape2D::new(7, 7), data, indices, indptr, false)
+                .expect("disconnected matrix");
+        let factor = splu_native(&disconnected.to_csc().expect("CSC"), LuOptions::default())
+            .expect("disconnected COLAMD");
+        assert_reconstruction(&disconnected, &factor);
+        let expected = vec![1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0];
+        assert_close(
+            &splu_solve(&factor, &product(&disconnected, &expected, false)).expect("solve"),
+            &expected,
+        );
+
+        let singular = CsrMatrix::from_components(
+            Shape2D::new(3, 3),
+            vec![1.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0, 1, 0, 1, 2],
+            vec![0, 2, 4, 5],
+            false,
+        )
+        .expect("singular CSR");
+        assert!(matches!(
+            splu_native(&singular.to_csc().expect("CSC"), LuOptions::default()),
+            Err(SparseError::SingularMatrix { .. })
+        ));
+    }
+}
+
 #[derive(Debug, Clone)]
 enum SparseLuInternal {
     Dense(LU<f64, Dyn, Dyn>),
@@ -328,13 +616,13 @@ struct NativeSparseLu {
     // requiring aliases into the solution vector.
     lower_levels: TriangularLevelSchedule,
     upper_levels: TriangularLevelSchedule,
-    // Symmetric fill-reducing permutation applied before factorization: the matrix
-    // actually factored is B = P·A·Pᵀ (B[i][j] = A[fill_perm[i]][fill_perm[j]]).
-    // `None` ⇒ natural ordering. Solve maps b → P·b, back-substitutes, then x = Pᵀ·z.
+    // Column at each factor position. COLAMD factors B = A·Pᵀ; the other fill
+    // orderings factor B = P·A·Pᵀ. `None` means natural column order. In both
+    // cases the final solution is x = Pᵀ·z. `row_fill_perm` distinguishes the
+    // optional static row permutation from this column permutation.
     fill_perm: Option<Vec<usize>>,
-    // Compose the fill and pivot permutations once when the factor is built.  The
-    // hot forward sweep then reads `b[rhs_gather[row]]` rather than indexing both
-    // maps for every solve row.
+    // Compose a static ROW permutation and the pivot permutation once. COLAMD
+    // has no static row permutation, so its RHS gather is just `row_perm`.
     rhs_gather: Option<Vec<usize>>,
     // Inverse of `fill_perm`: `inverse_fill_perm[old_i] = new_i`. This makes the
     // final Pᵀ map write the solution in order rather than scatter into it.
@@ -1326,15 +1614,24 @@ fn sorted_row_from_entries(mut entries: Vec<(usize, f64)>) -> SortedFactorRow {
 
 /// Rows of `B = P·A·Pᵀ`, i.e. `B[new_i][new_j] = A[fill_perm[new_i]][fill_perm[new_j]]`.
 fn permuted_sorted_rows(a: &CsrMatrix, fill_perm: &[usize]) -> Vec<SortedFactorRow> {
+    reordered_sorted_rows(a, fill_perm, Some(fill_perm))
+}
+
+/// Apply independent static row and column permutations. A column ordering does
+/// not by itself authorize permuting the right-hand side.
+fn reordered_sorted_rows(
+    a: &CsrMatrix,
+    column_perm: &[usize],
+    row_perm: Option<&[usize]>,
+) -> Vec<SortedFactorRow> {
     let n = a.shape().rows;
     let mut inv = vec![0usize; n];
-    for (new_i, &old_i) in fill_perm.iter().enumerate() {
+    for (new_i, &old_i) in column_perm.iter().enumerate() {
         inv[old_i] = new_i;
     }
-    fill_perm
-        .iter()
-        .take(n)
-        .map(|&old_i| {
+    (0..n)
+        .map(|row| {
+            let old_i = row_perm.map_or(row, |p| p[row]);
             let span = a.indptr()[old_i]..a.indptr()[old_i + 1];
             sorted_row_from_entries(
                 span.filter(|&idx| a.data()[idx] != 0.0)
@@ -1343,6 +1640,14 @@ fn permuted_sorted_rows(a: &CsrMatrix, fill_perm: &[usize]) -> Vec<SortedFactorR
             )
         })
         .collect()
+}
+
+fn row_fill_perm(fill_perm: Option<&[usize]>, ordering: PermutationOrdering) -> Option<&[usize]> {
+    if ordering == PermutationOrdering::Colamd {
+        None
+    } else {
+        fill_perm
+    }
 }
 
 fn csr_sorted_rows(a: &CsrMatrix) -> Vec<SortedFactorRow> {
@@ -1399,6 +1704,7 @@ fn select_sorted_pivot_row(
     use_heads: bool,
     candidate_rows: &[usize],
     col: usize,
+    preferred_row: usize,
     diag_pivot_thresh: f64,
 ) -> SparseResult<usize> {
     let mut best_row = None;
@@ -1410,7 +1716,7 @@ fn select_sorted_pivot_row(
         } else {
             sorted_row_get(&rows[row], col).unwrap_or(0.0).abs()
         };
-        if row == col {
+        if row == preferred_row {
             diagonal_abs = value;
         }
         if value > best_abs || (value == best_abs && best_row.is_none_or(|best| row < best)) {
@@ -1428,7 +1734,7 @@ fn select_sorted_pivot_row(
     if !is_sparse_zero_pivot(diagonal_abs)
         && diagonal_abs >= best_abs * diag_pivot_thresh.clamp(0.0, 1.0)
     {
-        return Ok(col);
+        return Ok(preferred_row);
     }
 
     best_row.ok_or_else(|| SparseError::SingularMatrix {
@@ -2448,16 +2754,6 @@ fn is_sparse_zero_pivot(value: f64) -> bool {
     value == 0.0
 }
 
-/// Fill-reducing reorder: factor `B = P·A·Pᵀ` instead of `A`. A small-bandwidth
-/// ordering keeps L/U fill near O(n·band); without it a matrix whose nonzeros are
-/// scattered fills in toward dense and defeats the sparse path. Reverse
-/// Cuthill–McKee is a symmetric bandwidth minimizer that is cheap
-/// (O(V log V + E)) and already bit-tested here. COLAMD is not implemented, so it
-/// maps to RCM — and the EFFECTIVE ordering is what gets returned, because
-/// reporting the requested `Colamd` would claim an algorithm that did not run.
-///
-/// Shared by both eliminations so the reference and the shipping path cannot
-/// silently reorder differently and make a bit-identity comparison vacuous.
 /// Row-contiguous ("skyline") LU for a factor whose band is FULL.
 ///
 /// WHY THIS EXISTS. The RCM factor is a completely dense band -- band_density measures exactly
@@ -2489,6 +2785,11 @@ fn factorize_csr_banded(
     ordering_used: PermutationOrdering,
     rows: &[SortedFactorRow],
 ) -> Option<NativeSparseLu> {
+    // This envelope analysis assumes the same static ordering on rows and
+    // columns. A COLAMD column permutation does not preserve that symmetry.
+    if ordering_used == PermutationOrdering::Colamd {
+        return None;
+    }
     let shape = a.shape();
     if !shape.is_square() {
         return None;
@@ -2770,6 +3071,9 @@ fn banded_decline(reason: usize) -> Option<NativeSparseLu> {
     None
 }
 
+/// Return the column gather map and the ordering that actually ran. COLAMD is
+/// column-only; the other non-natural orderings also permute rows symmetrically.
+/// Both the shipping and reference eliminations share this selection.
 fn sparse_lu_fill_ordering(
     a: &CsrMatrix,
     n: usize,
@@ -2777,14 +3081,35 @@ fn sparse_lu_fill_ordering(
 ) -> (Option<Vec<usize>>, PermutationOrdering) {
     match ordering {
         PermutationOrdering::Natural => (None, PermutationOrdering::Natural),
+        PermutationOrdering::Colamd => {
+            // SuperLU includes explicit stored zeros in its structural input and
+            // sums duplicates first. Transposing the canonical row pattern gives
+            // sorted, duplicate-free CSC columns without allocating dense storage.
+            let canonical = summed_csr(a);
+            let (colptr, rowind) = transpose_pattern(n, canonical.indptr(), canonical.indices());
+            let (p, used, _) = ilu_column_ordering(
+                n,
+                &colptr,
+                &rowind,
+                canonical.indptr(),
+                canonical.indices(),
+                PermutationOrdering::Colamd,
+            );
+            if used == PermutationOrdering::Natural {
+                (None, used)
+            } else {
+                (Some(p), used)
+            }
+        }
         // Multiple-minimum-degree variants do a true min-degree elimination order
         // on the symmetric pattern A+Aᵀ — directly minimizing fill, so they crush
         // RCM on irregular patterns (arrowheads, stencils) where bandwidth ≠ fill.
-        // RCM stays the cheap default for Colamd: O(V log V) vs min-degree's O(V²).
         PermutationOrdering::MmdAtPlusA | PermutationOrdering::MmdAta => {
             let p = minimum_degree_ordering(a);
             if p.len() == n {
-                (Some(p), ordering)
+                // MmdAta is still substituted by the A+Aᵀ objective on this
+                // route; report the ordering that actually ran.
+                (Some(p), PermutationOrdering::MmdAtPlusA)
             } else {
                 (None, PermutationOrdering::Natural)
             }
@@ -2810,7 +3135,7 @@ fn sparse_lu_fill_ordering(
                 (None, PermutationOrdering::Natural)
             }
         }
-        PermutationOrdering::Colamd | PermutationOrdering::ReverseCuthillMcKee => {
+        PermutationOrdering::ReverseCuthillMcKee => {
             let p = reverse_cuthill_mckee(a);
             if p.len() == n {
                 (Some(p), PermutationOrdering::ReverseCuthillMcKee)
@@ -4113,8 +4438,7 @@ impl NativeSparseLu {
             }
             inverse
         });
-        let rhs_gather = fill_perm
-            .as_ref()
+        let rhs_gather = row_fill_perm(fill_perm.as_deref(), ordering_used)
             .map(|fill| row_perm.iter().map(|&row| fill[row]).collect());
 
         Self {
@@ -4157,8 +4481,7 @@ impl NativeSparseLu {
             }
             inverse
         });
-        let rhs_gather = fill_perm
-            .as_ref()
+        let rhs_gather = row_fill_perm(fill_perm.as_deref(), ordering_used)
             .map(|fill| row_perm.iter().map(|&row| fill[row]).collect());
 
         Self {
@@ -4210,7 +4533,7 @@ impl NativeSparseLu {
 
         let setup_clock = std::time::Instant::now();
         let mut rows: Vec<SortedFactorRow> = match &fill_perm {
-            Some(p) => permuted_sorted_rows(a, p),
+            Some(p) => reordered_sorted_rows(a, p, row_fill_perm(Some(p), ordering_used)),
             None => csr_sorted_rows(a),
         };
         let setup_nanos = setup_clock.elapsed().as_nanos();
@@ -4339,6 +4662,11 @@ impl NativeSparseLu {
             SPLU_PARTIAL_INPLACE_FACTOR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let mut row_perm: Vec<usize> = (0..n).collect();
+        // COLAMD changes column positions without changing the original
+        // diagonal's row. Track that row through earlier numerical pivots so
+        // `diag_pivot_thresh` continues to mean the diagonal of the input A.
+        let mut inverse_row_perm =
+            (ordering_used == PermutationOrdering::Colamd).then(|| (0..n).collect::<Vec<_>>());
         let mut l_rows = rows
             .iter()
             .map(|row| {
@@ -4382,15 +4710,24 @@ impl NativeSparseLu {
             });
             #[cfg(test)]
             assert_row_heads_project_rows(&rows, &heads, k, "before pivot selection");
+            let preferred_row = match (&inverse_row_perm, &fill_perm) {
+                (Some(inverse), Some(columns)) => inverse[columns[k]],
+                _ => k,
+            };
             let pivot_row = select_sorted_pivot_row(
                 &rows,
                 &heads,
                 use_heads,
                 candidates,
                 k,
+                preferred_row,
                 diag_pivot_thresh,
             )?;
             if pivot_row != k {
+                if let Some(inverse) = inverse_row_perm.as_mut() {
+                    inverse[row_perm[k]] = pivot_row;
+                    inverse[row_perm[pivot_row]] = k;
+                }
                 swap_sorted_factor_rows(
                     &mut rows,
                     &mut heads,
@@ -4622,6 +4959,11 @@ impl NativeSparseLu {
         ordering: PermutationOrdering,
         tolerance: usize,
     ) -> Option<Self> {
+        // Its elimination-tree and no-pivot plan is for a symmetric static
+        // permutation. General column-ordered LU uses the pivoting path.
+        if ordering == PermutationOrdering::Colamd {
+            return None;
+        }
         let shape = a.shape();
         if !shape.is_square() {
             return None;
@@ -4780,6 +5122,7 @@ impl NativeSparseLu {
                     &heads,
                     use_heads,
                     &candidates,
+                    pivot_col,
                     pivot_col,
                     diag_pivot_thresh,
                 )
@@ -4984,11 +5327,13 @@ impl NativeSparseLu {
         let (fill_perm, ordering_used) = sparse_lu_fill_ordering(a, n, ordering);
 
         let mut rows: Vec<SparseFactorRowWith<S>> = match &fill_perm {
-            Some(p) => permuted_rows_as_maps::<S>(a, p),
+            Some(p) => reordered_rows_as_maps::<S>(a, p, row_fill_perm(Some(p), ordering_used)),
             None => csr_rows_as_maps::<S>(a),
         };
         let mut column_rows = sparse_column_membership(n, &rows);
         let mut row_perm: Vec<usize> = (0..n).collect();
+        let mut inverse_row_perm =
+            (ordering_used == PermutationOrdering::Colamd).then(|| (0..n).collect::<Vec<_>>());
         // A row can contribute at most one L entry per original non-diagonal
         // column before fill begins. Reserve that common-case storage so the
         // elimination loop does not repeatedly grow every factor row.
@@ -5020,8 +5365,22 @@ impl NativeSparseLu {
             // once when that column becomes active instead of linearly finding
             // this row in every pivot-tail column at each earlier step.
             compact_sparse_pivot_candidates(&mut candidate_rows, k);
-            let pivot_row = select_sparse_pivot_row(&rows, &candidate_rows, k, diag_pivot_thresh)?;
+            let preferred_row = match (&inverse_row_perm, &fill_perm) {
+                (Some(inverse), Some(columns)) => inverse[columns[k]],
+                _ => k,
+            };
+            let pivot_row = select_sparse_pivot_row(
+                &rows,
+                &candidate_rows,
+                k,
+                preferred_row,
+                diag_pivot_thresh,
+            )?;
             if pivot_row != k {
+                if let Some(inverse) = inverse_row_perm.as_mut() {
+                    inverse[row_perm[k]] = pivot_row;
+                    inverse[row_perm[pivot_row]] = k;
+                }
                 swap_sparse_factor_rows(
                     &mut rows,
                     &mut column_rows,
@@ -5131,7 +5490,9 @@ impl NativeSparseLu {
             SPLU_CONTIGUOUS_SOLVE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
-        // Solve A·x = b as (P·A·Pᵀ)·(P·x) = P·b, then map back: x[fill_perm[i]] = z[i].
+        // Factor G·A·Pᵀ = L·U, solve L·U·z = G·b, then x = Pᵀ·z. For COLAMD,
+        // G contains only numerical row pivots; a column ordering must never be
+        // included in the RHS gather. Other orderings can also include static rows.
         //
         // THE PERMUTED RHS IS NEVER MATERIALIZED. It used to be built as a whole
         // n-vector, `permuted_storage[i] = b[fill_perm[i]]`, purely so the forward
@@ -5167,7 +5528,7 @@ impl NativeSparseLu {
             SPLU_SOLVE_FORCE_MATERIALIZED_RHS.load(std::sync::atomic::Ordering::Relaxed);
         let mut y = vec![0.0; self.n];
         let forward_clock = stage_timing.then(std::time::Instant::now);
-        match self.fill_perm.as_deref() {
+        match row_fill_perm(self.fill_perm.as_deref(), self.ordering_used) {
             Some(fill) if materialize => {
                 // ORIG arm of the `frankenscipy-run7d` A/B: build the whole permuted
                 // rhs first, then index it through `row_perm`. Kept so both arms live
@@ -5203,9 +5564,8 @@ impl NativeSparseLu {
                 );
             }
             None => {
-                // With no fill permutation there is nothing to materialize and nothing
-                // to compose, so both arms are this loop and the toggle is INERT here.
-                // Any A/B row taken on a natural-ordering fixture is measuring nothing.
+                // With no static ROW permutation there is nothing to compose:
+                // both Natural and column-only COLAMD use the numerical row map.
                 triangular_forward_substitute(
                     lower_offsets,
                     lower_columns,
@@ -5375,7 +5735,10 @@ impl NativeSparseLu {
         let mut panel = vec![0.0; self.n.saturating_mul(lane_count)];
         let materialize =
             SPLU_SOLVE_FORCE_MATERIALIZED_RHS.load(std::sync::atomic::Ordering::Relaxed);
-        let permuted = match (self.fill_perm.as_deref(), materialize) {
+        let permuted = match (
+            row_fill_perm(self.fill_perm.as_deref(), self.ordering_used),
+            materialize,
+        ) {
             (Some(fill), true) => Some(
                 right_hand_sides
                     .iter()
@@ -5548,24 +5911,24 @@ impl NativeSparseLu {
     }
 }
 
-// Build the symmetrically-permuted rows-as-maps for B = P·A·Pᵀ, i.e.
-// B[new_i][new_j] = A[fill_perm[new_i]][fill_perm[new_j]]. Mirrors `csr_rows_as_maps`'
-// duplicate-accumulate-and-cancel handling so the factored matrix is identical to what
-// natural ordering would produce on the same entries, just relabeled.
+// Build independently row/column-permuted maps with the same duplicate accumulation
+// and cancellation handling as `csr_rows_as_maps`.
 // Retained as the reference implementation the sorted elimination is checked
 // against bit-for-bit; see `factorize_csr_with_hasher`.
 #[cfg(test)]
-fn permuted_rows_as_maps<S: BuildHasher + Default>(
+fn reordered_rows_as_maps<S: BuildHasher + Default>(
     a: &CsrMatrix,
-    fill_perm: &[usize],
+    column_perm: &[usize],
+    row_perm: Option<&[usize]>,
 ) -> Vec<SparseFactorRowWith<S>> {
     let n = a.shape().rows;
     let mut inv = vec![0usize; n];
-    for (new_i, &old_i) in fill_perm.iter().enumerate() {
+    for (new_i, &old_i) in column_perm.iter().enumerate() {
         inv[old_i] = new_i;
     }
     let mut rows = Vec::with_capacity(n);
-    for &old_i in fill_perm.iter().take(n) {
+    for new_i in 0..n {
+        let old_i = row_perm.map_or(new_i, |p| p[new_i]);
         let mut row = sparse_factor_row_with_capacity(a.indptr()[old_i + 1] - a.indptr()[old_i]);
         for idx in a.indptr()[old_i]..a.indptr()[old_i + 1] {
             let value = a.data()[idx];
@@ -5675,6 +6038,7 @@ fn select_sparse_pivot_row<S: BuildHasher>(
     rows: &[SparseFactorRowWith<S>],
     candidate_rows: &[usize],
     col: usize,
+    preferred_row: usize,
     diag_pivot_thresh: f64,
 ) -> SparseResult<usize> {
     let mut best_row = None;
@@ -5682,7 +6046,7 @@ fn select_sparse_pivot_row<S: BuildHasher>(
     let mut diagonal_abs = 0.0;
     for &row in candidate_rows {
         let value = rows[row].get(&col).copied().unwrap_or(0.0).abs();
-        if row == col {
+        if row == preferred_row {
             diagonal_abs = value;
         }
         if value > best_abs || (value == best_abs && best_row.is_none_or(|best| row < best)) {
@@ -5700,7 +6064,7 @@ fn select_sparse_pivot_row<S: BuildHasher>(
     if !is_sparse_zero_pivot(diagonal_abs)
         && diagonal_abs >= best_abs * diag_pivot_thresh.clamp(0.0, 1.0)
     {
-        return Ok(col);
+        return Ok(preferred_row);
     }
 
     best_row.ok_or_else(|| SparseError::SingularMatrix {
@@ -7122,7 +7486,8 @@ fn ata_pattern_csr(
     )
 }
 
-/// `spilu`'s column ordering: the step → column map (`iperm_c`), the ordering that ran, and
+/// Shared column ordering: `spilu` uses every branch and native LU reuses COLAMD.
+/// Returns the step → column map (`iperm_c`), the ordering that ran, and
 /// whether SuperLU's symmetric mode applies. Every ordering but NATURAL is followed by the
 /// postorder of the column elimination tree, as SuperLU's `sp_preorder` does.
 fn ilu_column_ordering(
@@ -9555,7 +9920,11 @@ mod cg_checked_tests {
             x0: Some(&start),
             ..CgOptions::default()
         };
-        assert_eq!(controls.atol / rhs[0], 0.0, "relative conversion would erase atol");
+        assert_eq!(
+            controls.atol / rhs[0],
+            0.0,
+            "relative conversion would erase atol"
+        );
         let result = cg_preconditioned_with_options(
             &a,
             &rhs,
@@ -9646,8 +10015,14 @@ mod cg_checked_tests {
         });
         for invalid in [-1.0, f64::NAN, f64::INFINITY] {
             for controls in [
-                CgOptions { rtol: invalid, ..CgOptions::default() },
-                CgOptions { atol: invalid, ..CgOptions::default() },
+                CgOptions {
+                    rtol: invalid,
+                    ..CgOptions::default()
+                },
+                CgOptions {
+                    atol: invalid,
+                    ..CgOptions::default()
+                },
             ] {
                 assert!(matches!(
                     cg_with_options(&a, &[1.0, 2.0], controls),
@@ -9660,7 +10035,10 @@ mod cg_checked_tests {
             cg_with_options(
                 &a,
                 &[0.0, 0.0],
-                CgOptions { x0: Some(&[f64::NAN, 0.0]), ..CgOptions::default() },
+                CgOptions {
+                    x0: Some(&[f64::NAN, 0.0]),
+                    ..CgOptions::default()
+                },
             ),
             Err(SparseError::NonFiniteInput { .. })
         ));
@@ -9670,7 +10048,10 @@ mod cg_checked_tests {
                 &a,
                 &[1.0, 2.0],
                 |_| Ok(vec![1.0]),
-                CgOptions { atol: 1e-12, ..CgOptions::default() },
+                CgOptions {
+                    atol: 1e-12,
+                    ..CgOptions::default()
+                },
             ),
             Err(SparseError::IncompatibleShape { .. })
         ));
@@ -9716,7 +10097,11 @@ mod cg_checked_tests {
             &a,
             &[2e-6, 3e-6],
             &ilu,
-            CgOptions { rtol: 0.0, atol: 1e-5, ..CgOptions::default() },
+            CgOptions {
+                rtol: 0.0,
+                atol: 1e-5,
+                ..CgOptions::default()
+            },
         )
         .unwrap();
         assert!(result.converged);
@@ -9726,7 +10111,11 @@ mod cg_checked_tests {
             &a,
             &[2e-6, 3e-6],
             &ilu,
-            CgOptions { rtol: 0.0, atol: 1e-12, ..CgOptions::default() },
+            CgOptions {
+                rtol: 0.0,
+                atol: 1e-12,
+                ..CgOptions::default()
+            },
         )
         .unwrap();
         assert!(result.converged);
@@ -12407,9 +12796,8 @@ pub fn qmr_with_options(
     }
 
     // Compare separately to avoid overflow in tol * ||b||.
-    let within_tolerance = |norm: f64| {
-        norm <= options.atol || (iterative.tol > 0.0 && norm / b_norm <= iterative.tol)
-    };
+    let within_tolerance =
+        |norm: f64| norm <= options.atol || (iterative.tol > 0.0 && norm / b_norm <= iterative.tol);
     let r = checked_krylov_residual(a, b, &x)?;
     let mut residual_norm = krylov_norm(&r)?;
     if within_tolerance(residual_norm) || max_iter == 0 {
@@ -12486,7 +12874,8 @@ pub fn qmr_with_options(
         let epsilon = dot_product(&q, &ap);
         if !epsilon.is_finite() {
             return Err(SparseError::NonFiniteInput {
-                message: "QMR Lanczos product is outside the finite floating-point range".to_string(),
+                message: "QMR Lanczos product is outside the finite floating-point range"
+                    .to_string(),
             });
         }
         if epsilon.abs() < BREAKDOWN_TOL {
@@ -15568,22 +15957,16 @@ mod lsmr_options_tests {
                 for (&actual, &expected) in solution.iter().zip(&expected) {
                     close(actual, expected);
                 }
-                for ((&diagonal, &x), &x0) in
-                    [2.0, 4.0, 0.0].iter().zip(solution).zip(&start)
-                {
+                for ((&diagonal, &x), &x0) in [2.0, 4.0, 0.0].iter().zip(solution).zip(&start) {
                     close(diagonal * diagonal * x + squared * (x - x0), 0.0);
                 }
             }
             let basic_residual = (2.0 * basic.solution[0]).hypot(4.0 * basic.solution[1]);
             close(basic.residual_norm, basic_residual / initial_residual);
-            let augmented_residual = detailed
-                .solution
-                .iter()
-                .zip(&start)
-                .fold(
-                    (2.0 * detailed.solution[0]).hypot(4.0 * detailed.solution[1]),
-                    |norm, (&x, &x0)| norm.hypot(damping * (x - x0)),
-                );
+            let augmented_residual = detailed.solution.iter().zip(&start).fold(
+                (2.0 * detailed.solution[0]).hypot(4.0 * detailed.solution[1]),
+                |norm, (&x, &x0)| norm.hypot(damping * (x - x0)),
+            );
             close(detailed.normr, augmented_residual);
             close(detailed.normx, vec_norm(&detailed.solution));
         }
@@ -23695,8 +24078,9 @@ mod tests {
             (0..n).map(|i| (hi[i] - lo[i] + 1) as u64).sum()
         }
 
-        // The envelope arm ships under the DEFAULT ordering, which maps to RCM here.
-        let envelope_ordering = LuOptions::default().ordering;
+        // This model compares symmetric envelope ordering to AMD. Explicit RCM
+        // keeps that premise independent of the public COLAMD default.
+        let envelope_ordering = PermutationOrdering::ReverseCuthillMcKee;
         let cells: [(&str, CsrMatrix, bool); 2] = [
             ("cubic side=16", splu_dirichlet_laplacian_3d(16), false),
             (
@@ -23772,7 +24156,7 @@ mod tests {
     /// a single line of frontal code.
     ///
     /// MEASURED UNDER AMD, WHICH IS THE POINT. The supernode widths recorded on this bead
-    /// earlier (mean 5.24) were taken under `Colamd`, which maps to RCM here — the arm where the
+    /// earlier (mean 5.24) were taken under the former `Colamd` alias for RCM — the arm where the
     /// general merge does not even ship. The arm that matters is AMD, and it has never been
     /// measured. If AMD's blocks are no wider, then a frontal matrix cannot raise the ceiling
     /// enough and llywn's density target is unreachable by this route as well.
@@ -23784,7 +24168,10 @@ mod tests {
             ("convection side=64", convection_diffusion_2d_probe(64)),
         ] {
             let n = matrix.shape().rows;
-            for ordering in [PermutationOrdering::Colamd, PermutationOrdering::Amd] {
+            for ordering in [
+                PermutationOrdering::ReverseCuthillMcKee,
+                PermutationOrdering::Amd,
+            ] {
                 let fill_perm = sparse_lu_fill_ordering(&matrix, n, ordering).0;
                 let rows = match &fill_perm {
                     Some(p) => permuted_sorted_rows(&matrix, p),
@@ -23836,8 +24223,11 @@ mod tests {
             ("convection side=64", convection_diffusion_2d_probe(64)),
         ] {
             let n = matrix.shape().rows;
-            // Colamd is the DECLINING side — the one that would pay the gate for nothing.
-            for ordering in [PermutationOrdering::Colamd, PermutationOrdering::Amd] {
+            // RCM is the symmetric envelope that pays this gate for nothing.
+            for ordering in [
+                PermutationOrdering::ReverseCuthillMcKee,
+                PermutationOrdering::Amd,
+            ] {
                 // Shared prefix, excluded from the gate cost because the factorization does it
                 // anyway. Computed once, outside both timers.
                 let fill_perm = sparse_lu_fill_ordering(&matrix, n, ordering).0;
@@ -23927,7 +24317,10 @@ mod tests {
             ("convection side=64", convection_diffusion_2d_probe(64)),
         ] {
             let n = matrix.shape().rows;
-            for ordering in [PermutationOrdering::Colamd, PermutationOrdering::Amd] {
+            for ordering in [
+                PermutationOrdering::ReverseCuthillMcKee,
+                PermutationOrdering::Amd,
+            ] {
                 let fill_perm = sparse_lu_fill_ordering(&matrix, n, ordering).0;
                 let rows = match &fill_perm {
                     Some(p) => permuted_sorted_rows(&matrix, p),
@@ -24036,7 +24429,8 @@ mod tests {
             )
         };
 
-        let (envelope_hits, envelope_declines, envelope_nnz) = run(PermutationOrdering::Colamd);
+        let (envelope_hits, envelope_declines, envelope_nnz) =
+            run(PermutationOrdering::ReverseCuthillMcKee);
         let (amd_hits, amd_declines, amd_nnz) = run(PermutationOrdering::Amd);
 
         SPLU_SUPERNODAL_ENABLE.store(supernodal_was, Relaxed);
@@ -24676,7 +25070,7 @@ mod tests {
     /// llywn states its mechanism as settled: "Our fill is at SuperLU parity or better ... Same
     /// COLAMD ordering, same fill. So the fill-reducing ordering is NOT the problem -- per-entry
     /// elimination THROUGHPUT is." That was written when the only orderings available were RCM
-    /// (which `Colamd` maps to) and the O(V^2) exact minimum degree. AMD did not exist yet.
+    /// (which `Colamd` mapped to then) and the O(V^2) exact minimum degree. AMD did not exist yet.
     ///
     /// On the run7d convection cell AMD cut fill 2.58x against RCM, so the premise is worth
     /// re-testing rather than inheriting. Fill is a STRUCTURAL count and does not depend on host
@@ -24932,7 +25326,7 @@ mod tests {
         rows[2].insert(0, -2.0);
 
         assert_eq!(
-            select_sparse_pivot_row(&rows, &[2, 1, 0], 0, 1.0).expect("pivot"),
+            select_sparse_pivot_row(&rows, &[2, 1, 0], 0, 0, 1.0).expect("pivot"),
             1
         );
     }
@@ -24944,7 +25338,7 @@ mod tests {
         rows[1].insert(0, 2.0);
 
         assert_eq!(
-            select_sparse_pivot_row(&rows, &[1, 0], 0, 0.5).expect("pivot"),
+            select_sparse_pivot_row(&rows, &[1, 0], 0, 0, 0.5).expect("pivot"),
             0,
             "the diagonal satisfies the configured threshold"
         );
@@ -25245,8 +25639,12 @@ mod tests {
             ("laplacian_2d(12)", &laplacian),
             ("pivoting_3x3", &pivoting),
         ] {
-            let lu = NativeSparseLu::factorize_csr(matrix, 1.0, PermutationOrdering::Colamd)
-                .expect("factorization");
+            let lu = NativeSparseLu::factorize_csr(
+                matrix,
+                1.0,
+                PermutationOrdering::ReverseCuthillMcKee,
+            )
+            .expect("symmetric fill factorization");
             let n = matrix.shape().rows;
             let fill = lu.fill_perm.clone();
             saw_nonidentity_fill |= fill
@@ -25368,8 +25766,9 @@ mod tests {
     #[test]
     fn inverse_fill_permutation_gathers_the_scattered_solution_bit_for_bit() {
         let matrix = laplacian_2d_for_mmd(12);
-        let lu = NativeSparseLu::factorize_csr(&matrix, 1.0, PermutationOrdering::Colamd)
-            .expect("fill-generating factorization");
+        let lu =
+            NativeSparseLu::factorize_csr(&matrix, 1.0, PermutationOrdering::ReverseCuthillMcKee)
+                .expect("symmetric fill-generating factorization");
         let fill = lu
             .fill_perm
             .as_deref()
@@ -27445,7 +27844,7 @@ mod tests {
         // SCOPE THE BANDED PATH OFF, or this diagnostic silently measures NOTHING.
         //
         // This test is `#[ignore]`d, so it had not run since `SPLU_BANDED_ENABLE` began
-        // shipping ON. Under the shipping default the banded kernel accepts cubic/RCM
+        // shipping ON. Under explicit RCM the banded kernel accepts cubic/RCM
         // outright and the merge is never called -- the first assertion below fired with
         // `calls = 0`. The counters would otherwise have printed a tidy set of zeros and
         // read as "the prefix scan skips everything", which is the opposite of the truth.
@@ -27551,7 +27950,7 @@ mod tests {
         }
 
         // Both orderings, because the run structure is the thing being measured and the
-        // shipping default (RCM, via Colamd) is a BANDWIDTH ordering while AMD is a
+        // historical default (RCM) is a BANDWIDTH ordering while AMD is a
         // fill-reducing one. AMD costs 2.09x-3.34x more per LU nonzero than RCM despite less
         // fill on both measured cells, and nothing so far explains that; if the coincident runs
         // this merge is built around collapse under AMD, that is the explanation.
@@ -28664,9 +29063,9 @@ mod tests {
                 true,
             ),
             (
-                "scattered/colamd",
+                "scattered/rcm",
                 scattered_pentadiagonal_csr(8),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
                 true,
             ),
         ] {
@@ -30294,9 +30693,9 @@ mod tests {
         // reallocated somewhere else entirely. The arena's value is whatever that growth
         // destroys.
         for (label, matrix, ordering) in [(
-            "THE MEASURED CELL: cubic side=16, Colamd",
+            "THE MEASURED CELL: cubic side=16, RCM",
             splu_dirichlet_laplacian_3d(16),
-            PermutationOrdering::Colamd,
+            PermutationOrdering::ReverseCuthillMcKee,
         )] {
             let n = matrix.shape().rows;
             let fill_perm = sparse_lu_fill_ordering(&matrix, n, ordering).0;
@@ -30369,9 +30768,9 @@ mod tests {
         // many row-slots the sweep crosses per row it actually needs.
         for (label, matrix, ordering) in [
             (
-                "THE MEASURED CELL: cubic side=16, Colamd (the shipping ordering)",
+                "THE MEASURED CELL: cubic side=16, RCM (the historical envelope ordering)",
                 splu_dirichlet_laplacian_3d(16),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
             (
                 "cubic side=16, natural order (no fill-reducing permutation)",
@@ -30431,14 +30830,14 @@ mod tests {
         // touches blocking would actually remove.
         for (label, matrix, ordering) in [
             (
-                "THE MEASURED CELL: cubic side=16, Colamd",
+                "THE MEASURED CELL: cubic side=16, RCM",
                 splu_dirichlet_laplacian_3d(16),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
             (
-                "2D Laplacian 32, Colamd",
+                "2D Laplacian 32, RCM",
                 laplacian_2d_for_mmd(32),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
         ] {
             let n = matrix.shape().rows;
@@ -30510,14 +30909,14 @@ mod tests {
         // matter how well it is engineered.
         for (label, matrix, ordering) in [
             (
-                "THE MEASURED CELL: cubic side=16, Colamd",
+                "THE MEASURED CELL: cubic side=16, RCM",
                 splu_dirichlet_laplacian_3d(16),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
             (
-                "scattered-like: 2D Laplacian 32, Colamd",
+                "scattered-like: 2D Laplacian 32, RCM",
                 laplacian_2d_for_mmd(32),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
         ] {
             let n = matrix.shape().rows;
@@ -30603,14 +31002,14 @@ mod tests {
         // confident diagnosis that counting refuted. This counts the padding directly.
         for (label, matrix, ordering) in [
             (
-                "THE MEASURED CELL: cubic side=16, Colamd",
+                "THE MEASURED CELL: cubic side=16, RCM",
                 splu_dirichlet_laplacian_3d(16),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
             (
-                "cubic side=10, Colamd",
+                "cubic side=10, RCM",
                 splu_dirichlet_laplacian_3d(10),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
         ] {
             let n = matrix.shape().rows;
@@ -31835,7 +32234,7 @@ mod tests {
 
         assert_eq!(candidate_rows, vec![2]);
         assert_eq!(
-            select_sparse_pivot_row(&rows, &candidate_rows, 2, 1.0).expect("pivot"),
+            select_sparse_pivot_row(&rows, &candidate_rows, 2, 2, 1.0).expect("pivot"),
             2,
             "a settled U-row must not win a later pivot search"
         );
@@ -36069,18 +36468,16 @@ mod tests {
     /// frankenscipy-h4yov's first closing test: request Colamd, factor, and
     /// assert the REPORTED ordering is the one that actually ran.
     ///
-    /// COLAMD is not implemented; every non-Natural, non-MMD request maps to
-    /// reverse Cuthill-McKee. Reporting `Colamd` back would tell the next agent
-    /// profiling sparse LU that the ordering already matches SciPy's, and they
-    /// would either skip it or misattribute a fill difference — the bead's
-    /// stated cost, and a wrong signal is worth more to remove than a slow path.
+    /// Native LU now executes COLAMD requests separately from symmetric RCM.
+    /// The reporting contract remains: an ordered native route reports the
+    /// ordering it applied, while a dense substitution reports Natural.
     ///
     /// FIXTURE SIZE IS LOAD-BEARING (PeachSummit, 2026-08-16). This test first
     /// ran at `n = 60` and failed with `left: Natural`. That was the fixture, not
     /// the fix: `splu` only takes the sparse route when
     /// `n >= 256 && (nnz <= 16n || bandwidth·32 <= n)`, so a 60×60 matrix
     /// densifies to nalgebra's LU, which applies no ordering at all and honestly
-    /// reports `Natural`. `n = 300` clears that predicate, so RCM genuinely runs
+    /// reports `Natural`. `n = 300` clears that predicate, so the requested order runs
     /// and the assertion below observes the reported label of a path that
     /// executed. The dense case is kept as its own arm rather than deleted,
     /// because "reports Natural" means two different things on the two routes and
@@ -36129,14 +36526,13 @@ mod tests {
             )
             .expect("splu");
             assert_eq!(
-                factored.ordering_used,
-                PermutationOrdering::ReverseCuthillMcKee,
-                "requested {requested:?} but RCM is what runs, so RCM is what must be reported"
+                factored.ordering_used, requested,
+                "the native route must execute and report {requested:?}"
             );
         }
 
         // Natural must still round-trip as itself: the guard above must not be
-        // a blanket "always say RCM".
+        // a blanket label for all sparse factorizations.
         let natural = splu(
             &csc,
             LuOptions {
@@ -36156,7 +36552,7 @@ mod tests {
         // THE DENSE ROUTE, kept as its own arm. Below the sparse predicate `splu`
         // densifies and runs nalgebra's LU: no fill-reducing ordering exists on
         // that path, so `Natural` is the honest report and requesting Colamd must
-        // not manufacture an RCM label for a factorization that never ordered
+        // not manufacture a COLAMD label for a factorization that never ordered
         // anything.
         let mut small_rows = Vec::new();
         let mut small_columns = Vec::new();
@@ -39493,8 +39889,8 @@ mod tests {
         assert_eq!(native.backend_used, SparseBackend::NativeSparseLu);
         assert_eq!(
             native.ordering_used,
-            PermutationOrdering::ReverseCuthillMcKee,
-            "the requested Colamd route is currently implemented by RCM"
+            PermutationOrdering::Colamd,
+            "the native fallback must honor the requested column ordering"
         );
         let native_solution = splu_solve(&native, &rhs).expect("native cubic solve");
         assert!(
@@ -39695,10 +40091,7 @@ mod tests {
         SPLU_PERIODIC_CUBOID_SPECTRAL_DISABLE.store(false, Ordering::Relaxed);
         assert!(matches!(&native.lu_internal, SparseLuInternal::Native(_)));
         assert_eq!(native.backend_used, SparseBackend::NativeSparseLu);
-        assert_eq!(
-            native.ordering_used,
-            PermutationOrdering::ReverseCuthillMcKee
-        );
+        assert_eq!(native.ordering_used, PermutationOrdering::Colamd);
         let native_solution = splu_solve(&native, &rhs).expect("native periodic solve");
 
         // What a solve owes its caller is a small residual, so BOTH arms are
@@ -39780,10 +40173,7 @@ mod tests {
             .expect("periodic cuboid native control solve");
         SPSOLVE_PERIODIC_CUBOID_SPECTRAL_DISABLE.store(false, Ordering::Relaxed);
         assert_eq!(control.backend_used, SparseBackend::NativeSparseLu);
-        assert_eq!(
-            control.ordering_used,
-            PermutationOrdering::ReverseCuthillMcKee
-        );
+        assert_eq!(control.ordering_used, PermutationOrdering::Colamd);
         assert_eq!(
             SPSOLVE_PERIODIC_CUBOID_SPECTRAL_HITS.load(Ordering::Relaxed),
             hits_before + 1,
@@ -50297,8 +50687,8 @@ pub static SPLU_BACK_MERGE_FACTOR_HITS: std::sync::atomic::AtomicUsize =
 /// earlier cross-window reading of this same change could not be separated from host drift,
 /// because the untouched factorization moved 21% between the two windows.
 ///
-/// INERT under natural ordering — with `fill_perm == None` there is nothing to materialize, so
-/// both arms are the same loop and any ratio taken on such a fixture is measuring noise.
+/// INERT under natural and COLAMD ordering: neither has a static row permutation
+/// to materialize, so both arms are the same loop on those fixtures.
 /// When `true`, `apply_supernode_tails` runs the PRE-`frankenscipy-9nw95` merge walk:
 /// the `k`-th tail row rebuilt as a slice per pivot to read one element, and the
 /// destination indexed through the `Vec` on every store.

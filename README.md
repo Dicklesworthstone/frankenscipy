@@ -1072,7 +1072,8 @@ Formats: CsrMatrix, CscMatrix, CooMatrix, BsrMatrix, DiaMatrix, DokMatrix, LilMa
          eye, eye_rectangular, diags, kron, kronsum,
          vstack, hstack, block_diag, stack, bmat,
 
-Direct:  spsolve, spsolve_triangular, splu, spilu, splu_solve,
+Direct:  spsolve, spsolve_triangular, splu, splu_native, spilu, splu_solve,
+         splu_solve_transpose, splu_solve_many, splu_solve_transpose_many,
 
 Krylov:  cg, pcg, bicg, bicgstab, cgs, gmres, lgmres, qmr, minres, lsqr, lsmr,
 
@@ -1088,6 +1089,21 @@ Graph:   dijkstra, bellman_ford, floyd_warshall, shortest_path,
 Misc:    sparse_density, sparse_frobenius_inner, frobenius_norm,
          reorder, permute, prune, sort_indices, sum_duplicates, …
 ```
+
+`splu_native(A, LuOptions { ordering: PermutationOrdering::Colamd, .. })`
+applies COLAMD and the column elimination-tree postorder at every matrix size.
+The column permutation is independent of numerical row pivoting, including for
+transposed and multiple-RHS solves. `native_permutations()` exposes the applied
+row and column gather maps: `L*U[i,j] = A[row_map[i], column_map[j]]`.
+`native_factor_nonzeros()` reports the stored L/U entries, including L's implicit
+unit diagonal. These diagnostics return `None` for dense and spectral factors.
+
+The adaptive `splu` entry point can still select a dense or spectral solver;
+`backend_used` and `ordering_used` report that route and its actual ordering.
+Native reverse Cuthill–McKee, AMD and minimum-degree routes retain their symmetric
+row/column reordering. On native LU, `MmdAta` still substitutes the `A+Aᵀ`
+minimum-degree objective and reports `MmdAtPlusA`. The ILU route has its own
+column-ordering contract and retains its existing COLAMD behavior.
 
 `gmres_with_options(A, b, GmresOptions { restart, rtol, atol, max_cycles, x0, .. })`
 accepts any `LinearOperator`, including CSR and matrix-free operators. It accepts
