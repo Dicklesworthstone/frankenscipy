@@ -56,7 +56,8 @@ pub use curvefit::{
     try_least_squares_many, try_leastsq,
 };
 pub use linear_lsq::{
-    LinearLeastSquaresOptions, LinearLeastSquaresResult, lsq_linear_with_auto_lsmr,
+    LinearLeastSquaresExactResult, LinearLeastSquaresOptions, LinearLeastSquaresResult,
+    LinearLeastSquaresSolver, LinearLeastSquaresUnboundedResult, lsq_linear_with_auto_lsmr,
     lsq_linear_with_options,
 };
 pub use linesearch::{
@@ -5773,52 +5774,6 @@ fn cholesky_solve_spd(m: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
     Some(x)
 }
 
-/// Minimum-norm least-squares solution without squaring the condition number.
-/// The relative singular-value cutoff follows NumPy's `lstsq`: machine precision
-/// for the initial solve, and `max(m, n) * eps` for BVLS free-set solves.
-fn lsq_linear_minimum_norm(a: &[Vec<f64>], b: &[f64], rcond: f64) -> Result<Vec<f64>, OptError> {
-    let n = a[0].len();
-    let mut x = vec![0.0; n];
-    if n == 0 {
-        return Ok(x);
-    }
-    let (left, singular, right) = trf::svd_thin(a, n);
-    if singular.iter().any(|value| !value.is_finite()) {
-        return Err(OptError::NotConverged {
-            detail: "lsq_linear: non-finite singular value in the free least-squares problem"
-                .to_string(),
-        });
-    }
-    let largest = singular[0];
-    let b_scale = b
-        .iter()
-        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
-    if largest == 0.0 || b_scale == 0.0 {
-        return Ok(x);
-    }
-    for ((u, &sigma), v) in left.iter().zip(&singular).zip(&right) {
-        if sigma / largest <= rcond {
-            continue;
-        }
-        let projection: f64 = u.iter().zip(b).map(|(&ui, &bi)| ui * (bi / b_scale)).sum();
-        let ratio = b_scale / sigma;
-        let coefficient = if ratio.is_finite() && ratio != 0.0 {
-            projection * ratio
-        } else {
-            (projection / sigma) * b_scale
-        };
-        for (xi, &vi) in x.iter_mut().zip(v) {
-            *xi += vi * coefficient;
-        }
-    }
-    if x.iter().any(|value| !value.is_finite()) {
-        return Err(OptError::NotConverged {
-            detail: "lsq_linear: the free least-squares solution is not finite".to_string(),
-        });
-    }
-    Ok(x)
-}
-
 /// Solve for the free variables against the residual of the fixed variables.
 fn lsq_linear_free_solution(
     a: &[Vec<f64>],
@@ -5849,11 +5804,12 @@ fn lsq_linear_free_solution(
             detail: "lsq_linear: non-finite residual in the free least-squares problem".to_string(),
         });
     }
-    lsq_linear_minimum_norm(
+    linear_lsq::dense_minimum_norm(
         &free_a,
         &free_b,
         f64::EPSILON * a.len().max(free.len()) as f64,
     )
+    .map(|result| result.solution)
 }
 
 /// Residual-space projected gradient, normalized by the matrix and data norms.
@@ -6022,7 +5978,7 @@ pub fn lsq_linear(a: &[Vec<f64>], b: &[f64], lb: &[f64], ub: &[f64]) -> Result<V
         .iter()
         .flatten()
         .fold(0.0_f64, |norm, &value| norm.hypot(value));
-    let mut x = lsq_linear_minimum_norm(&a, &b, f64::EPSILON)?;
+    let mut x = linear_lsq::dense_minimum_norm(&a, &b, f64::EPSILON)?.solution;
 
     // State: -1 = lower, +1 = upper, 0 = free, 2 = fixed at equal bounds.
     let mut state = vec![0i8; n];

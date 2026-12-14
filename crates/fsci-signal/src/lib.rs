@@ -39174,7 +39174,9 @@ import sys
 from scipy import signal
 for index, line in enumerate(sys.argv[1].splitlines()):
     family, order, band, frequencies = line.split(maxsplit=3)
-    b, a = signal.iirfilter(int(order), ast.literal_eval(frequencies),
+    edges = ast.literal_eval(frequencies)
+    wn = edges[0] if len(edges) == 1 else edges
+    b, a = signal.iirfilter(int(order), wn,
                            btype=band, ftype=family, rp=0.75, rs=70.0, output="ba")
     print(index, len(b), len(a), *(format(float(x), ".17e") for x in b),
           *(format(float(x), ".17e") for x in a))

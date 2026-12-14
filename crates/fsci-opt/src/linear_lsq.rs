@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Bounded linear least squares with sparse and matrix-free design matrices.
+//! Bounded linear least squares with dense, sparse and matrix-free design matrices.
 //!
 //! The linear Trust Region Reflective method uses Coleman–Li scaling and an
-//! LSMR solve of the augmented, scaled least-squares problem. A full Newton
-//! step, a reflected step, and a scaled gradient step compete using the exact
-//! quadratic model. No normal equations or dense Jacobian are constructed.
+//! SVD or LSMR solve of the augmented, scaled least-squares problem. A full
+//! Newton step, a reflected step, and a scaled gradient step compete using the
+//! exact quadratic model. No normal equations are constructed; sparse and
+//! matrix-free inputs retain their storage and use only operator products.
 //! Reference: Branch, Coleman & Li (1999), and SciPy 1.17.1 `_lsq/trf_linear.py`.
 
 use crate::OptError;
@@ -19,12 +20,25 @@ use fsci_runtime::RuntimeMode;
 use fsci_sparse::LinearOperator;
 use fsci_sparse::linalg::{LsmrOptions, LsmrResult, lsmr_with_options};
 
-/// Controls for [`lsq_linear_with_options`].
+/// Backend for the unconstrained and augmented linear least-squares problems.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LinearLeastSquaresSolver {
+    /// Use direct SVD for dense input and LSMR for sparse or matrix-free input.
+    #[default]
+    Auto,
+    /// Direct, rank-revealing SVD. Requires a dense matrix.
+    Exact,
+    /// Iterative LSMR. Accepts every matrix representation.
+    Lsmr,
+}
+
+/// Controls for the bounded linear least-squares solver.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinearLeastSquaresOptions {
+    pub solver: LinearLeastSquaresSolver,
     /// Coleman–Li scaled gradient and relative cost-change tolerance.
     pub tol: f64,
-    /// Maximum outer iterations. Each iteration uses only matrix-vector products.
+    /// Maximum outer iterations.
     pub max_iter: usize,
     /// Fixed LSMR `atol` and `btol`. With [`lsq_linear_with_options`], `None`
     /// selects `0.01 * tol`. Leave unset for [`lsq_linear_with_auto_lsmr`].
@@ -37,11 +51,38 @@ pub struct LinearLeastSquaresOptions {
 impl Default for LinearLeastSquaresOptions {
     fn default() -> Self {
         Self {
+            solver: LinearLeastSquaresSolver::Auto,
             tol: 1e-10,
             max_iter: 100,
             lsmr_tol: None,
             lsmr_max_iter: None,
             mode: RuntimeMode::Strict,
+        }
+    }
+}
+
+/// Diagnostics from a direct, minimum-norm least-squares solve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearLeastSquaresExactResult {
+    pub solution: Vec<f64>,
+    /// Number of singular values above the relative rank cutoff.
+    pub rank: usize,
+    /// Singular values in descending order, in the input matrix's units.
+    pub singular_values: Vec<f64>,
+}
+
+/// The initial unconstrained solve, with diagnostics from the selected backend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinearLeastSquaresUnboundedResult {
+    Exact(LinearLeastSquaresExactResult),
+    Lsmr(LsmrResult),
+}
+
+impl LinearLeastSquaresUnboundedResult {
+    pub fn solution(&self) -> &[f64] {
+        match self {
+            Self::Exact(result) => &result.solution,
+            Self::Lsmr(result) => &result.solution,
         }
     }
 }
@@ -64,8 +105,154 @@ pub struct LinearLeastSquaresResult {
     pub status: i32,
     pub success: bool,
     pub message: String,
-    /// Initial unconstrained solve, including LSMR stopping and condition diagnostics.
-    pub unbounded_sol: LsmrResult,
+    /// Initial unconstrained solve: rank and singular values for the exact
+    /// backend, or stopping and condition diagnostics for LSMR.
+    pub unbounded_sol: LinearLeastSquaresUnboundedResult,
+}
+
+/// Direct minimum-norm solution without squaring the condition number. Keep
+/// the matrix in its original units: svd_thin uses pairwise column scaling,
+/// while a global division could erase a small orthogonal column.
+pub(super) fn dense_minimum_norm(
+    a: &[Vec<f64>],
+    b: &[f64],
+    rcond: f64,
+) -> Result<LinearLeastSquaresExactResult, OptError> {
+    let n = a[0].len();
+    let mut solution = vec![0.0; n];
+    if n == 0 {
+        return Ok(LinearLeastSquaresExactResult {
+            solution,
+            rank: 0,
+            singular_values: Vec::new(),
+        });
+    }
+    let (left, singular_values, right) = crate::trf::svd_thin(a, n);
+    if singular_values.iter().any(|value| !value.is_finite())
+        || left.iter().chain(&right).flatten().any(|v| !v.is_finite())
+    {
+        return Err(OptError::NotConverged {
+            detail: String::from("lsq_linear: non-finite direct SVD factors"),
+        });
+    }
+    let largest = singular_values[0];
+    let rank = singular_values
+        .iter()
+        .take_while(|&&sigma| largest > 0.0 && sigma / largest > rcond)
+        .count();
+    // The Jacobi kernel has a finite sweep budget. Do not certify a feasible
+    // initial point as solved unless retained singular vectors are orthogonal.
+    // Discarded null directions need not have unit vectors.
+    let orthogonality_tolerance = 32.0 * f64::EPSILON * a.len().max(n) as f64;
+    for vectors in [&left, &right] {
+        for p in 0..rank {
+            for q in 0..=p {
+                let inner: f64 = vectors[p].iter().zip(&vectors[q]).map(|(x, y)| x * y).sum();
+                let expected = if p == q { 1.0 } else { 0.0 };
+                if (inner - expected).abs() > orthogonality_tolerance {
+                    return Err(OptError::NotConverged {
+                        detail: String::from("lsq_linear: direct SVD did not converge"),
+                    });
+                }
+            }
+        }
+    }
+    for ((u, &sigma), v) in left.iter().zip(&singular_values).zip(&right).take(rank) {
+        // Preserve ordinary rounding when the projection is normal. Scaling
+        // every RHS entry unconditionally can erase an identifiable component
+        // beside a huge irreducible residual; failing to scale subnormal
+        // projections can instead lose all their individually rounded terms.
+        let mut projection: f64 = u.iter().zip(b).map(|(ui, bi)| ui * bi).sum();
+        let mut projection_scale = 1.0;
+        if !projection.is_normal() {
+            let scale = u
+                .iter()
+                .zip(b)
+                .filter(|(ui, _)| **ui != 0.0)
+                .fold(0.0_f64, |scale, (_, bi)| scale.max(bi.abs()));
+            if scale == 0.0 {
+                continue;
+            }
+            let mut sum = 0.0_f64;
+            let mut correction = 0.0;
+            for (&ui, &bi) in u.iter().zip(b) {
+                if ui == 0.0 || bi == 0.0 {
+                    continue;
+                }
+                let normalized = bi / scale;
+                let term = ui * normalized;
+                if normalized == 0.0 || term == 0.0 {
+                    return Err(OptError::NotConverged {
+                        detail: String::from(
+                            "lsq_linear: RHS projection range cannot be represented safely",
+                        ),
+                    });
+                }
+                let next = sum + term;
+                correction += if sum.abs() >= term.abs() {
+                    (sum - next) + term
+                } else {
+                    (term - next) + sum
+                };
+                sum = next;
+            }
+            projection = sum + correction;
+            projection_scale = scale;
+        }
+        let coefficient = projection / sigma;
+        for (xi, &vi) in solution.iter_mut().zip(v) {
+            let contribution = if projection_scale == 1.0 && coefficient.is_normal() {
+                vi * coefficient
+            } else {
+                svd_scaled_component(vi, projection, projection_scale, sigma)
+            };
+            *xi += contribution;
+        }
+    }
+    if solution.iter().any(|value| !value.is_finite()) {
+        return Err(OptError::NotConverged {
+            detail: String::from("lsq_linear: the direct least-squares solution is not finite"),
+        });
+    }
+    Ok(LinearLeastSquaresExactResult {
+        solution,
+        rank,
+        singular_values,
+    })
+}
+
+/// Form v * projection * scale / sigma without materializing a possibly
+/// overflowing SVD coefficient or underflowing a recoverable intermediate.
+fn svd_scaled_component(v: f64, projection: f64, scale: f64, sigma: f64) -> f64 {
+    if v == 0.0 || projection == 0.0 {
+        return 0.0;
+    }
+    fn parts(value: f64) -> (f64, i32) {
+        let (value, adjustment) = if value.abs() < f64::MIN_POSITIVE {
+            (value * 18_014_398_509_481_984.0, -54)
+        } else {
+            (value, 0)
+        };
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjustment;
+        let mantissa = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52));
+        (mantissa, exponent)
+    }
+    let (vm, ve) = parts(v);
+    let (pm, pe) = parts(projection);
+    let (bm, be) = parts(scale);
+    let (sm, se) = parts(sigma);
+    let (mantissa, adjustment) = parts(((vm * pm) * bm) / sm);
+    let exponent = ve + pe + be - se + adjustment;
+    if exponent > 1023 {
+        f64::INFINITY.copysign(mantissa)
+    } else if exponent < -1075 {
+        0.0_f64.copysign(mantissa)
+    } else if exponent < -1022 {
+        (mantissa * f64::MIN_POSITIVE) * 2.0_f64.powi(exponent + 1022)
+    } else {
+        mantissa * 2.0_f64.powi(exponent)
+    }
 }
 
 fn finite(values: &[f64], what: &str) -> Result<(), OptError> {
@@ -223,18 +410,22 @@ fn select_step(
 /// Minimize `0.5 * ||A*x - b||²` subject to `lb <= x <= ub`, retaining dense,
 /// CSR, or matrix-free storage throughout the solve.
 ///
-/// This is the linear TRF algorithm with LSMR subproblems (SciPy's
-/// `method="trf", lsq_solver="lsmr"`). The existing [`crate::lsq_linear`]
-/// uses dense BVLS. Supply CSR with [`LeastSquaresMatrix::Sparse`] or products
-/// with [`LeastSquaresMatrix::from_operator`]. Both forward and transpose
-/// products are required; no basis-vector probing or dense conversion occurs.
+/// This is the linear TRF algorithm. The default selects direct SVD for dense
+/// matrices and LSMR for CSR or matrix-free inputs, like SciPy's automatic
+/// `lsq_solver` selection. Set `options.solver` to select a backend explicitly.
+/// Exact solves use the original or augmented matrix, never normal equations.
+/// The existing [`crate::lsq_linear`] uses dense BVLS. Supply CSR with
+/// [`LeastSquaresMatrix::Sparse`] or products with
+/// [`LeastSquaresMatrix::from_operator`]. Both forward and transpose products
+/// are required for operators; no basis-vector probing or dense conversion occurs.
 ///
 /// Bounds may be infinite but must be strictly ordered, as in SciPy's TRF API.
 /// A matrix with rows but no columns has the empty solution and residual `-b`.
 /// Invalid inputs and operator failures return errors. Exhausted iteration
 /// budgets return a result with `success=false`; inspect `status`, `optimality`
 /// and `unbounded_sol` before accepting a fit. For SciPy's `lsmr_tol="auto"`,
-/// use [`lsq_linear_with_auto_lsmr`].
+/// use [`lsq_linear_with_auto_lsmr`]. LSMR-specific controls require the LSMR
+/// backend; combining them with an exact solve returns an option error.
 pub fn lsq_linear_with_options(
     a: &LeastSquaresMatrix,
     b: &[f64],
@@ -257,13 +448,16 @@ pub fn lsq_linear_with_auto_lsmr(
     b: &[f64],
     lb: &[f64],
     ub: &[f64],
-    options: LinearLeastSquaresOptions,
+    mut options: LinearLeastSquaresOptions,
 ) -> Result<LinearLeastSquaresResult, OptError> {
-    if options.lsmr_tol.is_some() {
+    if options.lsmr_tol.is_some() || options.solver == LinearLeastSquaresSolver::Exact {
         return Err(OptError::InvalidArgument {
-            detail: String::from("lsq_linear: auto LSMR and a fixed lsmr_tol are incompatible"),
+            detail: String::from(
+                "lsq_linear: auto LSMR is incompatible with a fixed lsmr_tol or exact solver",
+            ),
         });
     }
+    options.solver = LinearLeastSquaresSolver::Lsmr;
     solve_linear_trf(a, b, lb, ub, options, true)
 }
 
@@ -318,6 +512,23 @@ fn solve_linear_trf(
             detail: String::from("lsq_linear: non-finite matrix entries"),
         });
     }
+    let exact = match options.solver {
+        LinearLeastSquaresSolver::Auto => a.as_dense().is_some(),
+        LinearLeastSquaresSolver::Exact => {
+            if a.as_dense().is_none() {
+                return Err(OptError::InvalidArgument {
+                    detail: String::from("lsq_linear: exact solver requires a dense matrix"),
+                });
+            }
+            true
+        }
+        LinearLeastSquaresSolver::Lsmr => false,
+    };
+    if exact && (options.lsmr_tol.is_some() || options.lsmr_max_iter.is_some()) {
+        return Err(OptError::InvalidArgument {
+            detail: String::from("lsq_linear: LSMR controls require solver=Lsmr"),
+        });
+    }
     let initial_tolerance = options.lsmr_tol.unwrap_or(0.01 * options.tol);
     let linear_options = LsmrOptions {
         mode: options.mode,
@@ -326,16 +537,29 @@ fn solve_linear_trf(
         max_iter: options.lsmr_max_iter,
         ..LsmrOptions::default()
     };
-    let unbounded_sol = lsmr_with_options(a, b, linear_options)?;
-    finite(&unbounded_sol.solution, "unconstrained solution")?;
-    let feasible = in_bounds(&unbounded_sol.solution, lb, ub);
+    let unbounded_sol = if exact {
+        LinearLeastSquaresUnboundedResult::Exact(dense_minimum_norm(
+            a.as_dense().expect("validated dense exact matrix"),
+            b,
+            f64::EPSILON,
+        )?)
+    } else {
+        LinearLeastSquaresUnboundedResult::Lsmr(lsmr_with_options(a, b, linear_options)?)
+    };
+    finite(unbounded_sol.solution(), "unconstrained solution")?;
+    let feasible = in_bounds(unbounded_sol.solution(), lb, ub);
     // A truncated unconstrained solve is not a certificate of optimality merely
     // because it happens to be feasible. Continue refining it with the outer loop.
-    let solved = matches!(unbounded_sol.istop, 0 | 1 | 2 | 4 | 5);
+    let solved = match &unbounded_sol {
+        LinearLeastSquaresUnboundedResult::Exact(_) => true,
+        LinearLeastSquaresUnboundedResult::Lsmr(result) => {
+            matches!(result.istop, 0 | 1 | 2 | 4 | 5)
+        }
+    };
     let mut x = if feasible && solved {
-        unbounded_sol.solution.clone()
+        unbounded_sol.solution().to_vec()
     } else {
-        make_strictly_feasible(&reflect(&unbounded_sol.solution, lb, ub), lb, ub, 0.1)
+        make_strictly_feasible(&reflect(unbounded_sol.solution(), lb, ub), lb, ub, 0.1)
     };
     finite(&x, "initial feasible point")?;
     let mut r = residual(a, &x, b)?;
@@ -366,11 +590,6 @@ fn solve_linear_trf(
                     detail: String::from("lsq_linear: scaled matrix overflow"),
                 });
             }
-            let operator = AugmentedJacobian {
-                matrix: &scaled,
-                diagonal: &diagonal_root,
-                columns: n,
-            };
             let mut rhs = r.clone();
             rhs.resize(m + n, 0.0);
             let inner_tol = if auto_lsmr {
@@ -379,16 +598,35 @@ fn solve_linear_trf(
             } else {
                 initial_tolerance
             };
-            let direction = lsmr_with_options(
-                &operator,
-                &rhs,
-                LsmrOptions {
-                    atol: inner_tol,
-                    btol: inner_tol,
-                    ..linear_options
-                },
-            )?;
-            let step_h: Vec<f64> = direction.solution.iter().map(|value| -value).collect();
+            let direction = if exact {
+                let mut augmented = scaled
+                    .as_dense()
+                    .expect("dense column scaling preserves storage")
+                    .to_vec();
+                for (column, &weight) in diagonal_root.iter().enumerate() {
+                    let mut row = vec![0.0; n];
+                    row[column] = weight;
+                    augmented.push(row);
+                }
+                dense_minimum_norm(&augmented, &rhs, f64::EPSILON * m.max(n) as f64)?.solution
+            } else {
+                let operator = AugmentedJacobian {
+                    matrix: &scaled,
+                    diagonal: &diagonal_root,
+                    columns: n,
+                };
+                lsmr_with_options(
+                    &operator,
+                    &rhs,
+                    LsmrOptions {
+                        atol: inner_tol,
+                        btol: inner_tol,
+                        ..linear_options
+                    },
+                )?
+                .solution
+            };
+            let step_h: Vec<f64> = direction.iter().map(|value| -value).collect();
             let theta = 1.0 - 0.005_f64.min(g_norm);
             let step = select_step(
                 &x,

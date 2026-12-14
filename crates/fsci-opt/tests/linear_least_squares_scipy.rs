@@ -4,7 +4,8 @@
 //! Set FSCI_REQUIRE_SCIPY_ORACLE=1 to require pinned SciPy 1.17.1 / NumPy 2.4.3.
 
 use fsci_opt::{
-    LeastSquaresMatrix, LinearLeastSquaresOptions, OptError, lsq_linear, lsq_linear_with_auto_lsmr,
+    LeastSquaresMatrix, LinearLeastSquaresOptions, LinearLeastSquaresSolver,
+    LinearLeastSquaresUnboundedResult, OptError, lsq_linear, lsq_linear_with_auto_lsmr,
     lsq_linear_with_options,
 };
 use fsci_sparse::{CsrMatrix, DenseLinearOperator, LinearOperator, Shape2D, SparseResult};
@@ -102,6 +103,7 @@ fn adaptive_lsmr_changes_inner_accuracy_and_converges_to_the_box_solution() {
     let lb = [0.0; 3];
     let ub = [1.0; 3];
     let single_step = LinearLeastSquaresOptions {
+        solver: LinearLeastSquaresSolver::Lsmr,
         max_iter: 1,
         ..Default::default()
     };
@@ -156,6 +158,7 @@ fn linear_trf_reflected_steps_preserve_finite_large_scale_problems() {
                 &[0.0; 2],
                 &[1.0; 2],
                 LinearLeastSquaresOptions {
+                    solver: LinearLeastSquaresSolver::Lsmr,
                     tol: 1e-12,
                     lsmr_tol: Some(1e-14),
                     lsmr_max_iter: Some(8),
@@ -274,13 +277,17 @@ fn linear_trf_reports_limits_and_rejects_invalid_or_partial_products() {
         &[f64::NEG_INFINITY; 3],
         &[f64::INFINITY; 3],
         LinearLeastSquaresOptions {
+            solver: LinearLeastSquaresSolver::Lsmr,
             max_iter: 1,
             lsmr_max_iter: Some(1),
             ..Default::default()
         },
     )
     .unwrap();
-    assert_eq!(incomplete.unbounded_sol.istop, 7);
+    let LinearLeastSquaresUnboundedResult::Lsmr(unbounded) = &incomplete.unbounded_sol else {
+        panic!("explicit LSMR must retain iterative diagnostics");
+    };
+    assert_eq!(unbounded.istop, 7);
     assert!(
         !incomplete.success,
         "a feasible truncated solve is not an optimum: {incomplete:?}"
@@ -359,7 +366,7 @@ fn linear_trf_reports_limits_and_rejects_invalid_or_partial_products() {
 }
 
 #[test]
-fn linear_trf_sparse_and_operator_against_live_scipy() {
+fn linear_trf_dense_sparse_and_operator_against_live_scipy() {
     #[derive(serde::Serialize)]
     struct Case {
         name: String,
@@ -376,6 +383,8 @@ fn linear_trf_sparse_and_operator_against_live_scipy() {
         x: Vec<f64>,
         cost: f64,
         success: bool,
+        rank: Option<usize>,
+        singular_values: Option<Vec<f64>>,
     }
 
     #[derive(serde::Deserialize)]
@@ -509,6 +518,11 @@ for case in json.loads(sys.argv[1]):
                          lsq_solver='lsmr', tol=1e-12, lsmr_tol='auto' if case['auto_lsmr'] else 1e-14,
                          max_iter=500, lsmr_maxiter=4*a.shape[1])
         comparisons.append(dict(x=fit.x.tolist(), cost=float(fit.cost), success=bool(fit.success)))
+    fit = lsq_linear(a, b, bounds=(lower, upper), method='trf',
+                     lsq_solver='exact', tol=1e-12, max_iter=500)
+    comparisons.append(dict(x=fit.x.tolist(), cost=float(fit.cost), success=bool(fit.success),
+                            rank=int(fit.unbounded_sol[2]),
+                            singular_values=fit.unbounded_sol[3].tolist()))
     rows.append(comparisons)
 print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows), allow_nan=False))
 "#;
@@ -538,13 +552,15 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
             .iter()
             .map(|x| x.unwrap_or(f64::INFINITY))
             .collect();
-        assert_eq!(references.len(), 3);
+        assert_eq!(references.len(), 4);
         for (representation, (matrix, reference)) in representations(&case.a)
             .into_iter()
+            .chain(std::iter::once(LeastSquaresMatrix::Dense(case.a.clone())))
             .zip(references)
             .enumerate()
         {
-            let solve = if case.auto_lsmr {
+            let exact = representation == 3;
+            let solve = if case.auto_lsmr && !exact {
                 lsq_linear_with_auto_lsmr
             } else {
                 lsq_linear_with_options
@@ -555,10 +571,15 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
                 &lower,
                 &upper,
                 LinearLeastSquaresOptions {
+                    solver: if exact {
+                        LinearLeastSquaresSolver::Exact
+                    } else {
+                        LinearLeastSquaresSolver::Lsmr
+                    },
                     tol: 1e-12,
                     max_iter: 500,
-                    lsmr_tol: (!case.auto_lsmr).then_some(1e-14),
-                    lsmr_max_iter: Some(4 * lower.len()),
+                    lsmr_tol: (!case.auto_lsmr && !exact).then_some(1e-14),
+                    lsmr_max_iter: (!exact).then_some(4 * lower.len()),
                     ..Default::default()
                 },
             )
@@ -569,6 +590,24 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
                 case.name
             );
             assert!(fit.success, "{}[{representation}]: {fit:?}", case.name);
+            if exact {
+                let LinearLeastSquaresUnboundedResult::Exact(initial) = &fit.unbounded_sol else {
+                    panic!("exact backend must return decomposition diagnostics");
+                };
+                assert_eq!(Some(initial.rank), reference.rank, "{}", case.name);
+                let expected = reference
+                    .singular_values
+                    .as_ref()
+                    .expect("SciPy singular values");
+                assert_eq!(initial.singular_values.len(), expected.len());
+                for (&got, &want) in initial.singular_values.iter().zip(expected) {
+                    assert!(
+                        (got - want).abs() <= 2e-12 * expected[0].max(f64::MIN_POSITIVE),
+                        "{}: singular value {got:e} != {want:e}",
+                        case.name
+                    );
+                }
+            }
             assert!(
                 (fit.cost - reference.cost).abs() < 2e-10 * (1.0 + reference.cost),
                 "{}[{representation}]: cost {} != {}",
@@ -611,7 +650,7 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
             compared += 1;
         }
     }
-    assert_eq!(compared, 72);
+    assert_eq!(compared, 96);
     eprintln!(
         "linear TRF: compared {compared} cases against SciPy {} / NumPy {}",
         oracle.scipy, oracle.numpy
@@ -985,4 +1024,232 @@ print(json.dumps(dict(scipy=scipy.__version__, numpy=np.__version__, rows=rows),
         "lsq_linear: compared {compared} cases against scale-normalized SciPy {} / NumPy {}; raw oracle nonconvergences = {raw_failures}",
         oracle.scipy, oracle.numpy
     );
+}
+
+#[test]
+fn linear_exact_preserves_weak_identifiable_directions_and_rank() {
+    for weak in [1e-12, 3e-16] {
+        let matrix = LeastSquaresMatrix::Dense(vec![
+            vec![1.0, 0.0],
+            vec![0.0, weak],
+            vec![0.0, 0.0],
+            vec![0.0, 0.0],
+        ]);
+        for solver in [
+            LinearLeastSquaresSolver::Auto,
+            LinearLeastSquaresSolver::Exact,
+        ] {
+            let fit = lsq_linear_with_options(
+                &matrix,
+                &[1.0, weak, 0.0, 0.0],
+                &[f64::NEG_INFINITY; 2],
+                &[f64::INFINITY; 2],
+                LinearLeastSquaresOptions {
+                    solver,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(fit.success, "{fit:?}");
+            assert_eq!(fit.status, 3);
+            assert_eq!(fit.nit, 0);
+            assert!((fit.x[0] - 1.0).abs() < 2e-14, "{fit:?}");
+            assert!((fit.x[1] - 1.0).abs() < 2e-14, "{fit:?}");
+            let LinearLeastSquaresUnboundedResult::Exact(initial) = &fit.unbounded_sol else {
+                panic!("dense automatic selection must use the exact backend");
+            };
+            // The initial solve uses epsilon, not epsilon * max(m, n).
+            assert_eq!(initial.rank, 2);
+            assert_eq!(initial.singular_values, vec![1.0, weak]);
+            assert_eq!(initial.solution.as_slice(), fit.unbounded_sol.solution());
+        }
+    }
+
+    // Iterative residual tolerances can accept the weak direction before its
+    // parameter is resolved. This was also the old dense default behavior.
+    let iterative = lsq_linear_with_options(
+        &LeastSquaresMatrix::Dense(vec![vec![1.0, 0.0], vec![0.0, 1e-12]]),
+        &[1.0, 1e-12],
+        &[f64::NEG_INFINITY; 2],
+        &[f64::INFINITY; 2],
+        LinearLeastSquaresOptions {
+            solver: LinearLeastSquaresSolver::Lsmr,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((iterative.x[1] - 1.0).abs() > 0.5, "{iterative:?}");
+}
+
+#[test]
+fn linear_exact_handles_minimum_norm_zero_rhs_and_irreducible_residuals() {
+    let wide = LeastSquaresMatrix::Dense(vec![vec![1.0, 0.0, 1.0], vec![0.0, 1.0, 1.0]]);
+    let fit = lsq_linear_with_options(
+        &wide,
+        &[1.0, 2.0],
+        &[f64::NEG_INFINITY; 3],
+        &[f64::INFINITY; 3],
+        Default::default(),
+    )
+    .unwrap();
+    for (&got, expected) in fit.x.iter().zip([0.0, 1.0, 1.0]) {
+        assert!((got - expected).abs() < 2e-13, "{fit:?}");
+    }
+    // Orthogonality to the null vector (-1,-1,1) certifies minimum norm,
+    // independently of the residual check.
+    assert!((-fit.x[0] - fit.x[1] + fit.x[2]).abs() < 2e-13);
+
+    let zero_rhs = lsq_linear_with_options(
+        &LeastSquaresMatrix::Dense(vec![vec![2.0, 0.0], vec![0.0, 0.5]]),
+        &[0.0; 2],
+        &[-1.0; 2],
+        &[1.0; 2],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(zero_rhs.x, vec![0.0; 2]);
+    let LinearLeastSquaresUnboundedResult::Exact(initial) = zero_rhs.unbounded_sol else {
+        panic!("expected SVD diagnostics");
+    };
+    assert_eq!(initial.rank, 2);
+    assert_eq!(initial.singular_values, vec![2.0, 0.5]);
+
+    let fit = lsq_linear_with_options(
+        &LeastSquaresMatrix::Dense(vec![vec![1e-200], vec![0.0]]),
+        &[1e-200, 1e154],
+        &[f64::NEG_INFINITY],
+        &[f64::INFINITY],
+        Default::default(),
+    )
+    .unwrap();
+    // Normalizing all of b by its largest value would erase the fitted entry.
+    assert!(fit.success);
+    assert!((fit.x[0] - 1.0).abs() < 2e-14, "{fit:?}");
+    assert_eq!(fit.fun[0], 0.0);
+    assert_eq!(fit.fun[1], -1e154);
+    assert!((fit.cost / 5e307 - 1.0).abs() < 4e-15);
+}
+
+#[test]
+fn linear_exact_augmented_steps_solve_correlated_active_bounds() {
+    let coefficients = [[1.0, 2.0], [2.0, 3.0], [2.0, -1.0]];
+    for scale in [1.0, 1e60, 1e100, 1e150] {
+        let matrix = LeastSquaresMatrix::Dense(
+            coefficients
+                .iter()
+                .map(|row| row.iter().map(|value| value * scale).collect())
+                .collect(),
+        );
+        let rhs: Vec<f64> = [-6.0, 2.0, 6.0].iter().map(|value| value * scale).collect();
+        let fit = lsq_linear_with_options(
+            &matrix,
+            &rhs,
+            &[0.0; 2],
+            &[1.0; 2],
+            LinearLeastSquaresOptions {
+                solver: LinearLeastSquaresSolver::Exact,
+                tol: 1e-12,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fit.success && fit.nit > 0, "scale={scale:e}: {fit:?}");
+        assert!((fit.x[0] - 1.0).abs() < 1e-10, "{fit:?}");
+        assert!(fit.x[1].abs() < 1e-10, "{fit:?}");
+        assert_eq!(fit.active_mask, vec![1, -1]);
+        assert!(((fit.cost / scale) / scale - 32.5).abs() < 1e-9);
+        assert!(((fit.grad[0] / scale) / scale + 1.0).abs() < 1e-9);
+        assert!(((fit.grad[1] / scale) / scale - 18.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn linear_exact_rejects_sparse_operators_and_incompatible_controls() {
+    struct NoProducts;
+    impl LinearOperator for NoProducts {
+        fn shape(&self) -> Shape2D {
+            Shape2D::new(2, 2)
+        }
+
+        fn matvec_into(&self, _: &[f64], _: &mut [f64]) -> SparseResult<()> {
+            panic!("invalid exact backend must be rejected before operator evaluation")
+        }
+
+        fn rmatvec_into(&self, _: &[f64], _: &mut [f64]) -> SparseResult<()> {
+            panic!("invalid exact backend must be rejected before operator evaluation")
+        }
+
+        fn to_dense(&self) -> SparseResult<Vec<Vec<f64>>> {
+            panic!("exact selection must never materialize an operator")
+        }
+    }
+
+    let rows = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    for matrix in [
+        sparse_matrix(&rows),
+        LeastSquaresMatrix::from_operator(NoProducts),
+    ] {
+        let error = lsq_linear_with_options(
+            &matrix,
+            &[1.0; 2],
+            &[-2.0; 2],
+            &[2.0; 2],
+            LinearLeastSquaresOptions {
+                solver: LinearLeastSquaresSolver::Exact,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, OptError::InvalidArgument { .. }));
+    }
+    let matrix = LeastSquaresMatrix::Dense(rows);
+    for options in [
+        LinearLeastSquaresOptions {
+            solver: LinearLeastSquaresSolver::Exact,
+            lsmr_tol: Some(1e-8),
+            ..Default::default()
+        },
+        LinearLeastSquaresOptions {
+            solver: LinearLeastSquaresSolver::Exact,
+            lsmr_max_iter: Some(5),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            lsq_linear_with_options(&matrix, &[1.0; 2], &[-2.0; 2], &[2.0; 2], options),
+            Err(OptError::InvalidArgument { .. })
+        ));
+    }
+    assert!(matches!(
+        lsq_linear_with_auto_lsmr(
+            &matrix,
+            &[1.0; 2],
+            &[-2.0; 2],
+            &[2.0; 2],
+            LinearLeastSquaresOptions {
+                solver: LinearLeastSquaresSolver::Exact,
+                ..Default::default()
+            },
+        ),
+        Err(OptError::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn linear_exact_preserves_a_representable_subnormal_solution() {
+    let smallest = f64::from_bits(1);
+    let fit = lsq_linear_with_options(
+        &LeastSquaresMatrix::Dense(vec![vec![1.0]; 4]),
+        &[smallest; 4],
+        &[f64::NEG_INFINITY],
+        &[f64::INFINITY],
+        Default::default(),
+    )
+    .unwrap();
+    // Each unscaled U^T*b term is 0.5*smallest and rounds to zero,
+    // while the exact least-squares solution itself is representable.
+    assert_eq!(fit.x[0].to_bits(), smallest.to_bits());
+    assert_eq!(fit.fun, vec![0.0; 4]);
+    assert_eq!(fit.cost, 0.0);
+    assert!(fit.success);
 }
