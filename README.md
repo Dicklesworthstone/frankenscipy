@@ -630,8 +630,9 @@ Many of these closed forms have a live-SciPy differential test; coverage is per 
 
 ### Multivariate Student-t probabilities
 
-`MultivariateT` supports joint CDFs and rectangle probabilities for finite positive
-degrees of freedom and positive-definite shape matrices:
+`MultivariateT` supports joint CDFs and rectangle probabilities for positive
+degrees of freedom and positive-definite shape matrices. Setting `df` to
+`f64::INFINITY` selects the multivariate normal limit:
 
 ```rust
 use fsci_stats::{MultivariateT, MultivariateTCdfOptions};
@@ -656,8 +657,11 @@ let estimate = distribution.cdf_with_options(
 # Ok::<(), fsci_stats::StatsError>(())
 ```
 
-The matrix is the distribution's **shape**, not its covariance; diagonal shape
-still gives dependent Student-t coordinates through their common random scale.
+For finite degrees of freedom, the matrix is the distribution's **shape**, not
+its covariance; diagonal shape still gives dependent Student-t coordinates
+through their common random scale. At infinite degrees of freedom, `shape` is
+the normal covariance and diagonal matrices give independent coordinates,
+whose rectangle probabilities are computed as products of univariate masses.
 Unbounded coordinates integrate out exactly. The remaining integral uses the
 conditional Student-t distribution, with adaptive quadrature for two coordinates
 and eight independently shifted Sobol nets for three through 33 coordinates.
@@ -673,8 +677,9 @@ events. It is not a guaranteed bound. Narrow conditional scales, including nearl
 singular correlations, prevent a convergence claim until sufficiently resolved.
 Inspect `converged` and increase `max_points` when needed. A fixed
 seed reproduces this implementation's integration points; it does not reproduce
-NumPy's random stream. Singular shapes and infinite degrees of freedom remain
-outside `MultivariateT`'s constructor contract.
+NumPy's random stream. Singular shapes remain outside `MultivariateT`'s
+constructor contract. The Gaussian limit also applies to densities, batch
+densities, covariance, entropy, marginals, and random sampling.
 
 ### Comparison with the prior Rust numerical ecosystem
 

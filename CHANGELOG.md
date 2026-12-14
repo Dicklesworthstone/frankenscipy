@@ -6,6 +6,11 @@ Commits after the 0.5.2 release commit (`620d9a77e`).
 
 ### Added
 
+- **`fsci-stats`:** `MultivariateT` accepts positive infinite degrees of freedom
+  as the Gaussian limit, including CDFs, rectangle probabilities, scalar and
+  batch densities, covariance, entropy, marginals, and random sampling. Gaussian
+  diagonal probabilities reduce to independent univariate masses; correlated
+  probabilities retain the integration budget and convergence diagnostics.
 - **`fsci-stats`:** `MultivariateT::cdf` and `cdf_between`, with numerical
   integration of conditional Student-t probabilities, exact univariate marginal
   reduction, reproducible integration seeds, and `_with_options` variants exposing

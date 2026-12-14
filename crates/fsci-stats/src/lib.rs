@@ -9616,7 +9616,8 @@ pub struct MultivariateT {
 
 impl MultivariateT {
     /// Create the distribution with location `loc`, positive-definite `shape`
-    /// matrix, and `df` degrees of freedom.
+    /// matrix, and positive `df` degrees of freedom. Positive infinity selects
+    /// the multivariate normal limit with covariance equal to `shape`.
     pub fn new(loc: &[f64], shape: &[Vec<f64>], df: f64) -> Result<Self, StatsError> {
         if loc.is_empty() {
             return Err(StatsError::InvalidArgument(
@@ -9631,9 +9632,9 @@ impl MultivariateT {
                 "shape dimension must match loc".to_string(),
             ));
         }
-        if !df.is_finite() || df <= 0.0 {
+        if df.is_nan() || df <= 0.0 {
             return Err(StatsError::InvalidArgument(format!(
-                "df must be positive and finite, got {df}"
+                "df must be positive (infinity is the normal limit), got {df}"
             )));
         }
         for (i, row_i) in shape.iter().enumerate() {
@@ -9688,9 +9689,9 @@ impl MultivariateT {
                 loc.len()
             )));
         }
-        if !df.is_finite() || df <= 0.0 {
+        if df.is_nan() || df <= 0.0 {
             return Err(StatsError::InvalidArgument(format!(
-                "df must be positive and finite, got {df}"
+                "df must be positive (infinity is the normal limit), got {df}"
             )));
         }
 
@@ -9756,8 +9757,12 @@ impl MultivariateT {
     }
 
     /// Covariance matrix: defined as `(df / (df - 2)) * shape` for `df > 2`.
+    /// At infinite degrees of freedom this is exactly `shape`.
     /// Returns `None` if `df <= 2` as covariance is undefined / infinite.
     pub fn cov(&self) -> Option<Vec<Vec<f64>>> {
+        if self.df == f64::INFINITY {
+            return Some(self.shape.clone());
+        }
         if self.df > 2.0 {
             let scale = self.df / (self.df - 2.0);
             let cov = self
@@ -9775,6 +9780,9 @@ impl MultivariateT {
     pub fn entropy(&self) -> f64 {
         let dim = self.loc.len() as f64;
         let df = self.df;
+        if df == f64::INFINITY {
+            return 0.5 * (dim * (1.0 + (2.0 * PI).ln()) + self.log_det);
+        }
         let shape_term = 0.5 * self.log_det;
         let threshold = dim * 100.0 * 4.0 / (dim.ln() + 1.0);
         if df >= threshold {
@@ -9825,6 +9833,9 @@ impl MultivariateT {
         let maha = self.mahalanobis_squared(x)?;
         let p = self.loc.len() as f64;
         let df = self.df;
+        if df == f64::INFINITY {
+            return Ok(-0.5 * (p * (2.0 * PI).ln() + self.log_det + maha));
+        }
         let pi = std::f64::consts::PI;
         let logpdf = ln_gamma(0.5 * (df + p))
             - ln_gamma(0.5 * df)
@@ -9845,8 +9856,9 @@ impl MultivariateT {
     /// and conditional Student-t quasi-Monte Carlo integration otherwise. The
     /// shared scale of the Student-t distribution is retained even for diagonal
     /// shape matrices. Bounds may be infinite; NaNs and wrong dimensions are
-    /// errors. The existing finite-positive-df, positive-definite-shape contract
-    /// of [`new`](Self::new) applies.
+    /// errors. Infinite degrees of freedom use conditional normal probabilities;
+    /// a diagonal shape then gives independent coordinates. Shape matrices must
+    /// be positive definite, as required by [`new`](Self::new).
     ///
     /// This returns the best estimate at the default work budget. Use
     /// [`cdf_with_options`](Self::cdf_with_options) to inspect the error estimate
@@ -9957,6 +9969,19 @@ impl MultivariateT {
             let value = multivariate_t_interval(self.df, a[i], b[i]).1;
             return multivariate_t_checked_result(MultivariateTCdfResult::exact(value));
         }
+        if self.df == f64::INFINITY
+            && indices
+                .iter()
+                .all(|&i| indices.iter().all(|&j| i == j || self.shape[i][j] == 0.0))
+        {
+            // Independence is valid only in the Gaussian limit. At finite df
+            // even a diagonal shape retains a shared random scale.
+            let value = indices
+                .iter()
+                .map(|&i| multivariate_t_interval(self.df, a[i], b[i]).1)
+                .product();
+            return multivariate_t_checked_result(MultivariateTCdfResult::exact(value));
+        }
         let correlation: Vec<Vec<f64>> = indices
             .iter()
             .map(|&i| {
@@ -10007,10 +10032,14 @@ impl MultivariateT {
         let pi = std::f64::consts::PI;
         // Hoisted constant: lgamma(½(df+p)) − lgamma(½df) − ½p(ln df + ln π) − ½log_det,
         // evaluated in the same left-to-right order as the scalar `logpdf`.
-        let const_part = ln_gamma(0.5 * (df + p))
-            - ln_gamma(0.5 * df)
-            - 0.5 * p * (df.ln() + pi.ln())
-            - 0.5 * self.log_det;
+        let const_part = if df == f64::INFINITY {
+            p * (2.0 * PI).ln() + self.log_det
+        } else {
+            ln_gamma(0.5 * (df + p))
+                - ln_gamma(0.5 * df)
+                - 0.5 * p * (df.ln() + pi.ln())
+                - 0.5 * self.log_det
+        };
         // Batch Mahalanobis via ONE multi-RHS forward substitution per chunk
         // (acc[p] = Σ_{k<i} L[i][k]·w[k][p]; w[i][p] = (xₚ[i] − loc[i] − acc[p]) /
         // L[i][i]), inner per-point loops contiguous so they vectorize across
@@ -10041,7 +10070,11 @@ impl MultivariateT {
             (0..b)
                 .map(|pp| {
                     let maha: f64 = (0..n).map(|i| w[i][pp] * w[i][pp]).sum();
-                    const_part - 0.5 * (df + p) * (1.0 + maha / df).ln()
+                    if df == f64::INFINITY {
+                        -0.5 * (const_part + maha)
+                    } else {
+                        const_part - 0.5 * (df + p) * (1.0 + maha / df).ln()
+                    }
                 })
                 .collect()
         };
@@ -10112,6 +10145,9 @@ impl MultivariateT {
 /// overflow. The leading incomplete-beta tail is used only when its argument
 /// itself underflows; omitted corrections are then below floating-point range.
 fn multivariate_t_cdf_1d(df: f64, x: f64) -> f64 {
+    if df == f64::INFINITY {
+        return fsci_special::ndtr_scalar(x);
+    }
     if x == f64::NEG_INFINITY {
         return 0.0;
     }
@@ -10155,7 +10191,11 @@ fn multivariate_t_interval(df: f64, lower: f64, upper: f64) -> (f64, f64, bool) 
     } else {
         a.abs().min(b.abs())
     };
-    let narrow_scale = df.sqrt().hypot(nearest) / (df + 1.0).sqrt();
+    let narrow_scale = if df == f64::INFINITY {
+        1.0 / (1.0 + nearest)
+    } else {
+        df.sqrt().hypot(nearest) / (df + 1.0).sqrt()
+    };
     let width = if delta > 0.0 && delta.is_finite() && delta <= 1e-5 * narrow_scale {
         // Subtracting even stable CDFs loses narrow intervals near the median
         // (F(1e-20)-F(0) rounds to zero). On this local density scale Simpson's
@@ -10230,9 +10270,12 @@ impl MultivariateTIntegrand {
                 if !center.is_finite() {
                     continue;
                 }
-                let mut step = self.df.sqrt().hypot(center) / (self.df + 1.0).sqrt()
-                    * self.chol[1][1]
-                    / rho.abs();
+                let scale = if self.df == f64::INFINITY {
+                    1.0
+                } else {
+                    self.df.sqrt().hypot(center) / (self.df + 1.0).sqrt()
+                };
+                let mut step = scale * self.chol[1][1] / rho.abs();
                 points.push(to_unit(center));
                 let mut remainder = width;
                 for _ in 0..512 {
@@ -10296,6 +10339,9 @@ impl MultivariateTIntegrand {
     }
 
     fn evaluate(&self, point: &[f64], normalized: &mut [f64]) -> f64 {
+        if self.df == f64::INFINITY {
+            return self.evaluate_normal(point, normalized);
+        }
         normalized.fill(0.0);
         let mut inv_radius = 1.0 / self.df.sqrt();
         let mut weight = 1.0;
@@ -10344,6 +10390,46 @@ impl MultivariateTIntegrand {
                 t / radius
             };
             inv_radius *= shrink;
+        }
+        weight
+    }
+
+    /// In the Gaussian limit the Cholesky innovations are independent standard
+    /// normals, with no random radial scale or changing degrees of freedom.
+    fn evaluate_normal(&self, point: &[f64], innovations: &mut [f64]) -> f64 {
+        let mut weight = 1.0;
+        for i in 0..self.lower.len() {
+            let shift = (0..i)
+                .map(|j| self.chol[i][j] * innovations[j])
+                .sum::<f64>();
+            let (start, width, reflected) = multivariate_t_interval(
+                f64::INFINITY,
+                (self.lower[i] - shift) / self.chol[i][i],
+                (self.upper[i] - shift) / self.chol[i][i],
+            );
+            weight *= width;
+            if weight == 0.0 || i + 1 == self.lower.len() {
+                return weight;
+            }
+            let u = point[i];
+            let p = start + u * width;
+            // Keep endpoint rounding and subnormal tail interpolation from
+            // producing infinite innovations (and subsequent 0 * infinity).
+            let z = if p <= 0.0 {
+                fsci_special::ndtri_exp_scalar(width.ln() + u.max(f64::MIN_POSITIVE).ln())
+            } else if p >= 1.0 {
+                let tail = (1.0 - start - width).max(0.0) + (1.0 - u) * width;
+                if tail > 0.0 {
+                    -fsci_special::ndtri_scalar(tail)
+                } else {
+                    -fsci_special::ndtri_exp_scalar(
+                        width.ln() + (1.0 - u).max(f64::MIN_POSITIVE).ln(),
+                    )
+                }
+            } else {
+                fsci_special::ndtri_scalar(p)
+            };
+            innovations[i] = if reflected { -z } else { z };
         }
         weight
     }
@@ -76931,6 +77017,445 @@ mod tests {
         assert!(result.error / result.value > 1e-4);
         assert!(!result.converged);
         assert_eq!(result.evaluations, 256);
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_density_moments_and_marginals() {
+        let loc = [0.5, -1.0, 2.0];
+        let shape = [
+            vec![2.0, 0.5, 0.0],
+            vec![0.5, 1.0, 0.25],
+            vec![0.0, 0.25, 3.0],
+        ];
+        let distribution = MultivariateT::new(&loc, &shape, f64::INFINITY).unwrap();
+        assert_eq!(distribution.df(), f64::INFINITY);
+        assert_eq!(distribution.mean(), loc.to_vec());
+        assert_eq!(distribution.cov().unwrap(), shape.to_vec());
+        // det(shape)=41/8, so the Gaussian entropy is known in closed form.
+        let expected_entropy = 1.5 * (1.0 + (2.0 * PI).ln()) + 0.5 * (41.0_f64 / 8.0).ln();
+        assert_close(
+            distribution.entropy(),
+            expected_entropy,
+            2e-13,
+            "Gaussian entropy",
+        );
+
+        // scipy 1.17.0 stats.multivariate_normal(mean=loc,cov=shape).
+        // Its multivariate_t(loc,shape,df=np.inf) gives the same references.
+        let xs = [loc.to_vec(), vec![1.0, 0.5, -1.0], vec![-2.0, -3.0, 5.0]];
+        let expected_logpdf = [-3.573880862126254, -6.6821125694433245, -8.182112569443323];
+        let expected_pdf = [
+            0.028046796449035787,
+            0.0012531278546546022,
+            0.0002796106188955402,
+        ];
+        let logpdfs = distribution.logpdf_many(&xs).unwrap();
+        let pdfs = distribution.pdf_many(&xs).unwrap();
+        for i in 0..xs.len() {
+            assert_close(
+                distribution.logpdf(&xs[i]).unwrap(),
+                expected_logpdf[i],
+                2e-12,
+                "Gaussian logpdf",
+            );
+            assert_close(
+                distribution.pdf(&xs[i]).unwrap(),
+                expected_pdf[i],
+                2e-14,
+                "Gaussian pdf",
+            );
+            assert_close(
+                logpdfs[i],
+                expected_logpdf[i],
+                2e-12,
+                "Gaussian batch logpdf",
+            );
+            assert_close(pdfs[i], expected_pdf[i], 2e-14, "Gaussian batch pdf");
+        }
+        assert!(distribution.pdf_many(&[]).unwrap().is_empty());
+        assert!(distribution.logpdf_many(&[]).unwrap().is_empty());
+        assert!(distribution.pdf(&[0.0; 2]).is_err());
+        assert!(distribution.logpdf_many(&[vec![0.0; 2]]).is_err());
+
+        let marginal = distribution.marginal(&[2, 0]).unwrap();
+        assert_eq!(marginal.df(), f64::INFINITY);
+        assert_eq!(marginal.loc(), &[2.0, 0.5]);
+        assert_eq!(marginal.shape(), &[vec![3.0, 0.0], vec![0.0, 2.0]]);
+        assert_close(
+            marginal.pdf(&[2.0, 0.5]).unwrap(),
+            1.0 / (2.0 * PI * 6.0_f64.sqrt()),
+            2e-14,
+            "Gaussian marginal pdf",
+        );
+        assert_close(
+            marginal.cdf(&[2.0, 0.5]).unwrap(),
+            0.25,
+            2e-14,
+            "Gaussian marginal CDF",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_batch_density_handles_parallel_work() {
+        // Dimension >=5 and 8192*6*6 > 2^18 exercise the batch work gate.
+        // For x=(z,...,z), log N_6(x;0,I)=-3*(log(2*pi)+z*z).
+        let mut shape = vec![vec![0.0; 6]; 6];
+        for (i, row) in shape.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        let distribution = MultivariateT::new(&[0.0; 6], &shape, f64::INFINITY).unwrap();
+        let xs: Vec<Vec<f64>> = (0..8192)
+            .map(|i| vec![((i % 127) as f64 - 63.0) / 32.0; 6])
+            .collect();
+        let logpdfs = distribution.logpdf_many(&xs).unwrap();
+        let pdfs = distribution.pdf_many(&xs).unwrap();
+        for ((x, logpdf), pdf) in xs.iter().zip(logpdfs).zip(pdfs) {
+            let expected = -3.0 * ((2.0 * PI).ln() + x[0] * x[0]);
+            assert_close(logpdf, expected, 2e-12, "Gaussian batched density formula");
+            assert_close(
+                pdf,
+                expected.exp(),
+                2e-14,
+                "Gaussian batched density formula",
+            );
+            assert_eq!(logpdf.to_bits(), distribution.logpdf(x).unwrap().to_bits());
+        }
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_sampling_has_normal_moments() {
+        let loc = [0.5, -1.0, 2.0];
+        let shape = [
+            vec![2.0, 0.5, 0.0],
+            vec![0.5, 1.0, 0.25],
+            vec![0.0, 0.25, 3.0],
+        ];
+        let distribution = MultivariateT::new(&loc, &shape, f64::INFINITY).unwrap();
+        let mut rng = StdRng::seed_from_u64(20261214);
+        assert!(distribution.rvs(0, &mut rng).is_empty());
+        let samples = distribution.rvs(12_000, &mut rng);
+        assert_eq!(samples.len(), 12_000);
+        let mut repeated_rng = StdRng::seed_from_u64(20261214);
+        assert_eq!(
+            distribution.rvs(16, &mut repeated_rng),
+            samples[..16].to_vec()
+        );
+        let mut means = [0.0; 3];
+        for sample in &samples {
+            assert_eq!(sample.len(), 3);
+            for (mean, value) in means.iter_mut().zip(sample) {
+                assert!(value.is_finite());
+                *mean += value / samples.len() as f64;
+            }
+        }
+        for i in 0..3 {
+            assert!((means[i] - loc[i]).abs() < 6.0 * (shape[i][i] / samples.len() as f64).sqrt());
+            for j in 0..3 {
+                let covariance = samples
+                    .iter()
+                    .map(|x| (x[i] - means[i]) * (x[j] - means[j]))
+                    .sum::<f64>()
+                    / samples.len() as f64;
+                // Gaussian covariance-estimator standard error; six sigma
+                // leaves a wide, source-independent stochastic tolerance.
+                let error = ((shape[i][j].powi(2) + shape[i][i] * shape[j][j])
+                    / samples.len() as f64)
+                    .sqrt();
+                assert!((covariance - shape[i][j]).abs() < 6.0 * error);
+            }
+        }
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_independent_cdf_and_rectangle() {
+        let loc = [1.0, -2.0, 0.5];
+        let covariance = Covariance::from_diagonal(&[4.0, 0.25, 9.0]).unwrap();
+        let distribution =
+            MultivariateT::from_covariance(&loc, &covariance, f64::INFINITY).unwrap();
+        assert_eq!(
+            distribution.cov().unwrap(),
+            covariance.covariance().to_vec()
+        );
+        // Unlike finite-df t coordinates, diagonal Gaussian coordinates are
+        // independent. References are scipy.special.ndtr at the standardized
+        // bounds .5,-1,1 and intervals [-.5,1],[-1,.5],[-2,1.5].
+        let expected = 0.6914624612740131 * 0.15865525393145707 * 0.8413447460685429;
+        let result = distribution
+            .cdf_with_options(
+                &[2.0, -2.5, 3.5],
+                MultivariateTCdfOptions {
+                    max_points: 512,
+                    abs_tol: 1e-12,
+                    rel_tol: 1e-12,
+                    seed: 419,
+                },
+            )
+            .unwrap();
+        assert_close(
+            result.value,
+            expected,
+            2e-12,
+            "independent Gaussian product CDF",
+        );
+        assert!(result.converged && result.error.is_finite());
+        assert!(result.evaluations <= 512);
+        let expected_rectangle = (0.8413447460685429 - 0.3085375387259869)
+            * (0.6914624612740131 - 0.15865525393145707)
+            * (0.9331927987311419 - 0.022750131948179195);
+        assert_close(
+            distribution
+                .cdf_between(&[0.0, -2.5, -5.5], &[3.0, -1.75, 5.0])
+                .unwrap(),
+            expected_rectangle,
+            2e-12,
+            "independent Gaussian rectangle",
+        );
+        assert_close(
+            distribution.cdf(&loc).unwrap(),
+            0.125,
+            2e-14,
+            "independent Gaussian orthant",
+        );
+        assert_eq!(distribution.cdf(&[f64::INFINITY; 3]).unwrap(), 1.0);
+        assert_eq!(
+            distribution.cdf(&[0.0, f64::NEG_INFINITY, 0.0]).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            distribution
+                .cdf(&[f64::INFINITY, loc[1], f64::INFINITY])
+                .unwrap(),
+            0.5
+        );
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_correlated_bivariate_probabilities() {
+        for rho in [-1.0_f64 + 1e-10, -0.8, 0.0, 0.6, 1.0 - 1e-10] {
+            let distribution = MultivariateT::new(
+                &[1.0, -2.0],
+                &[vec![4.0, 6.0 * rho], vec![6.0 * rho, 9.0]],
+                f64::INFINITY,
+            )
+            .unwrap();
+            let expected = 0.25 + rho.asin() / (2.0 * PI);
+            assert_close(
+                distribution.cdf(&[1.0, -2.0]).unwrap(),
+                expected,
+                1e-8,
+                "Gaussian bivariate orthant",
+            );
+        }
+        let distribution = MultivariateT::new(
+            &[0.5, -1.0],
+            &[vec![1.3, 0.6], vec![0.6, 2.0]],
+            f64::INFINITY,
+        )
+        .unwrap();
+        // SciPy 1.17.0 quad of phi(z)*Phi((b-rho*z)/sqrt(1-rho^2)),
+        // after standardizing loc/shape; epsabs=epsrel=1e-14, estimated
+        // errors <8e-15. The rectangle uses the conditional CDF difference.
+        assert_close(
+            distribution.cdf(&[1.1, 0.25]).unwrap(),
+            0.606906552620081,
+            1e-8,
+            "Gaussian nonzero CDF",
+        );
+        let rectangle = distribution
+            .cdf_between_with_options(
+                &[-0.75, -1.4],
+                &[1.2, 0.3],
+                MultivariateTCdfOptions {
+                    abs_tol: 1e-10,
+                    rel_tol: 1e-10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_close(
+            rectangle.value,
+            0.2623470617159291,
+            1e-9,
+            "Gaussian nonzero rectangle",
+        );
+        assert!(rectangle.converged);
+        assert!(rectangle.error.is_finite() && rectangle.error <= 1e-10);
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_trivariate_orthant() {
+        let correlations = [0.4_f64, -0.2, 0.3];
+        let distribution = MultivariateT::new(
+            &[1.0, -2.0, 0.5],
+            &[
+                vec![1.0, correlations[0], correlations[1]],
+                vec![correlations[0], 1.0, correlations[2]],
+                vec![correlations[1], correlations[2], 1.0],
+            ],
+            f64::INFINITY,
+        )
+        .unwrap();
+        let expected = 0.125 + correlations.into_iter().map(f64::asin).sum::<f64>() / (4.0 * PI);
+        let options = MultivariateTCdfOptions {
+            max_points: 65_536,
+            abs_tol: 1e-6,
+            rel_tol: 1e-6,
+            seed: 20261214,
+        };
+        let result = distribution
+            .cdf_with_options(distribution.loc(), options)
+            .unwrap();
+        assert_close(
+            result.value,
+            expected,
+            2e-5,
+            "Gaussian trivariate orthant identity",
+        );
+        assert!(result.error.is_finite() && result.error >= 0.0);
+        assert!(result.evaluations > 0 && result.evaluations <= options.max_points);
+        if result.converged {
+            assert!(result.error <= options.abs_tol.max(options.rel_tol * result.value));
+        }
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_narrow_and_tail_intervals() {
+        let distribution = MultivariateT::new(&[0.0], &[vec![1.0]], f64::INFINITY).unwrap();
+        for (lower, upper) in [
+            (0.0_f64, 1e-20_f64),
+            (1.0, 1.0 + 1e-12),
+            (10.0, 10.0 + 1e-10),
+        ] {
+            // The midpoint-density integral has relative error O(width^2),
+            // below 1e-18 for all three intervals, including the right tail.
+            let midpoint = lower.midpoint(upper);
+            let expected = (-0.5 * midpoint * midpoint).exp() / (2.0 * PI).sqrt() * (upper - lower);
+            let value = distribution.cdf_between(&[lower], &[upper]).unwrap();
+            assert!(value > 0.0);
+            assert!(
+                (value / expected - 1.0).abs() < 5e-13,
+                "Gaussian narrow interval {lower}..{upper}: {value} != {expected}"
+            );
+        }
+        // Independent 80-digit mpmath erfc references; left tails must not
+        // vanish through 1+erf cancellation, and right intervals use survival.
+        for (x, expected) in [
+            (-10.0, 7.619853024160526e-24),
+            (-30.0, 4.906713927148187e-198),
+        ] {
+            let value = distribution.cdf(&[x]).unwrap();
+            assert!(value > 0.0);
+            assert!((value / expected - 1.0).abs() < 2e-11);
+        }
+        let first_tail = 4.857743552396019e-24;
+        let second_tail = 6.628490511904526e-24;
+        let value = distribution.cdf_between(&[10.0], &[10.1]).unwrap();
+        assert!((value / first_tail - 1.0).abs() < 2e-11);
+        let independent =
+            MultivariateT::new(&[0.0; 2], &[vec![1.0, 0.0], vec![0.0, 1.0]], f64::INFINITY)
+                .unwrap();
+        let result = independent
+            .cdf_between_with_options(
+                &[10.0, 10.0],
+                &[10.1, 10.2],
+                MultivariateTCdfOptions {
+                    abs_tol: 0.0,
+                    rel_tol: 1e-10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(result.value > 0.0 && result.converged);
+        assert!((result.value / (first_tail * second_tail) - 1.0).abs() < 3e-11);
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_seed_budget_and_unresolved_error() {
+        let distribution = MultivariateT::new(
+            &[0.0; 3],
+            &[
+                vec![1.0, 0.7, 0.4],
+                vec![0.7, 1.0, 0.5],
+                vec![0.4, 0.5, 1.0],
+            ],
+            f64::INFINITY,
+        )
+        .unwrap();
+        let options = MultivariateTCdfOptions {
+            max_points: 256,
+            abs_tol: 0.0,
+            rel_tol: 1e-15,
+            seed: 419,
+        };
+        let first = distribution
+            .cdf_with_options(&[-0.4, 0.6, 0.2], options)
+            .unwrap();
+        let second = distribution
+            .cdf_with_options(&[-0.4, 0.6, 0.2], options)
+            .unwrap();
+        assert_eq!(first.value.to_bits(), second.value.to_bits());
+        assert_eq!(first.error.to_bits(), second.error.to_bits());
+        assert_eq!(first.evaluations, options.max_points);
+        assert!(first.value.is_finite() && (0.0..=1.0).contains(&first.value));
+        assert!(first.error.is_finite() && first.error > 0.0);
+        assert!(!first.converged);
+
+        let rho = 1.0_f64 - 1e-10;
+        let nearly_singular = MultivariateT::new(
+            &[0.0; 3],
+            &[
+                vec![1.0, rho, rho],
+                vec![rho, 1.0, rho],
+                vec![rho, rho, 1.0],
+            ],
+            f64::INFINITY,
+        )
+        .unwrap();
+        let result = nearly_singular
+            .cdf_with_options(
+                &[0.0; 3],
+                MultivariateTCdfOptions {
+                    max_points: 1024,
+                    abs_tol: 1e-10,
+                    rel_tol: 1e-10,
+                    seed: 0,
+                },
+            )
+            .unwrap();
+        let expected = 0.125 + 3.0 * rho.asin() / (4.0 * PI);
+        assert!(!result.converged && result.error.is_finite());
+        assert_eq!(result.evaluations, 1024);
+        assert!((result.value - expected).abs() <= result.error);
+    }
+
+    #[test]
+    fn multivariate_t_gaussian_limit_preserves_validation() {
+        let shape = [vec![1.0, 0.0], vec![0.0, 1.0]];
+        let covariance = Covariance::from_diagonal(&[1.0, 1.0]).unwrap();
+        for df in [f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+            assert!(MultivariateT::new(&[0.0; 2], &shape, df).is_err());
+            assert!(MultivariateT::from_covariance(&[0.0; 2], &covariance, df).is_err());
+        }
+        let distribution = MultivariateT::new(&[0.0; 2], &shape, f64::INFINITY).unwrap();
+        assert!(distribution.cdf(&[0.0]).is_err());
+        assert!(distribution.cdf(&[0.0, f64::NAN]).is_err());
+        assert!(distribution.cdf_between(&[0.0, 2.0], &[1.0, 1.0]).is_err());
+        assert!(distribution.cdf_between(&[0.0], &[1.0, 1.0]).is_err());
+        assert_eq!(
+            distribution.cdf_between(&[0.0, 1.0], &[1.0, 1.0]).unwrap(),
+            0.0
+        );
+        assert!(
+            distribution
+                .cdf_with_options(
+                    &[0.0; 2],
+                    MultivariateTCdfOptions {
+                        max_points: 0,
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+        );
     }
 
     #[test]
