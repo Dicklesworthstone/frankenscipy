@@ -680,6 +680,9 @@ seed reproduces this implementation's integration points; it does not reproduce
 NumPy's random stream. Singular shapes remain outside `MultivariateT`'s
 constructor contract. The Gaussian limit also applies to densities, batch
 densities, covariance, entropy, marginals, and random sampling.
+Density calculations use gamma recurrence and scaled radial arithmetic to retain
+accuracy for large finite degrees of freedom and extreme tail observations,
+including cases where the squared Mahalanobis distance is not representable.
 
 ### Comparison with the prior Rust numerical ecosystem
 

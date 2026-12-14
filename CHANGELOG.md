@@ -26,6 +26,12 @@ Commits after the 0.5.2 release commit (`620d9a77e`).
 
 ### Fixed
 
+- **`fsci-stats`:** Multivariate Student-t densities retain their Gaussian limit
+  for large finite degrees of freedom through a gamma-recurrence normalizer and
+  a cancellation-free radial kernel. Scaled Mahalanobis calculations preserve
+  finite log densities when squared distances overflow or underflow, including
+  subnormal positive degrees of freedom. Scalar and batch paths share the same
+  arithmetic, and infinite observations have zero density.
 - **`fsci-stats`:** `MultivariateT` validates every shape row before symmetry
   indexing, returning an error for ragged matrices instead of panicking, and
   rejects non-finite location and shape parameters.

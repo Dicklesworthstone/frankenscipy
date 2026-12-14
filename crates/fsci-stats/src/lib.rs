@@ -9737,16 +9737,20 @@ impl MultivariateT {
         self.log_det
     }
 
-    /// Squared Mahalanobis distance with respect to the shape matrix:
-    /// `(x - μ)ᵀ Σ⁻¹ (x - μ)`.
-    pub fn mahalanobis_squared(&self, x: &[f64]) -> Result<f64, StatsError> {
+    fn whitened(&self, x: &[f64]) -> Result<Vec<f64>, StatsError> {
         if x.len() != self.loc.len() {
             return Err(StatsError::InvalidArgument(
                 "x length must match dimension".to_string(),
             ));
         }
         let centered: Vec<f64> = x.iter().zip(&self.loc).map(|(&xi, &li)| xi - li).collect();
-        let solved = solve_lower_triangular(&self.chol, &centered)?;
+        solve_lower_triangular(&self.chol, &centered)
+    }
+
+    /// Squared Mahalanobis distance with respect to the shape matrix:
+    /// `(x - μ)ᵀ Σ⁻¹ (x - μ)`.
+    pub fn mahalanobis_squared(&self, x: &[f64]) -> Result<f64, StatsError> {
+        let solved = self.whitened(x)?;
         Ok(solved.iter().map(|v| v * v).sum())
     }
 
@@ -9830,19 +9834,13 @@ impl MultivariateT {
 
     /// Log probability density function.
     pub fn logpdf(&self, x: &[f64]) -> Result<f64, StatsError> {
-        let maha = self.mahalanobis_squared(x)?;
-        let p = self.loc.len() as f64;
-        let df = self.df;
-        if df == f64::INFINITY {
-            return Ok(-0.5 * (p * (2.0 * PI).ln() + self.log_det + maha));
+        let solved = self.whitened(x)?;
+        if x.iter().any(|value| value.is_infinite()) && !x.iter().any(|value| value.is_nan()) {
+            return Ok(f64::NEG_INFINITY);
         }
-        let pi = std::f64::consts::PI;
-        let logpdf = ln_gamma(0.5 * (df + p))
-            - ln_gamma(0.5 * df)
-            - 0.5 * p * (df.ln() + pi.ln())
+        Ok(multivariate_t_log_normalizer(self.df, self.dim())
             - 0.5 * self.log_det
-            - 0.5 * (df + p) * (1.0 + maha / df).ln();
-        Ok(logpdf)
+            - multivariate_t_log_kernel(self.df, self.dim(), solved.iter().copied()))
     }
 
     /// Probability density function.
@@ -10010,8 +10008,8 @@ impl MultivariateT {
     }
 
     /// Log-density at many points. Bit-identical to mapping [`logpdf`](Self::logpdf)
-    /// but hoists the per-call `lgamma` normalizer (2 `ln_gamma` calls) out of the
-    /// loop and, for dimension `n >= 5`, fans the independent points across threads
+    /// but hoists the per-call density normalizer out of the loop and, for
+    /// dimension `n >= 5`, fans the independent points across threads
     /// (per-thread scratch buffers; the per-point arithmetic and order are
     /// unchanged). Below n=5 the O(n²) solve is too cheap to amortize threads, so it
     /// stays sequential (still faster than the per-point map thanks to the hoist).
@@ -10027,19 +10025,10 @@ impl MultivariateT {
                 ));
             }
         }
-        let p = n as f64;
         let df = self.df;
-        let pi = std::f64::consts::PI;
-        // Hoisted constant: lgamma(½(df+p)) − lgamma(½df) − ½p(ln df + ln π) − ½log_det,
-        // evaluated in the same left-to-right order as the scalar `logpdf`.
-        let const_part = if df == f64::INFINITY {
-            p * (2.0 * PI).ln() + self.log_det
-        } else {
-            ln_gamma(0.5 * (df + p))
-                - ln_gamma(0.5 * df)
-                - 0.5 * p * (df.ln() + pi.ln())
-                - 0.5 * self.log_det
-        };
+        // Gamma recurrence retains the finite-df normalizer even when the two
+        // log-gammas would round to the same value or individually overflow.
+        let const_part = multivariate_t_log_normalizer(df, n) - 0.5 * self.log_det;
         // Batch Mahalanobis via ONE multi-RHS forward substitution per chunk
         // (acc[p] = Σ_{k<i} L[i][k]·w[k][p]; w[i][p] = (xₚ[i] − loc[i] − acc[p]) /
         // L[i][i]), inner per-point loops contiguous so they vectorize across
@@ -10069,12 +10058,13 @@ impl MultivariateT {
             }
             (0..b)
                 .map(|pp| {
-                    let maha: f64 = (0..n).map(|i| w[i][pp] * w[i][pp]).sum();
-                    if df == f64::INFINITY {
-                        -0.5 * (const_part + maha)
-                    } else {
-                        const_part - 0.5 * (df + p) * (1.0 + maha / df).ln()
+                    let x = &xs_chunk[pp];
+                    if x.iter().any(|value| value.is_infinite())
+                        && !x.iter().any(|value| value.is_nan())
+                    {
+                        return f64::NEG_INFINITY;
                     }
+                    const_part - multivariate_t_log_kernel(df, n, (0..n).map(|i| w[i][pp]))
                 })
                 .collect()
         };
@@ -10138,6 +10128,95 @@ impl MultivariateT {
             samples.push(sample);
         }
         samples
+    }
+}
+
+/// Log of the multivariate t density constant before the shape determinant.
+/// Pairing dimensions applies Gamma(z + 1) = z Gamma(z) exactly, avoiding
+/// subtraction of large, nearly equal log-gammas. Odd dimensions use the stable
+/// univariate normalizer for the remaining half-step.
+fn multivariate_t_log_normalizer(df: f64, dimension: usize) -> f64 {
+    if df == f64::INFINITY {
+        return -0.5 * dimension as f64 * (2.0 * PI).ln();
+    }
+    let pairs = dimension / 2;
+    let odd = dimension % 2;
+    let mut normalizer = -(pairs as f64) * (2.0 * PI).ln();
+    if odd != 0 {
+        normalizer += log_gamma_ratio_t(df);
+    }
+    for j in 0..pairs {
+        let offset = 2.0 * j as f64 + odd as f64;
+        if offset == 0.0 {
+            continue;
+        }
+        let ratio = offset / df;
+        normalizer += if ratio.is_finite() {
+            ratio.ln_1p()
+        } else {
+            offset.ln() - df.ln() + (df / offset).ln_1p()
+        };
+    }
+    normalizer
+}
+
+/// The radial log-density penalty, (df + dimension) * log1p(q / df) / 2.
+/// Preserve ordinary squared-distance arithmetic, but recover its logarithm
+/// and standardized ratio from scaled innovations if q overflows or underflows.
+fn multivariate_t_log_kernel(
+    df: f64,
+    dimension: usize,
+    innovations: impl Iterator<Item = f64> + Clone,
+) -> f64 {
+    let squared: f64 = innovations.clone().map(|value| value * value).sum();
+    if squared.is_nan() {
+        return f64::NAN;
+    }
+    if df == f64::INFINITY {
+        return if squared.is_infinite() {
+            // q may overflow while q/2, the Gaussian penalty, is finite.
+            innovations.map(|value| (0.5 * value) * value).sum()
+        } else {
+            0.5 * squared
+        };
+    }
+    let (ratio, log_ratio) = if squared < f64::MIN_POSITIVE || squared.is_infinite() {
+        let scale = innovations.clone().map(f64::abs).fold(0.0_f64, f64::max);
+        if scale == 0.0 {
+            return 0.0;
+        }
+        if scale.is_infinite() {
+            return f64::INFINITY;
+        }
+        let sum: f64 = innovations.map(|value| (value / scale).powi(2)).sum();
+        let standardized = scale / df.sqrt();
+        (
+            standardized * standardized * sum,
+            2.0 * scale.ln() + sum.ln() - df.ln(),
+        )
+    } else {
+        let ratio = squared / df;
+        (
+            ratio,
+            if ratio.is_infinite() {
+                squared.ln() - df.ln()
+            } else {
+                0.0
+            },
+        )
+    };
+    let logarithm = if ratio.is_finite() {
+        ratio.ln_1p()
+    } else {
+        log_ratio + (-log_ratio).exp().ln_1p()
+    };
+    if ratio <= 0.125 {
+        // Keep df * log1p(q/df) as q * log1p(r)/r. This retains the
+        // Gaussian penalty even when q/df is too small to survive addition to 1.
+        let correction = if ratio == 0.0 { 1.0 } else { logarithm / ratio };
+        0.5 * squared * correction + 0.5 * dimension as f64 * logarithm
+    } else {
+        (0.5 * df + 0.5 * dimension as f64) * logarithm
     }
 }
 
@@ -77456,6 +77535,317 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn multivariate_t_density_matches_high_precision_across_df_scales() {
+        // Direct textbook log-density evaluated with mpmath at 350 decimal
+        // digits, converting each binary64 input exactly with mp.mpf(float).
+        let point = [1.0, -2.0, 0.5, -0.25, 1.5, -0.75];
+        let cases = [
+            (
+                1e8,
+                [
+                    -1.4189385382046726,
+                    -4.337877053909346,
+                    -5.3818156019577685,
+                    -6.33200414851205,
+                    -8.375942674607348,
+                    -9.576131217938974,
+                ],
+                2e-12,
+            ),
+            (
+                1e-300,
+                [
+                    -691.4686750787737,
+                    -694.2228428770571,
+                    -695.7938942600883,
+                    -697.0982599189736,
+                    -699.1038214813167,
+                    -700.4945547404093,
+                ],
+                5e-11,
+            ),
+            (
+                f64::from_bits(1),
+                [
+                    -745.1332191019412,
+                    -747.8873869002247,
+                    -749.4584382832559,
+                    -750.7628039421411,
+                    -752.7683655044842,
+                    -754.1590987635768,
+                ],
+                5e-11,
+            ),
+        ];
+        for (df, expected, tolerance) in cases {
+            for (index, expected) in expected.into_iter().enumerate() {
+                let dim = index + 1;
+                let covariance = Covariance::from_diagonal(&vec![1.0; dim]).unwrap();
+                let distribution =
+                    MultivariateT::from_covariance(&vec![0.0; dim], &covariance, df).unwrap();
+                let actual = distribution.logpdf(&point[..dim]).unwrap();
+                assert!(
+                    (actual - expected).abs() < tolerance,
+                    "df={df}, dim={dim}: {actual} versus {expected}"
+                );
+                let expected_pdf = expected.exp();
+                let actual_pdf = distribution.pdf(&point[..dim]).unwrap();
+                assert!(!actual_pdf.is_nan());
+                if expected_pdf >= f64::MIN_POSITIVE {
+                    assert!((actual_pdf / expected_pdf - 1.0).abs() < 8e-11);
+                }
+            }
+        }
+
+        // The finite-df correction at these bounded points is below 1e-18
+        // for df >= 1e20, so the Gaussian density is an independent oracle.
+        for df in [1e20, 1e300, 1e308] {
+            for dim in 1..=6 {
+                let covariance = Covariance::from_diagonal(&vec![1.0; dim]).unwrap();
+                let distribution =
+                    MultivariateT::from_covariance(&vec![0.0; dim], &covariance, df).unwrap();
+                let squared_distance = point[..dim].iter().map(|x| x * x).sum::<f64>();
+                let expected = -0.5 * (dim as f64 * (2.0 * PI).ln() + squared_distance);
+                assert_close(
+                    distribution.logpdf(&point[..dim]).unwrap(),
+                    expected,
+                    2e-12,
+                    "large finite-df density",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multivariate_t_density_normalizers_match_high_precision() {
+        // Independent 350-digit mpmath loggamma evaluation of
+        // Gamma((df+p)/2) / (Gamma(df/2) * (df*pi)^(p/2)).
+        let cases = [
+            (
+                1e8,
+                [
+                    -0.9189385357046728,
+                    -1.8378770664093456,
+                    -2.7568155921140183,
+                    -3.6757541128186912,
+                    -4.594692628523364,
+                    -5.513631139228037,
+                ],
+                2e-12,
+            ),
+            (
+                1e-300,
+                [
+                    -346.0809111296668,
+                    -1.8378770664093456,
+                    342.8567397021376,
+                    687.792920945955,
+                    1032.89300282261,
+                    1378.1168661388792,
+                ],
+                5e-11,
+            ),
+            (
+                f64::from_bits(1),
+                [
+                    -372.91318314125056,
+                    -1.8378770664093456,
+                    369.68901171372136,
+                    741.4574649691225,
+                    1113.3898188573614,
+                    1485.4459541852143,
+                ],
+                5e-11,
+            ),
+        ];
+        for (df, expected, tolerance) in cases {
+            for (index, expected) in expected.into_iter().enumerate() {
+                let dim = index + 1;
+                let origin = vec![0.0; dim];
+                let covariance = Covariance::from_diagonal(&vec![1.0; dim]).unwrap();
+                let distribution =
+                    MultivariateT::from_covariance(&origin, &covariance, df).unwrap();
+                let actual = distribution.logpdf(&origin).unwrap();
+                assert!(
+                    actual.is_finite() && (actual - expected).abs() < tolerance,
+                    "df={df}, dim={dim}: {actual} versus {expected}"
+                );
+                let expected_pdf = expected.exp();
+                let actual_pdf = distribution.pdf(&origin).unwrap();
+                if expected_pdf.is_finite() {
+                    assert!((actual_pdf / expected_pdf - 1.0).abs() < 8e-11);
+                } else {
+                    assert_eq!(actual_pdf, f64::INFINITY);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multivariate_t_bivariate_origin_normalizer_is_df_independent() {
+        // Gamma(df/2 + 1) = (df/2) Gamma(df/2): in two dimensions the
+        // density at the location is exactly 1 / (2*pi*sqrt(det(shape))).
+        for df in [
+            f64::from_bits(1),
+            1e-300,
+            1e-100,
+            0.5,
+            1.0,
+            3.0,
+            1e8,
+            1e20,
+            1e300,
+            f64::MAX,
+        ] {
+            let standard =
+                MultivariateT::new(&[0.0; 2], &[vec![1.0, 0.0], vec![0.0, 1.0]], df).unwrap();
+            assert_close(
+                standard.logpdf(&[0.0; 2]).unwrap(),
+                -(2.0 * PI).ln(),
+                2e-12,
+                "origin logpdf",
+            );
+            assert_close(
+                standard.pdf(&[0.0; 2]).unwrap(),
+                1.0 / (2.0 * PI),
+                2e-13,
+                "origin pdf",
+            );
+
+            let covariance = Covariance::from_diagonal(&[4.0, 9.0]).unwrap();
+            let scaled = MultivariateT::from_covariance(&[1.0, -2.0], &covariance, df).unwrap();
+            assert_close(
+                scaled.logpdf(&[1.0, -2.0]).unwrap(),
+                -(12.0 * PI).ln(),
+                2e-12,
+                "scaled origin logpdf",
+            );
+            assert_close(
+                scaled.pdf(&[1.0, -2.0]).unwrap(),
+                1.0 / (12.0 * PI),
+                2e-13,
+                "scaled origin pdf",
+            );
+        }
+    }
+
+    #[test]
+    fn multivariate_t_extreme_mahalanobis_logpdf_stays_finite() {
+        let shape = [vec![1.0, 0.0], vec![0.0, 1.0]];
+        // Independent 400-digit mpmath references with exact binary64 inputs.
+        // The squared distance overflows in all three cases, but logpdf fits.
+        let heavy_tail = MultivariateT::new(&[0.0; 2], &shape, 1.0).unwrap();
+        let actual = heavy_tail.logpdf(&[1e200; 2]).unwrap();
+        assert_close(
+            actual,
+            -1384.4286536336767,
+            1e-10,
+            "extreme heavy-tail logpdf",
+        );
+        assert_eq!(heavy_tail.pdf(&[1e200; 2]).unwrap(), 0.0);
+
+        let large_df = MultivariateT::new(&[0.0; 2], &shape, 1e308).unwrap();
+        let actual = large_df.logpdf(&[1e154; 2]).unwrap();
+        let expected = -5.493061443340549e307;
+        assert!(actual.is_finite() && (actual / expected - 1.0).abs() < 5e-13);
+        assert_eq!(large_df.pdf(&[1e154; 2]).unwrap(), 0.0);
+
+        // In the normal limit, each half-square remains representable even
+        // though summing the unscaled squares first would overflow.
+        let normal = MultivariateT::new(&[0.0; 2], &shape, f64::INFINITY).unwrap();
+        let actual = normal.logpdf(&[1e154; 2]).unwrap();
+        assert!(actual.is_finite() && (actual / -1e308 - 1.0).abs() < 5e-13);
+        assert_eq!(normal.pdf(&[1e154; 2]).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn multivariate_t_subnormal_df_retains_subnormal_squared_distance() {
+        // Each coordinate square underflows to zero, but q/df is appreciable.
+        // References use 400-digit mpmath and exact binary64 df and coordinates.
+        let expected = [-373.00534385798205, -2.177775218314462, 368.9772651029206];
+        for (index, expected) in expected.into_iter().enumerate() {
+            let dim = index + 1;
+            let covariance = Covariance::from_diagonal(&vec![1.0; dim]).unwrap();
+            let distribution =
+                MultivariateT::from_covariance(&vec![0.0; dim], &covariance, f64::from_bits(1))
+                    .unwrap();
+            let actual = distribution.logpdf(&vec![1e-162; dim]).unwrap();
+            assert_close(actual, expected, 5e-11, "subnormal-df logpdf");
+        }
+        let distribution =
+            MultivariateT::new(&[0.0; 2], &[vec![1.0, 0.0], vec![0.0, 1.0]], 1e-320).unwrap();
+        assert_close(
+            distribution.logpdf(&[1e-162; 2]).unwrap(),
+            -1.8380770486381548,
+            2e-12,
+            "subnormal squared-distance correction",
+        );
+    }
+
+    #[test]
+    fn multivariate_t_extreme_scale_batch_density_matches_scalar() {
+        const DIM: usize = 6;
+        const ROWS: usize = 8192;
+        const {
+            assert!(DIM >= 5 && ROWS * DIM * DIM > (1 << 18));
+        }
+        let fixtures = [
+            [0.0; DIM],
+            [1.0, -2.0, 0.5, -0.25, 1.5, -0.75],
+            [1e-162; DIM],
+            [1e-200; DIM],
+            [1e100, -1e100, 1e100, -1e100, 1e100, -1e100],
+            [1e154; DIM],
+            [1e200; DIM],
+            [-1e200; DIM],
+        ];
+        let points: Vec<Vec<f64>> = (0..ROWS)
+            .map(|index| fixtures[index % fixtures.len()].to_vec())
+            .collect();
+        let covariance = Covariance::from_diagonal(&[1.0, 0.25, 4.0, 9.0, 16.0, 36.0]).unwrap();
+        for df in [
+            f64::from_bits(1),
+            1e-300,
+            0.5,
+            5.0,
+            1e8,
+            1e20,
+            1e308,
+            f64::INFINITY,
+        ] {
+            let distribution =
+                MultivariateT::from_covariance(&[0.0; DIM], &covariance, df).unwrap();
+            let scalar_log: Vec<f64> = fixtures
+                .iter()
+                .map(|point| distribution.logpdf(point).unwrap())
+                .collect();
+            let scalar_pdf: Vec<f64> = fixtures
+                .iter()
+                .map(|point| distribution.pdf(point).unwrap())
+                .collect();
+            assert!(scalar_log.iter().all(|value| !value.is_nan()));
+            assert!(scalar_pdf.iter().all(|value| !value.is_nan()));
+            let batch_log = distribution.logpdf_many(&points).unwrap();
+            let batch_pdf = distribution.pdf_many(&points).unwrap();
+            assert_eq!(batch_log.len(), ROWS);
+            assert_eq!(batch_pdf.len(), ROWS);
+            for index in 0..ROWS {
+                let fixture = index % fixtures.len();
+                assert_eq!(
+                    batch_log[index].to_bits(),
+                    scalar_log[fixture].to_bits(),
+                    "logpdf df={df}, row={index}"
+                );
+                assert_eq!(
+                    batch_pdf[index].to_bits(),
+                    scalar_pdf[fixture].to_bits(),
+                    "pdf df={df}, row={index}"
+                );
+            }
+        }
     }
 
     #[test]
