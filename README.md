@@ -628,6 +628,48 @@ Every concrete distribution in `fsci-stats` implements `mean` and `var`. The oth
 
 Many of these closed forms have a live-SciPy differential test; coverage is per family rather than uniform.
 
+### Multivariate normal probabilities
+
+`MultivariateNormal` supports joint CDFs and direct rectangle probabilities,
+including singular distributions constructed from an explicit `Covariance`:
+
+```rust
+use fsci_stats::{MultivariateNormal, MultivariateNormalCdfOptions};
+
+let normal = MultivariateNormal::new(
+    &[0.0, 0.0],
+    &[vec![1.0, 0.6], vec![0.6, 1.0]],
+)?;
+let probability = normal.cdf(&[0.5, 1.0])?;
+let estimate = normal.cdf_between_with_options(
+    &[-1.0, -2.0],
+    &[0.5, 1.0],
+    MultivariateNormalCdfOptions {
+        max_points: 262_144,
+        abs_tol: 1e-10,
+        seed: 42,
+        ..Default::default()
+    },
+)?;
+// estimate.value, estimate.error, estimate.evaluations, estimate.converged
+# Ok::<(), fsci_stats::StatsError>(())
+```
+
+The normal and Student-t APIs share one integration engine and the same options
+and result layout. Independent Gaussian coordinates reduce to products of
+univariate probabilities. Correlated cases use conditional quadrature or seeded
+integration, with a hard evaluation budget and an estimated error. The simple
+`cdf` and `cdf_between` methods return the best estimate; use `_with_options`
+to inspect convergence. An error estimate is not a guaranteed bound.
+
+Rectangles use strict lower and inclusive upper bounds, including deterministic
+coordinates. Rank-zero distributions are point masses, and rank-one distributions
+reduce to a univariate interval. Normal marginals preserve the source covariance
+representation: PSD modes already discarded stay deterministic, while explicitly
+retained tiny diagonal variances remain random. Infinite probability bounds are
+accepted; nonfinite distribution parameters, NaN bounds, dimension mismatches,
+reversed bounds, and invalid integration controls return errors.
+
 ### Multivariate Student-t probabilities
 
 `MultivariateT` supports joint CDFs and rectangle probabilities for positive
