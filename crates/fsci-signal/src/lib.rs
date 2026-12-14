@@ -8469,124 +8469,59 @@ pub fn butter_sos(
 }
 
 /// Design a Chebyshev Type I IIR filter.
+///
+/// Matches `scipy.signal.cheby1(..., output='ba')`. The prototype gain is
+/// transformed analytically before expanding the polynomials, preserving the
+/// specified passband ripple without cancellation-prone DC normalization.
 pub fn cheby1(
     order: usize,
     rp: f64,
     wn: &[f64],
     btype: FilterType,
 ) -> Result<BaCoeffs, SignalError> {
-    if order == 0 {
-        return Err(SignalError::InvalidArgument(
-            "order must be >= 1".to_string(),
-        ));
-    }
-    if !rp.is_finite() || rp <= 0.0 {
-        return Err(SignalError::InvalidArgument(
-            "rp must be finite and > 0 dB".to_string(),
-        ));
-    }
-    validate_iir_wn(wn, btype)?;
-    let epsilon = (10_f64.powf(rp / 10.0) - 1.0).sqrt();
-    let mu = (1.0 / epsilon).asinh() / order as f64;
-    let mut poles_re = Vec::with_capacity(order);
-    let mut poles_im = Vec::with_capacity(order);
-    for k in 0..order {
-        let theta = std::f64::consts::PI * (2.0 * k as f64 + 1.0) / (2.0 * order as f64);
-        poles_re.push(-mu.sinh() * theta.sin());
-        poles_im.push(mu.cosh() * theta.cos());
-    }
-    let analog_zpk = ZpkCoeffs {
-        zeros_re: Vec::new(),
-        zeros_im: Vec::new(),
-        poles_re,
-        poles_im,
-        gain: 1.0,
-    };
-    let mut coeffs = design_digital_iir(analog_zpk, wn, btype)?;
-    let passband_gain = cheby1_passband_reference_gain(order, rp);
-    coeffs
-        .b
-        .iter_mut()
-        .for_each(|coeff| *coeff *= passband_gain);
-    Ok(coeffs)
+    Ok(zpk2tf(&iirfilter_zpk(
+        order,
+        wn,
+        btype,
+        IirFamily::Chebyshev1,
+        Some(rp),
+        None,
+    )?))
 }
 
 /// Design a Chebyshev Type II IIR filter.
+///
+/// Matches `scipy.signal.cheby2(..., output='ba')`. Zeros, poles, and gain
+/// use the same analytic design as the ZPK and SOS output forms.
 pub fn cheby2(
     order: usize,
     rs: f64,
     wn: &[f64],
     btype: FilterType,
 ) -> Result<BaCoeffs, SignalError> {
-    if order == 0 {
-        return Err(SignalError::InvalidArgument(
-            "order must be >= 1".to_string(),
-        ));
-    }
-    if !rs.is_finite() || rs <= 0.0 {
-        return Err(SignalError::InvalidArgument(
-            "rs must be finite and > 0 dB".to_string(),
-        ));
-    }
-    validate_iir_wn(wn, btype)?;
-    let epsilon = 1.0 / (10_f64.powf(rs / 10.0) - 1.0).sqrt();
-    let mu = (1.0 / epsilon).asinh() / order as f64;
-    let mut zeros_re = Vec::with_capacity(order);
-    let mut zeros_im = Vec::with_capacity(order);
-    let mut poles_re = Vec::with_capacity(order);
-    let mut poles_im = Vec::with_capacity(order);
-    for k in 0..order {
-        let theta = std::f64::consts::PI * (2.0 * k as f64 + 1.0) / (2.0 * order as f64);
-        let cos_theta = theta.cos();
-        // Odd-order Chebyshev-II prototypes have one zero at infinity.
-        // Preserve that degree difference instead of materializing a huge finite zero.
-        if cos_theta.abs() > 1.0e-12 {
-            zeros_re.push(0.0);
-            zeros_im.push(1.0 / cos_theta);
-        }
-
-        let proto_re = -mu.sinh() * theta.sin();
-        let proto_im = mu.cosh() * theta.cos();
-        let (pole_re, pole_im) = complex_div(1.0, 0.0, proto_re, proto_im);
-        poles_re.push(pole_re);
-        poles_im.push(pole_im);
-    }
-    let analog_zpk = ZpkCoeffs {
-        zeros_re,
-        zeros_im,
-        poles_re,
-        poles_im,
-        gain: 1.0,
-    };
-    design_digital_iir(analog_zpk, wn, btype)
+    Ok(zpk2tf(&iirfilter_zpk(
+        order,
+        wn,
+        btype,
+        IirFamily::Chebyshev2,
+        None,
+        Some(rs),
+    )?))
 }
 
 /// Design a Bessel/Thomson IIR filter.
+///
+/// Matches `scipy.signal.bessel(..., norm='phase', output='ba')`. The
+/// phase-normalized prototype gain is retained through both transforms.
 pub fn bessel(order: usize, wn: &[f64], btype: FilterType) -> Result<BaCoeffs, SignalError> {
-    if order == 0 {
-        return Err(SignalError::InvalidArgument(
-            "order must be >= 1".to_string(),
-        ));
-    }
-    validate_iir_wn(wn, btype)?;
-
-    let coeffs = reverse_bessel_polynomial(order)?;
-    let (mut poles_re, mut poles_im) = poly_roots(&coeffs)?;
-    let phase_scale = reverse_bessel_phase_scale(order)?;
-    for pole in &mut poles_re {
-        *pole *= phase_scale;
-    }
-    for pole in &mut poles_im {
-        *pole *= phase_scale;
-    }
-    let analog_zpk = ZpkCoeffs {
-        zeros_re: Vec::new(),
-        zeros_im: Vec::new(),
-        poles_re,
-        poles_im,
-        gain: 1.0,
-    };
-    design_digital_iir(analog_zpk, wn, btype)
+    Ok(zpk2tf(&iirfilter_zpk(
+        order,
+        wn,
+        btype,
+        IirFamily::Bessel,
+        None,
+        None,
+    )?))
 }
 
 /// Design an Elliptic (Cauer) IIR filter.
@@ -8607,31 +8542,14 @@ pub fn ellip(
     wn: &[f64],
     btype: FilterType,
 ) -> Result<BaCoeffs, SignalError> {
-    if order == 0 {
-        return Err(SignalError::InvalidArgument(
-            "order must be >= 1".to_string(),
-        ));
-    }
-    if !rp.is_finite() || rp <= 0.0 {
-        return Err(SignalError::InvalidArgument(
-            "rp must be finite and > 0 dB".to_string(),
-        ));
-    }
-    if !rs.is_finite() || rs <= 0.0 {
-        return Err(SignalError::InvalidArgument(
-            "rs must be finite and > 0 dB".to_string(),
-        ));
-    }
-    validate_iir_wn(wn, btype)?;
-
-    let analog_zpk = elliptic_analog_zpk(order, rp, rs)?;
-    let mut coeffs = design_digital_iir(analog_zpk, wn, btype)?;
-    let passband_gain = cheby1_passband_reference_gain(order, rp);
-    coeffs
-        .b
-        .iter_mut()
-        .for_each(|coeff| *coeff *= passband_gain);
-    Ok(coeffs)
+    Ok(zpk2tf(&iirfilter_zpk(
+        order,
+        wn,
+        btype,
+        IirFamily::Elliptic,
+        Some(rp),
+        Some(rs),
+    )?))
 }
 
 /// Design a second-order IIR notch (band-reject) filter.
@@ -9034,26 +8952,6 @@ pub fn iirfilter_sos(
     try_zpk2sos(&iirfilter_zpk(order, wn, btype, family, rp, rs)?)
 }
 
-fn cheby1_passband_reference_gain(order: usize, rp: f64) -> f64 {
-    if order.is_multiple_of(2) {
-        10_f64.powf(-rp / 20.0)
-    } else {
-        1.0
-    }
-}
-
-fn design_digital_iir(
-    analog_zpk: ZpkCoeffs,
-    wn: &[f64],
-    btype: FilterType,
-) -> Result<BaCoeffs, SignalError> {
-    let digital_zpk = design_digital_iir_zpk(analog_zpk, wn, btype);
-    let warped: Vec<f64> = wn.iter().map(|&w| prewarp_digital_frequency(w)).collect();
-    let mut ba = zpk2tf(&digital_zpk);
-    normalize_digital_ba(&mut ba, &warped, btype)?;
-    Ok(ba)
-}
-
 fn design_digital_iir_zpk(analog_zpk: ZpkCoeffs, wn: &[f64], btype: FilterType) -> ZpkCoeffs {
     let warped: Vec<f64> = wn.iter().map(|&w| prewarp_digital_frequency(w)).collect();
     let analog_zpk = match btype {
@@ -9064,31 +8962,6 @@ fn design_digital_iir_zpk(analog_zpk: ZpkCoeffs, wn: &[f64], btype: FilterType) 
     };
 
     bilinear_zpk_internal(&analog_zpk)
-}
-
-fn normalize_digital_ba(
-    ba: &mut BaCoeffs,
-    warped: &[f64],
-    btype: FilterType,
-) -> Result<(), SignalError> {
-    let normalize_at = match btype {
-        FilterType::Lowpass => 0.0,
-        FilterType::Highpass => std::f64::consts::PI,
-        FilterType::Bandpass => 2.0 * ((warped[0] * warped[1]).sqrt() / 2.0).atan(),
-        FilterType::Bandstop => 0.0,
-    };
-    let (b_re, b_im) = eval_poly_on_unit_circle(&ba.b, normalize_at);
-    let (a_re, a_im) = eval_poly_on_unit_circle(&ba.a, normalize_at);
-    let b_mag = (b_re * b_re + b_im * b_im).sqrt();
-    let a_mag = (a_re * a_re + a_im * a_im).sqrt();
-    if b_mag < 1.0e-30 || a_mag < 1.0e-30 {
-        return Err(SignalError::InvalidArgument(
-            "degenerate filter: could not normalize digital response".to_string(),
-        ));
-    }
-    let gain = a_mag / b_mag;
-    ba.b.iter_mut().for_each(|coeff| *coeff *= gain);
-    Ok(())
 }
 
 fn elliptic_analog_zpk(order: usize, rp: f64, rs: f64) -> Result<ZpkCoeffs, SignalError> {
@@ -39131,6 +39004,245 @@ mod sos_nearest_pairing_tests {
 #[cfg(test)]
 mod iir_direct_output_tests {
     use super::*;
+
+    #[test]
+    fn transfer_function_high_order_gains_match_scipy() {
+        // Independent SciPy 1.17.0 iirfilter(..., output="ba") coefficients.
+        // A relative comparison is essential: a fixed absolute tolerance would
+        // accept zero for the narrow-band Chebyshev-I and Bessel designs.
+        let cases: &[(IirFamily, usize, &[f64], FilterType, f64)] = &[
+            (
+                IirFamily::Chebyshev1,
+                12,
+                &[0.02],
+                FilterType::Lowpass,
+                1.0081153561952246e-21,
+            ),
+            (
+                IirFamily::Chebyshev1,
+                12,
+                &[0.4, 0.4001],
+                FilterType::Bandpass,
+                2.5373577015828596e-49,
+            ),
+            (
+                IirFamily::Chebyshev2,
+                14,
+                &[0.01],
+                FilterType::Lowpass,
+                0.0002822292805238014,
+            ),
+            (
+                IirFamily::Chebyshev2,
+                14,
+                &[0.4, 0.4001],
+                FilterType::Bandstop,
+                0.9990651231307712,
+            ),
+            (
+                IirFamily::Elliptic,
+                12,
+                &[0.02],
+                FilterType::Lowpass,
+                0.0003130997913151404,
+            ),
+            (
+                IirFamily::Elliptic,
+                12,
+                &[0.4, 0.4001],
+                FilterType::Bandstop,
+                0.9165660246336578,
+            ),
+            (
+                IirFamily::Bessel,
+                8,
+                &[0.01],
+                FilterType::Lowpass,
+                3.3830892329100243e-15,
+            ),
+            (
+                IirFamily::Bessel,
+                8,
+                &[0.4, 0.4001],
+                FilterType::Bandpass,
+                3.7030471677457447e-31,
+            ),
+        ];
+        for &(family, order, wn, band, expected_gain) in cases {
+            let actual = iirfilter(order, wn, band, family, Some(0.75), Some(70.0))
+                .unwrap_or_else(|error| panic!("{family:?} order={order} {band:?}: {error}"));
+            let expected_degree = if wn.len() == 2 { 2 * order } else { order };
+            assert_eq!(actual.b.len(), expected_degree + 1);
+            assert_eq!(actual.a.len(), expected_degree + 1);
+            assert!(
+                actual
+                    .b
+                    .iter()
+                    .chain(&actual.a)
+                    .all(|value| value.is_finite())
+            );
+            let relative_error = ((actual.b[0] - expected_gain) / expected_gain).abs();
+            assert!(
+                relative_error <= 2e-11,
+                "{family:?} order={order} {band:?} Wn={wn:?}: gain {} != {expected_gain}, relative error {relative_error}",
+                actual.b[0]
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_function_designs_match_live_scipy() {
+        use std::fmt::Write;
+        use std::process::Command;
+
+        let required = std::env::var("FSCI_REQUIRE_SCIPY_ORACLE").is_ok_and(|value| value == "1");
+        let python = std::env::var("FSCI_PYTHON").unwrap_or_else(|_| "python3".to_string());
+        let available = Command::new(&python)
+            .args([
+                "-c",
+                "import scipy, numpy; print(scipy.__version__, numpy.__version__)",
+            ])
+            .output();
+        let versions = match available {
+            Ok(output) if output.status.success() => {
+                String::from_utf8(output.stdout).expect("oracle version encoding")
+            }
+            result => {
+                assert!(
+                    !required,
+                    "required SciPy oracle unavailable via {python}: {result:?}"
+                );
+                eprintln!("SKIP: SciPy oracle unavailable via {python}");
+                return;
+            }
+        };
+        if required {
+            assert_eq!(
+                versions.trim(),
+                "1.17.1 2.4.3",
+                "required oracle must use pinned SciPy and NumPy"
+            );
+        }
+
+        let ordinary = [
+            ("lowpass", FilterType::Lowpass, vec![0.23]),
+            ("highpass", FilterType::Highpass, vec![0.61]),
+            ("bandpass", FilterType::Bandpass, vec![0.2, 0.5]),
+            ("bandstop", FilterType::Bandstop, vec![0.2, 0.5]),
+        ];
+        let narrow = [
+            ("lowpass", FilterType::Lowpass, vec![0.01]),
+            ("highpass", FilterType::Highpass, vec![0.97]),
+            ("bandpass", FilterType::Bandpass, vec![0.4, 0.4001]),
+            ("bandstop", FilterType::Bandstop, vec![0.4, 0.4001]),
+        ];
+        let families = [
+            ("butter", IirFamily::Butterworth),
+            ("cheby1", IirFamily::Chebyshev1),
+            ("cheby2", IirFamily::Chebyshev2),
+            ("ellip", IirFamily::Elliptic),
+            ("bessel", IirFamily::Bessel),
+        ];
+        let mut cases = Vec::new();
+        for (name, family) in families {
+            for order in 1..=8 {
+                for (band_name, band, wn) in &ordinary {
+                    cases.push((name, family, order, *band_name, *band, wn.clone()));
+                }
+            }
+            for order in [4, 8] {
+                for (band_name, band, wn) in &narrow {
+                    cases.push((name, family, order, *band_name, *band, wn.clone()));
+                }
+            }
+            if family != IirFamily::Bessel {
+                for order in [12, 16] {
+                    for (band_name, band, wn) in &narrow {
+                        cases.push((name, family, order, *band_name, *band, wn.clone()));
+                    }
+                }
+            }
+        }
+        assert_eq!(cases.len(), 232);
+        let mut request = String::new();
+        for (family_name, _, order, band_name, _, wn) in &cases {
+            writeln!(request, "{family_name} {order} {band_name} {wn:?}").unwrap();
+        }
+        let script = r#"
+import ast
+import sys
+from scipy import signal
+for index, line in enumerate(sys.argv[1].splitlines()):
+    family, order, band, frequencies = line.split(maxsplit=3)
+    b, a = signal.iirfilter(int(order), ast.literal_eval(frequencies),
+                           btype=band, ftype=family, rp=0.75, rs=70.0, output="ba")
+    print(index, len(b), len(a), *(format(float(x), ".17e") for x in b),
+          *(format(float(x), ".17e") for x in a))
+"#;
+        let output = Command::new(&python)
+            .args(["-c", script, &request])
+            .output()
+            .expect("launch IIR oracle");
+        assert!(
+            output.status.success(),
+            "SciPy IIR oracle failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("oracle output encoding");
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), cases.len(), "oracle omitted a design");
+        let mut compared = 0;
+        for (case_index, (line, case)) in lines.into_iter().zip(&cases).enumerate() {
+            let (name, family, order, _, band, wn) = case;
+            let mut tokens = line.split_whitespace();
+            let parse_usize = |token: Option<&str>| {
+                token
+                    .expect("oracle metadata")
+                    .parse::<usize>()
+                    .expect("oracle integer")
+            };
+            assert_eq!(parse_usize(tokens.next()), case_index);
+            let nb = parse_usize(tokens.next());
+            let na = parse_usize(tokens.next());
+            let reference: Vec<f64> = tokens
+                .map(|value| value.parse().expect("oracle coefficient"))
+                .collect();
+            assert_eq!(reference.len(), nb + na);
+            assert!(reference.iter().all(|value| value.is_finite()));
+            let actual = iirfilter(*order, wn, *band, *family, Some(0.75), Some(70.0))
+                .unwrap_or_else(|error| panic!("{name} order={order} {band:?} Wn={wn:?}: {error}"));
+            assert_eq!(actual.b.len(), nb, "{name} numerator degree");
+            assert_eq!(actual.a.len(), na, "{name} denominator degree");
+            // Coefficient-wise relative error with a small polynomial-scale
+            // floor handles exact or near-zero middle coefficients. Check the
+            // leading gain separately so binomial growth cannot mask its error.
+            for (label, actual, expected) in [
+                ("b", actual.b.as_slice(), &reference[..nb]),
+                ("a", actual.a.as_slice(), &reference[nb..]),
+            ] {
+                let scale = expected.iter().map(|value| value.abs()).fold(0.0, f64::max);
+                for (i, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+                    let tolerance = 2e-11 * expected.abs() + 2e-13 * scale;
+                    assert!(
+                        actual.is_finite() && (actual - expected).abs() <= tolerance,
+                        "{name} order={order} {band:?} Wn={wn:?} {label}[{i}]: {actual} != {expected}, tolerance={tolerance}"
+                    );
+                }
+            }
+            assert!(
+                (actual.b[0] / reference[0] - 1.0).abs() <= 2e-11,
+                "{name} order={order} {band:?} Wn={wn:?}: leading gain {} != {}",
+                actual.b[0],
+                reference[0]
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, 232, "every requested design must be compared");
+        eprintln!(
+            "IIR transfer-function oracle: {compared} designs compared, versions {}",
+            versions.trim()
+        );
+    }
 
     fn magnitude(sos: &[SosSection], normalized_frequency: f64) -> f64 {
         let omega = std::f64::consts::PI * normalized_frequency;
