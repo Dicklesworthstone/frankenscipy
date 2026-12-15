@@ -1,0 +1,17 @@
+[package]
+name = "fsci-downstream-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fsci-fft = { path = "../../crates/fsci-fft" }
+fsci-integrate = { path = "../../crates/fsci-integrate" }
+fsci-linalg = { path = "../../crates/fsci-linalg" }
+fsci-opt = { path = "../../crates/fsci-opt" }
+fsci-runtime = { path = "../../crates/fsci-runtime" }
+fsci-signal = { path = "../../crates/fsci-signal" }
+fsci-sparse = { path = "../../crates/fsci-sparse" }
+fsci-spatial = { path = "../../crates/fsci-spatial" }
+fsci-special = { path = "../../crates/fsci-special" }
+fsci-stats = { path = "../../crates/fsci-stats" }
