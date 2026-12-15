@@ -65,8 +65,8 @@ mod bench {
     ///
     /// EXISTS TO TEST A STATED MECHANISM, NOT TO TUNE. frankenscipy-llywn records this cell's
     /// mechanism as settled -- "the fill-reducing ordering is NOT the problem" -- on the grounds
-    /// that our fill is at SuperLU parity. That is true of the SHIPPING ordering: `Colamd` maps
-    /// to RCM here and gives 1,188,312 factor nonzeros against SuperLU's 1,231,312, 0.965x. AMD,
+    /// that our fill is at SuperLU parity. That was true when `Colamd` historically mapped
+    /// to RCM here and gave 1,188,312 factor nonzeros against SuperLU's 1,231,312, 0.965x. AMD,
     /// which did not exist when that was written, gives 648,372 -- 1.83x less. This harness
     /// hardcoded `LuOptions::default()` at every call site and so could not measure any ordering
     /// but the one whose exhaustion it was being cited to prove. Unset, every arm runs exactly as

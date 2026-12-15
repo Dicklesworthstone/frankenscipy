@@ -5259,8 +5259,8 @@ fn main() {
     }
 
     // ── NEW LEVER: fill-reducing ordering on a SCATTERED sparse matrix ──
-    // natural-order sparse LU fills toward dense; RCM (default Colamd→RCM) recovers
-    // the band. Both routes solve the SAME unique system (parity to rounding).
+    // natural-order sparse LU fills toward dense; RCM recovers the band.
+    // Both routes solve the SAME unique system (parity to rounding).
     println!("--- fill-reducing ordering (scattered pentadiagonal) ---");
     for &n in &[300usize, 600, 1000] {
         let a = scattered_pentadiagonal(n, 0x1234 ^ n as u64);
@@ -5269,7 +5269,7 @@ fn main() {
         let x_nat = spsolve(&a, &b, opts_with(PermutationOrdering::Natural))
             .expect("spsolve natural")
             .solution;
-        let x_rcm = spsolve(&a, &b, opts_with(PermutationOrdering::Colamd))
+        let x_rcm = spsolve(&a, &b, opts_with(PermutationOrdering::ReverseCuthillMcKee))
             .expect("spsolve rcm")
             .solution;
         let max_dx = x_nat
@@ -5294,7 +5294,7 @@ fn main() {
                 spsolve(
                     black_box(&a),
                     black_box(&b),
-                    opts_with(PermutationOrdering::Colamd),
+                    opts_with(PermutationOrdering::ReverseCuthillMcKee),
                 )
                 .unwrap(),
             );
@@ -5311,7 +5311,7 @@ fn main() {
         let a = laplacian_2d(k);
         let n = k * k;
         let b: Vec<f64> = (0..n).map(|i| 1.0 + (i % 13) as f64 * 0.5).collect();
-        let x_rcm = spsolve(&a, &b, opts_with(PermutationOrdering::Colamd))
+        let x_rcm = spsolve(&a, &b, opts_with(PermutationOrdering::ReverseCuthillMcKee))
             .expect("rcm")
             .solution;
         let x_mmd = spsolve(&a, &b, opts_with(PermutationOrdering::MmdAtPlusA))
@@ -5328,7 +5328,7 @@ fn main() {
                 spsolve(
                     black_box(&a),
                     black_box(&b),
-                    opts_with(PermutationOrdering::Colamd),
+                    opts_with(PermutationOrdering::ReverseCuthillMcKee),
                 )
                 .unwrap(),
             );
@@ -5361,7 +5361,7 @@ fn main() {
         let lu_rcm = splu(
             &a_csc,
             LuOptions {
-                ordering: PermutationOrdering::Colamd,
+                ordering: PermutationOrdering::ReverseCuthillMcKee,
                 ..LuOptions::default()
             },
         )
@@ -5404,7 +5404,7 @@ fn main() {
         let a = arrowhead(n);
         let b: Vec<f64> = (0..n).map(|i| 1.0 + (i % 13) as f64 * 0.5).collect();
 
-        let x_rcm = spsolve(&a, &b, opts_with(PermutationOrdering::Colamd))
+        let x_rcm = spsolve(&a, &b, opts_with(PermutationOrdering::ReverseCuthillMcKee))
             .expect("spsolve rcm")
             .solution;
         let x_mmd = spsolve(&a, &b, opts_with(PermutationOrdering::MmdAtPlusA))
@@ -5422,7 +5422,7 @@ fn main() {
                 spsolve(
                     black_box(&a),
                     black_box(&b),
-                    opts_with(PermutationOrdering::Colamd),
+                    opts_with(PermutationOrdering::ReverseCuthillMcKee),
                 )
                 .unwrap(),
             );

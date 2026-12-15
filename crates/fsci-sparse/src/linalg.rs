@@ -586,6 +586,318 @@ mod colamd_lu_tests {
             Err(SparseError::SingularMatrix { .. })
         ));
     }
+
+    #[test]
+    fn colamd_rcm_natural_mmd_distinct_paths_and_reconstruction() {
+        let a = asymmetric();
+        let csc = a.to_csc().expect("CSC");
+        let expected = vec![
+            vec![1.5, -0.75, 2.25, -1.25, 0.5],
+            vec![-0.5, 3.0, -1.0, 2.0, 1.25],
+        ];
+
+        let colamd = splu_native(
+            &csc,
+            LuOptions {
+                ordering: PermutationOrdering::Colamd,
+                ..LuOptions::default()
+            },
+        )
+        .expect("native COLAMD");
+        let rcm = splu_native(
+            &csc,
+            LuOptions {
+                ordering: PermutationOrdering::ReverseCuthillMcKee,
+                ..LuOptions::default()
+            },
+        )
+        .expect("native RCM");
+        let (_, colamd_cols) = colamd.native_permutations().expect("COLAMD perms");
+        let (_, rcm_cols) = rcm.native_permutations().expect("RCM perms");
+        assert_ne!(
+            colamd_cols, rcm_cols,
+            "asymmetric fixture must separate COLAMD and RCM permutations"
+        );
+
+        for (requested, expected_used, expect_static_row_map) in [
+            (
+                PermutationOrdering::Colamd,
+                PermutationOrdering::Colamd,
+                false,
+            ),
+            (
+                PermutationOrdering::ReverseCuthillMcKee,
+                PermutationOrdering::ReverseCuthillMcKee,
+                true,
+            ),
+            (
+                PermutationOrdering::Natural,
+                PermutationOrdering::Natural,
+                false,
+            ),
+            (
+                PermutationOrdering::MmdAtPlusA,
+                PermutationOrdering::MmdAtPlusA,
+                true,
+            ),
+            (
+                PermutationOrdering::MmdAta,
+                PermutationOrdering::MmdAtPlusA,
+                true,
+            ),
+            (PermutationOrdering::Amd, PermutationOrdering::Amd, true),
+        ] {
+            let factor = splu_native(
+                &csc,
+                LuOptions {
+                    ordering: requested,
+                    ..LuOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("native LU {requested:?}: {e:?}"));
+            assert_eq!(factor.backend_used, SparseBackend::NativeSparseLu);
+            assert_eq!(
+                factor.ordering_used, expected_used,
+                "native LU requested {requested:?}"
+            );
+            let SparseLuInternal::Native(native) = &factor.lu_internal else {
+                unreachable!();
+            };
+            assert_eq!(
+                native.rhs_gather.is_some(),
+                expect_static_row_map,
+                "static row permutation flag for {requested:?}"
+            );
+            assert_reconstruction(&a, &factor);
+            for transpose in [false, true] {
+                let rhs: Vec<_> = expected.iter().map(|x| product(&a, x, transpose)).collect();
+                let panel = if transpose {
+                    splu_solve_transpose_many(&factor, &rhs)
+                } else {
+                    splu_solve_many(&factor, &rhs)
+                }
+                .expect("panel solve");
+                for ((b, sol), want) in rhs.iter().zip(&panel).zip(&expected) {
+                    let scalar = if transpose {
+                        splu_solve_transpose(&factor, b)
+                    } else {
+                        splu_solve(&factor, b)
+                    }
+                    .expect("scalar solve");
+                    assert_close(sol, want);
+                    assert_close(&scalar, want);
+                    assert_close(&product(&a, sol, transpose), b);
+                }
+            }
+        }
+
+        // Distinct ILU path: ILU executes MmdAta directly (reporting MmdAta), whereas
+        // native LU substitutes MmdAtPlusA (reporting MmdAtPlusA). Both share COLAMD.
+        let ilu_colamd = spilu(&csc, IluOptions::default()).expect("spilu COLAMD");
+        assert_eq!(ilu_colamd.ordering_used, PermutationOrdering::Colamd);
+        let mut ilu_colamd_cols = vec![0usize; 5];
+        for (orig_col, &step) in ilu_colamd.perm_c().iter().enumerate() {
+            ilu_colamd_cols[step] = orig_col;
+        }
+        assert_eq!(ilu_colamd_cols, colamd_cols);
+
+        let ilu_mmd_ata = spilu(
+            &csc,
+            IluOptions {
+                ordering: PermutationOrdering::MmdAta,
+                ..IluOptions::default()
+            },
+        )
+        .expect("spilu MmdAta");
+        assert_eq!(
+            ilu_mmd_ata.ordering_used,
+            PermutationOrdering::MmdAta,
+            "ILU must keep its own MmdAta route distinct from native LU's MmdAtPlusA fallback"
+        );
+    }
+
+    #[test]
+    fn colamd_zero_diagonal_supercolumns_and_singular_variants() {
+        // Nonsingular asymmetric matrix with an all-zero diagonal forces off-diagonal
+        // pivoting at every step, even at diag_pivot_thresh = 0.0.
+        let zero_diag = CsrMatrix::from_components(
+            Shape2D::new(6, 6),
+            vec![
+                4.0, 1.0, 5.0, -0.5, 0.25, 6.0, -1.0, 7.0, 0.5, 8.0, 9.0, -0.25,
+            ],
+            vec![1, 4, 2, 5, 0, 3, 1, 4, 2, 5, 0, 3],
+            vec![0, 2, 4, 6, 8, 10, 12],
+            false,
+        )
+        .expect("zero-diagonal CSR");
+        let zero_diag_csc = zero_diag.to_csc().expect("zero-diagonal CSC");
+        let x_true = vec![1.0, -2.0, 0.5, 3.0, -1.5, 2.5];
+        for thresh in [0.0, 0.1, 1.0] {
+            let factor = splu_native(
+                &zero_diag_csc,
+                LuOptions {
+                    diag_pivot_thresh: thresh,
+                    ..LuOptions::default()
+                },
+            )
+            .expect("zero-diagonal COLAMD factor");
+            assert_eq!(factor.ordering_used, PermutationOrdering::Colamd);
+            let (_, cols) = factor.native_permutations().expect("perms");
+            // Independently verified against SciPy/SuperLU COLAMD + sp_preorder.
+            assert_eq!(cols, vec![0, 3, 1, 4, 2, 5]);
+            assert_reconstruction(&zero_diag, &factor);
+            for transpose in [false, true] {
+                let b = product(&zero_diag, &x_true, transpose);
+                let x = if transpose {
+                    splu_solve_transpose(&factor, &b)
+                } else {
+                    splu_solve(&factor, &b)
+                }
+                .expect("zero-diagonal solve");
+                assert_close(&x, &x_true);
+                assert_close(&product(&zero_diag, &x, transpose), &b);
+            }
+        }
+
+        // Identical-pattern columns exercise COLAMD supercolumn detection & child ordering.
+        let supercol = CscMatrix::from_components(
+            Shape2D::new(6, 6),
+            vec![
+                5.0, 1.0, 2.0, 0.5, 1.0, 6.0, 1.5, 0.25, 0.5, 1.0, 7.0, 1.0, 0.5, 1.0, 8.0, 2.0,
+                1.0, 0.25, 1.5, 9.0, 0.25, 1.0, 0.5, 10.0,
+            ],
+            vec![
+                0, 1, 2, 5, 0, 1, 2, 5, 0, 1, 2, 5, 1, 2, 3, 4, 1, 2, 3, 4, 0, 3, 4, 5,
+            ],
+            vec![0, 4, 8, 12, 16, 20, 24],
+            false,
+        )
+        .expect("supercol CSC");
+        let supercol_csr = supercol.to_csr().expect("supercol CSR");
+        let supercol_factor =
+            splu_native(&supercol, LuOptions::default()).expect("supercol COLAMD");
+        let (_, supercol_cols) = supercol_factor.native_permutations().expect("perms");
+        assert_eq!(supercol_cols, vec![0, 1, 2, 5, 3, 4]);
+        assert_reconstruction(&supercol_csr, &supercol_factor);
+
+        // Singular cases under COLAMD: empty row, empty column, all explicit structural zeros,
+        // and numerical cancellation to a zero pivot during elimination.
+        let empty_row = CscMatrix::from_components(
+            Shape2D::new(4, 4),
+            vec![2.0, 3.0, 4.0, 1.0],
+            vec![0, 1, 3, 3],
+            vec![0, 1, 2, 3, 4],
+            false,
+        )
+        .expect("empty-row CSC");
+        let empty_col = CscMatrix::from_components(
+            Shape2D::new(4, 4),
+            vec![2.0, 1.0, 3.0, 4.0],
+            vec![0, 3, 1, 2],
+            vec![0, 2, 3, 4, 4],
+            false,
+        )
+        .expect("empty-col CSC");
+        let all_zeros = CscMatrix::from_components(
+            Shape2D::new(4, 4),
+            vec![0.0; 6],
+            vec![0, 1, 1, 2, 2, 3],
+            vec![0, 2, 4, 5, 6],
+            false,
+        )
+        .expect("all-zeros CSC");
+        // Row 2 = Row 0 + 2 * Row 1 -> cancels numerically to zero pivot under COLAMD.
+        let cancellation = CsrMatrix::from_components(
+            Shape2D::new(4, 4),
+            vec![2.0, 1.0, 1.0, 3.0, 4.0, 6.0, 1.0, 2.0, 5.0],
+            vec![0, 2, 0, 1, 0, 1, 2, 1, 3],
+            vec![0, 2, 4, 7, 9],
+            false,
+        )
+        .expect("cancellation CSR")
+        .to_csc()
+        .expect("cancellation CSC");
+
+        for (label, singular) in [
+            ("empty_row", &empty_row),
+            ("empty_col", &empty_col),
+            ("all_structural_zeros", &all_zeros),
+            ("numerical_cancellation", &cancellation),
+        ] {
+            let result = splu_native(singular, LuOptions::default());
+            assert!(
+                matches!(result, Err(SparseError::SingularMatrix { .. })),
+                "{label}: expected SingularMatrix, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spsolve_banded_and_casp_substitutions_report_actual_ordering() {
+        let n = 300usize;
+        let build_tridiag = |upper: f64, lower: f64| {
+            let mut rows = Vec::with_capacity(3 * n);
+            let mut cols = Vec::with_capacity(3 * n);
+            let mut data = Vec::with_capacity(3 * n);
+            for i in 0..n {
+                rows.push(i);
+                cols.push(i);
+                data.push(4.0);
+                if i + 1 < n {
+                    rows.push(i);
+                    cols.push(i + 1);
+                    data.push(upper);
+                    rows.push(i + 1);
+                    cols.push(i);
+                    data.push(lower);
+                }
+            }
+            CooMatrix::from_triplets(Shape2D::new(n, n), data, rows, cols, false)
+                .unwrap()
+                .to_csr()
+                .unwrap()
+        };
+        let b: Vec<f64> = (0..n).map(|i| 1.0 + (i % 7) as f64 * 0.25).collect();
+
+        // Banded Cholesky and Banded LU solve in natural banded storage, so under default
+        // Colamd they must explicitly report Natural rather than echoing Colamd.
+        let spd = build_tridiag(-1.0, -1.0);
+        let chol_res = spsolve(&spd, &b, SolveOptions::default()).expect("banded cholesky");
+        assert_eq!(chol_res.backend_used, SparseBackend::BandedCholesky);
+        assert_eq!(chol_res.ordering_used, PermutationOrdering::Natural);
+
+        let nonsym = build_tridiag(-1.0, -2.0);
+        let banded_res = spsolve(&nonsym, &b, SolveOptions::default()).expect("banded LU");
+        assert_eq!(banded_res.backend_used, SparseBackend::BandedLu);
+        assert_eq!(banded_res.ordering_used, PermutationOrdering::Natural);
+
+        // Explicitly named elimination orderings must not be silently substituted by BandedLu.
+        for named in [
+            PermutationOrdering::ReverseCuthillMcKee,
+            PermutationOrdering::Natural,
+        ] {
+            let res = spsolve(
+                &nonsym,
+                &b,
+                SolveOptions {
+                    ordering: named,
+                    ..SolveOptions::default()
+                },
+            )
+            .expect("explicit ordering on banded matrix");
+            assert_eq!(res.backend_used, SparseBackend::NativeSparseLu);
+            assert_eq!(res.ordering_used, named);
+            assert!(relative_residual(&nonsym, &b, &res.solution) < 1e-11);
+        }
+
+        // CASP iterative solve applies no permutation ordering and must report Natural.
+        let mut portfolio = SparseSolverPortfolio::new(RuntimeMode::Strict, 16);
+        let casp = spsolve_with_casp(&spd, &b, SolveOptions::default(), &mut portfolio)
+            .expect("casp solve");
+        if matches!(casp.backend_used, SparseBackend::Iterative(_)) {
+            assert_eq!(casp.ordering_used, PermutationOrdering::Natural);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -5007,7 +5319,7 @@ impl NativeSparseLu {
         // column while the row SETS slide with the band, so the arithmetic test is satisfied by
         // columns whose patterns do not nest at all, and the planner emits ONE block spanning
         // the whole matrix. Measured on both cells this repo tracks: `blocks=1 widest=4096
-        // coverage=1.000` under `Colamd`, against `blocks=2609 widest=459 coverage=0.112` and
+        // coverage=1.000` under the former `Colamd` alias for RCM, against `blocks=2609 widest=459 coverage=0.112` and
         // `blocks=3052 widest=121 coverage=0.030` under AMD, where the padding blowup is 1.01
         // and 1.00 — i.e. the AMD blocks are real and essentially free to pad.
         //
@@ -6495,8 +6807,14 @@ pub fn spsolve(a: &CsrMatrix, b: &[f64], options: SolveOptions) -> SparseResult<
         // paying the general sparse LU's per-entry bookkeeping. Symmetric arms go to
         // banded Cholesky (half the flops, no pivoting) and SELF-VALIDATE against the
         // real A, so anything non-PD or ill-conditioned falls straight through to the
-        // general banded LU below rather than returning a bad answer.
-        if sparse_banded_direct_candidate(n, bandwidth) {
+        // general banded LU below rather than returning a bad answer. Both banded
+        // routes solve in natural banded storage without permuting rows/columns, so
+        // they substitute only when the caller permits structural substitution and
+        // honestly report `PermutationOrdering::Natural`.
+        if options.backend == SparseBackend::Auto
+            && ordering_permits_structural_substitution(options.ordering)
+            && sparse_banded_direct_candidate(n, bandwidth)
+        {
             let banded_warnings = || {
                 if over_dense_guard {
                     vec![format!(
@@ -6513,7 +6831,7 @@ pub fn spsolve(a: &CsrMatrix, b: &[f64], options: SolveOptions) -> SparseResult<
                 return Ok(SolveResult {
                     solution,
                     backend_used: SparseBackend::BandedCholesky,
-                    ordering_used: options.ordering,
+                    ordering_used: PermutationOrdering::Natural,
                     warnings: banded_warnings(),
                 });
             }
@@ -6521,7 +6839,7 @@ pub fn spsolve(a: &CsrMatrix, b: &[f64], options: SolveOptions) -> SparseResult<
             return Ok(SolveResult {
                 solution,
                 backend_used: SparseBackend::BandedLu,
-                ordering_used: options.ordering,
+                ordering_used: PermutationOrdering::Natural,
                 warnings: banded_warnings(),
             });
         }
@@ -17114,6 +17432,18 @@ pub fn solve_with_casp_portfolio(
     portfolio: &mut SparseSolverPortfolio,
     iterative_opts: IterativeSolveOptions,
 ) -> SparseResult<CaspPortfolioSolveResult> {
+    solve_with_casp_portfolio_inner(a, b, x0, portfolio, iterative_opts, SolveOptions::default())
+        .map(|(result, _)| result)
+}
+
+fn solve_with_casp_portfolio_inner(
+    a: &CsrMatrix,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    portfolio: &mut SparseSolverPortfolio,
+    iterative_opts: IterativeSolveOptions,
+    direct_opts: SolveOptions,
+) -> SparseResult<(CaspPortfolioSolveResult, PermutationOrdering)> {
     let shape = a.shape();
     if !shape.is_square() {
         return Err(SparseError::InvalidShape {
@@ -17149,6 +17479,7 @@ pub fn solve_with_casp_portfolio(
         portfolio.select_action(cond_estimate, Some(structural));
 
     let mut direct_backend = None;
+    let mut ordering_used = PermutationOrdering::Natural;
     let (x, converged, iters, res_norm, fallback_active) = match action {
         SparseSolverAction::ConjugateGradient => {
             let res = cg(a, b, x0, iterative_opts)?;
@@ -17201,9 +17532,10 @@ pub fn solve_with_casp_portfolio(
             )
         }
         SparseSolverAction::SuperLU => {
-            let res = spsolve(a, b, SolveOptions::default())?;
+            let res = spsolve(a, b, direct_opts)?;
             let (ok, residual) = direct_solve_status(a, b, &res.solution);
             direct_backend = Some(res.backend_used);
+            ordering_used = res.ordering_used;
             (res.solution, ok, 1, residual, false)
         }
     };
@@ -17222,10 +17554,11 @@ pub fn solve_with_casp_portfolio(
     // `fallback_active` in the result and the portfolio evidence.
     let (final_x, final_converged, final_iters, final_res, final_fallback) =
         if !converged && action != SparseSolverAction::SuperLU {
-            match spsolve(a, b, SolveOptions::default()) {
+            match spsolve(a, b, direct_opts) {
                 Ok(slv) => {
                     let (ok, residual) = direct_solve_status(a, b, &slv.solution);
                     direct_backend = Some(slv.backend_used);
+                    ordering_used = slv.ordering_used;
                     (slv.solution, ok, iters + 1, residual, true)
                 }
                 Err(_) => (x, converged, iters, res_norm, fallback_active),
@@ -17248,19 +17581,22 @@ pub fn solve_with_casp_portfolio(
         relative_residual: Some(final_res),
     });
 
-    Ok(CaspPortfolioSolveResult {
-        chosen_action: action,
-        posterior,
-        expected_losses,
-        cond_estimate,
-        structure: structural,
-        x: final_x,
-        converged: final_converged,
-        iterations: final_iters,
-        residual_norm: final_res,
-        fallback_active: final_fallback,
-        direct_backend,
-    })
+    Ok((
+        CaspPortfolioSolveResult {
+            chosen_action: action,
+            posterior,
+            expected_losses,
+            cond_estimate,
+            structure: structural,
+            x: final_x,
+            converged: final_converged,
+            iterations: final_iters,
+            residual_norm: final_res,
+            fallback_active: final_fallback,
+            direct_backend,
+        },
+        ordering_used,
+    ))
 }
 
 /// Solve a sparse linear system using CASP Bayesian expected-loss portfolio selection.
@@ -17380,7 +17716,14 @@ fn spsolve_with_casp_internal(
         check_finite: false,
     };
 
-    let casp_res = solve_with_casp_portfolio(a, b, None, portfolio, iterative_opts)?;
+    let direct_opts = SolveOptions {
+        mode: options.mode,
+        backend: options.backend,
+        ordering: options.ordering,
+        check_finite: false,
+    };
+    let (casp_res, ordering_used) =
+        solve_with_casp_portfolio_inner(a, b, None, portfolio, iterative_opts, direct_opts)?;
 
     // frankenscipy-7tb8d.11: the CASP choice, in the mode the call ran in. After an iterative
     // arm fell back, the answer is the direct LU's, and that is the action recorded.
@@ -17444,7 +17787,7 @@ fn spsolve_with_casp_internal(
     Ok(SolveResult {
         solution: casp_res.x,
         backend_used,
-        ordering_used: options.ordering,
+        ordering_used,
         warnings,
     })
 }
@@ -23071,6 +23414,7 @@ mod tests {
             "the fixture exercises a size the automatic entry point densifies"
         );
         for ordering in [
+            PermutationOrdering::Colamd,
             PermutationOrdering::Natural,
             PermutationOrdering::ReverseCuthillMcKee,
             PermutationOrdering::Amd,
@@ -26177,9 +26521,12 @@ mod tests {
                 PermutationOrdering::Natural,
             ),
             (
-                "scattered, where the fast path already takes every update",
+                // RCM recovers the pentadiagonal band symmetrically so every trailing
+                // update fits inside the in-place fast path; column-only COLAMD does not
+                // preserve the symmetric band envelope.
+                "scattered, where RCM recovers the band and the fast path takes every update",
                 scattered_pentadiagonal_csr(6),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
             ),
         ] {
             SPLU_ONE_COLUMN_INSERT_ENABLE.store(false, Ordering::Relaxed);
@@ -26244,15 +26591,15 @@ mod tests {
         let _restore_banded = RestoreBandedToggle::lock();
         SPLU_BANDED_ENABLE.store(false, std::sync::atomic::Ordering::Relaxed);
 
-        // MUST NOT FIRE: scattered takes the in-place fast path on 100% of updates
-        // (measured: merges=0), so nothing ever reaches the partial path and the histogram
-        // must be entirely empty. A counter that populated here would be recording updates
-        // the fast path ACCEPTED, and every share derived from it would describe the wrong
-        // population.
+        // MUST NOT FIRE: under symmetric RCM, scattered recovers the pentadiagonal band
+        // and takes the in-place fast path on 100% of updates (measured: merges=0), so
+        // nothing ever reaches the partial path and the histogram must be entirely empty.
+        // A counter that populated here would be recording updates the fast path ACCEPTED,
+        // and every share derived from it would describe the wrong population.
         NativeSparseLu::factorize_csr(
             &scattered_pentadiagonal_csr(8),
             1.0,
-            PermutationOrdering::Colamd,
+            PermutationOrdering::ReverseCuthillMcKee,
         )
         .expect("scattered factorization");
         assert_eq!(
@@ -31051,22 +31398,23 @@ mod tests {
                 // side=10, and more fill means more opportunity for a pivot to move a
                 // row and trip the refusal. Verifying at n=1,000 and certifying at
                 // n=4,096 would have left exactly the gap this whole diagnostic exists
-                // to close.
-                "THE MEASURED CELL: cubic side=16, Colamd, thresh=1.0 (harness conditions)",
+                // to close. Explicit RCM keeps this symmetric envelope diagnostic
+                // independent of the column-only COLAMD default.
+                "THE MEASURED CELL: cubic side=16, RCM, thresh=1.0 (historical envelope conditions)",
                 splu_dirichlet_laplacian_3d(16),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
                 1.0,
             ),
             (
-                "measured cell: cubic side=10, Colamd, thresh=1.0 (harness conditions)",
+                "measured cell: cubic side=10, RCM, thresh=1.0 (historical envelope conditions)",
                 splu_dirichlet_laplacian_3d(10),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
                 1.0,
             ),
             (
                 "same cell, diagonal-favouring thresh=0.0",
                 splu_dirichlet_laplacian_3d(10),
-                PermutationOrdering::Colamd,
+                PermutationOrdering::ReverseCuthillMcKee,
                 0.0,
             ),
             (
