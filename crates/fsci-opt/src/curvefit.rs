@@ -4190,7 +4190,7 @@ mod tests {
         let rows: Vec<Vec<f64>> = (0..16).map(|i| vec![i as f64]).collect();
         let results = try_least_squares_many(
             |x, data| {
-                if (data[0] as usize) % 3 == 0 {
+                if (data[0] as usize).is_multiple_of(3) {
                     Err(OptError::NoConvergence {
                         detail: format!("simulation {}", data[0]),
                     })

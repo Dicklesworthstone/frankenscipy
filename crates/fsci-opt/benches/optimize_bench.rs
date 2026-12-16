@@ -450,7 +450,7 @@ fn report_bench_elf_sha256() -> Result<(), String> {
     let identity = (|| {
         let executable = std::env::current_exe()?;
         let bytes = std::fs::read(executable)?;
-        Ok::<_, io::Error>(format!("{:x}", Sha256::digest(bytes)))
+        Ok::<_, io::Error>(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     })();
     match &identity {
         Ok(hash) => println!("bench_elf_sha256={hash}"),

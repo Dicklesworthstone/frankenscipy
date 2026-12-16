@@ -45,7 +45,10 @@ const SELF_SOURCE: &[u8] = include_bytes!("probe_rch_source_freshness.rs");
 
 fn main() {
     println!("marker={MARKER}");
-    println!("compiled_source_sha256={:x}", Sha256::digest(SELF_SOURCE));
+    println!(
+        "compiled_source_sha256={}",
+        fsci_runtime::format_sha256_hex(Sha256::digest(SELF_SOURCE))
+    );
     println!("compiled_source_len={}", SELF_SOURCE.len());
     // Host identity from inside the measuring process: `rch` dispatches per invocation and
     // does move between them, so a worker named in a build log is not evidence about which

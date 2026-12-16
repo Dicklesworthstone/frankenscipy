@@ -310,11 +310,11 @@ mod bench {
             digest.update(value.to_le_bytes());
         }
         let digest = digest.finalize();
-        Ok(format!("{digest:x}"))
+        Ok(fsci_runtime::format_sha256_hex(digest))
     }
 
     fn bytes_sha256(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        fsci_runtime::format_sha256_hex(Sha256::digest(bytes))
     }
 
     struct Scipy {
@@ -1192,7 +1192,7 @@ mod bench {
         let executable =
             std::env::current_exe().map_err(|error| format!("current executable: {error}"))?;
         let bytes = std::fs::read(executable).map_err(|error| format!("read own ELF: {error}"))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     fn required_env(name: &str) -> Result<String, String> {

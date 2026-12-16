@@ -228,7 +228,7 @@ mod bench {
             let bytes = std::fs::read(&exe).expect("read own ELF");
             let mut h = Sha256::new();
             h.update(&bytes);
-            format!("{:x}", h.finalize())
+            fsci_runtime::format_sha256_hex(h.finalize())
         };
         println!("elf_sha256={sha}");
         println!("elf_path={}", exe.display());

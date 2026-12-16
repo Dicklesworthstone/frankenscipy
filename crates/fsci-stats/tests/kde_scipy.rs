@@ -99,9 +99,7 @@ fn weighted_kde_normalization_zero_weights_and_log_tails() {
 
             for dimensions in [1, 2, 3] {
                 let mut rows = data(dimensions);
-                for value in &mut rows[0] {
-                    *value = 1.0e300;
-                }
+                rows[0].fill(1.0e300);
                 let weighted = GaussianKdeNd::with_weights(&rows, &WEIGHTS).unwrap();
                 let removed = GaussianKdeNd::with_weights(&rows[1..], &WEIGHTS[1..]).unwrap();
                 let scaled = GaussianKdeNd::with_weights(&rows, &scaled_weights).unwrap();

@@ -979,7 +979,7 @@ dependencies = [
  "nalgebra",
  "proptest",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -992,7 +992,7 @@ dependencies = [
  "fsci-runtime",
  "fsci-spatial",
  "proptest",
- "sha2 0.10.9",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1018,7 +1018,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1051,7 +1051,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1088,7 +1088,7 @@ dependencies = [
  "proptest",
  "rayon",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.2",
  "thiserror",
  "zip",
 ]
@@ -1112,7 +1112,7 @@ dependencies = [
  "fsci-integrate",
  "fsci-linalg",
  "fsci-runtime",
- "sha2 0.10.9",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1129,7 +1129,7 @@ dependencies = [
  "proptest",
  "rand 0.10.4",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.2",
 ]
 
 [[package]]

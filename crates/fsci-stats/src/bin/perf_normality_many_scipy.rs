@@ -541,7 +541,7 @@ for line in sys.stdin:
                     ROWS * COLS * size_of::<f64>()
                 ));
             }
-            let payload_sha256 = format!("{:x}", Sha256::digest(&payload));
+            let payload_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(&payload));
             if payload_sha256.cmp(&data.input_sha256).is_ne() {
                 return Err(format!(
                     "Rust fixture payload SHA changed: built={} streamed={payload_sha256}",
@@ -733,7 +733,7 @@ for line in sys.stdin:
         }
         Dataset {
             rows,
-            input_sha256: format!("{:x}", digest.finalize()),
+            input_sha256: fsci_runtime::format_sha256_hex(digest.finalize()),
             regime_counts,
         }
     }
@@ -1662,7 +1662,7 @@ for line in sys.stdin:
     fn sha256_file(path: &Path) -> Result<String, String> {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("read {} for SHA-256: {error}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     fn require_hex_sha(value: &str, label: &str) -> Result<(), String> {

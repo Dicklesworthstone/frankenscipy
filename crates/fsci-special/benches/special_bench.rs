@@ -133,7 +133,7 @@ mod live_kv {
             let input_sha = {
                 let mut hasher = Sha256::new();
                 hasher.update(&payload);
-                format!("{:x}", hasher.finalize())
+                fsci_runtime::format_sha256_hex(hasher.finalize())
             };
             if !reply.starts_with("CASE ")
                 || !reply.contains(&format!("order={ORDER}"))
@@ -382,7 +382,10 @@ mod live_kv {
             std::fs::read(&executable)
                 .map_err(|error| format!("failed to read current executable: {error}"))?,
         );
-        println!("elf_sha256={:x}", hasher.finalize());
+        println!(
+            "elf_sha256={}",
+            fsci_runtime::format_sha256_hex(hasher.finalize())
+        );
 
         let live_index = arguments
             .iter()

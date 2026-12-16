@@ -51,6 +51,19 @@ pub use signals::{DecisionSignals, SignalSequence};
 pub use supervision::{PolicySupervisor, SupervisionConfig, SupervisionEvent, SupervisionStatus};
 pub use warnings::{Warning, WarningCategory, catch_warnings, warn};
 
+/// Format a 32-byte digest (such as a SHA-256 output) as exactly 64 lowercase hexadecimal digits.
+#[must_use]
+pub fn format_sha256_hex(digest: impl Into<[u8; 32]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes: [u8; 32] = digest.into();
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -4370,5 +4383,30 @@ mod tests {
             recalibrated_fwd_held_out_rate <= alpha,
             "CRC recalibrated on shifted corpus must keep held-out exceedance <= alpha: {recalibrated_fwd_held_out_rate}"
         );
+    }
+
+    #[test]
+    fn format_sha256_hex_preserves_64_lowercase_digits_and_leading_zeros() {
+        assert_eq!(format_sha256_hex([0u8; 32]), "0".repeat(64));
+        assert_eq!(format_sha256_hex([0xffu8; 32]), "f".repeat(64));
+
+        for chunk in 0u8..8 {
+            let mut block = [0u8; 32];
+            for (offset, slot) in block.iter_mut().enumerate() {
+                *slot = chunk * 32 + u8::try_from(offset).expect("offset fits in u8");
+            }
+            let encoded = format_sha256_hex(block);
+            assert_eq!(encoded.len(), 64);
+            assert!(
+                encoded
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "non-lowercase-hex byte in {encoded}"
+            );
+            for (index, byte) in block.iter().enumerate() {
+                let expected = format!("{byte:02x}");
+                assert_eq!(&encoded[index * 2..index * 2 + 2], expected);
+            }
+        }
     }
 }

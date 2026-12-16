@@ -1067,7 +1067,7 @@ for raw_line in sys.stdin.buffer:
             fixture.push(row);
             params.push(row_params);
         }
-        let fixture_sha256 = format!("{:x}", Sha256::digest(&fixture_bytes));
+        let fixture_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(&fixture_bytes));
         Dataset {
             fixture,
             params,
@@ -1113,7 +1113,7 @@ for raw_line in sys.stdin.buffer:
                 dynamic_pressure,
             ]);
         }
-        let fixture_sha256 = format!("{:x}", Sha256::digest(&fixture_bytes));
+        let fixture_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(&fixture_bytes));
         Dataset {
             fixture,
             params,
@@ -2311,7 +2311,7 @@ for raw_line in sys.stdin.buffer:
     fn sha256_file(path: &Path) -> Result<String, String> {
         let bytes =
             std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     fn require_hex_sha(value: &str, label: &str) -> Result<(), String> {

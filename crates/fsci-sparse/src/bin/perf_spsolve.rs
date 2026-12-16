@@ -614,7 +614,7 @@ fn cubic_fixture_sha256(matrix: &CsrMatrix, rhs: &[f64]) -> String {
     for &value in rhs {
         hasher.update(value.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    fsci_runtime::format_sha256_hex(hasher.finalize())
 }
 
 #[cfg(feature = "sparse-incumbent-bench")]
@@ -816,7 +816,7 @@ fn cubic_splu_fixture_sha256(matrix: &CscMatrix, right_hand_sides: &[Vec<f64>]) 
             hasher.update(value.to_le_bytes());
         }
     }
-    format!("{:x}", hasher.finalize())
+    fsci_runtime::format_sha256_hex(hasher.finalize())
 }
 
 /// One fsci-only factorization, one fixture, one ordering -- the sweep behind frankenscipy-run7d.1.
@@ -1086,7 +1086,7 @@ fn profile_convection_splu_rust(
             output_bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let output_sha256 = format!("{:x}", Sha256::digest(&output_bytes));
+    let output_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(&output_bytes));
     if let Some(path) = output_path {
         let mut output = std::fs::OpenOptions::new()
             .write(true)
@@ -1224,7 +1224,7 @@ fn profile_neumann_cuboid_splu_rust(
             output_bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let output_sha256 = format!("{:x}", Sha256::digest(&output_bytes));
+    let output_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(&output_bytes));
     if let Some(path) = output_path {
         let mut output = std::fs::OpenOptions::new()
             .write(true)
@@ -1303,7 +1303,7 @@ fn profile_periodic_cuboid_splu_rust(
             output_bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let output_sha256 = format!("{:x}", Sha256::digest(&output_bytes));
+    let output_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(&output_bytes));
     if let Some(path) = output_path {
         let mut output = std::fs::OpenOptions::new()
             .write(true)
@@ -1372,7 +1372,7 @@ fn profile_periodic_cuboid_spsolve_rust(
     for &value in &warm.solution {
         output_bytes.extend_from_slice(&value.to_le_bytes());
     }
-    let output_sha256 = format!("{:x}", Sha256::digest(&output_bytes));
+    let output_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(&output_bytes));
     if let Some(path) = output_path {
         let mut output = std::fs::OpenOptions::new()
             .write(true)
@@ -2108,7 +2108,7 @@ mod cubic_live {
         for &value in &fixture.rhs {
             hasher.update(value.to_le_bytes());
         }
-        format!("{:x}", hasher.finalize())
+        fsci_runtime::format_sha256_hex(hasher.finalize())
     }
 
     fn combined_input_sha256(fixtures: &[Fixture]) -> String {
@@ -2117,7 +2117,7 @@ mod cubic_live {
             hasher.update((fixture.side as u64).to_le_bytes());
             hasher.update(fixture_input_sha256(fixture).as_bytes());
         }
-        format!("{:x}", hasher.finalize())
+        fsci_runtime::format_sha256_hex(hasher.finalize())
     }
 
     fn splu_fixture_input_sha256(fixture: &SpluFixture) -> String {
@@ -2139,7 +2139,7 @@ mod cubic_live {
                 hasher.update(value.to_le_bytes());
             }
         }
-        format!("{:x}", hasher.finalize())
+        fsci_runtime::format_sha256_hex(hasher.finalize())
     }
 
     fn spsolve_many_fixture_input_sha256s(fixture: &SpluFixture) -> Vec<String> {
@@ -2163,7 +2163,7 @@ mod cubic_live {
                 for &value in right_hand_side {
                     hasher.update(value.to_le_bytes());
                 }
-                format!("{:x}", hasher.finalize())
+                fsci_runtime::format_sha256_hex(hasher.finalize())
             })
             .collect()
     }
@@ -2173,13 +2173,13 @@ mod cubic_live {
         for fixture in fixtures {
             hasher.update(splu_fixture_input_sha256(fixture).as_bytes());
         }
-        format!("{:x}", hasher.finalize())
+        fsci_runtime::format_sha256_hex(hasher.finalize())
     }
 
     fn sha256_file(path: &Path) -> Result<String, String> {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("read {} for SHA-256: {error}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     fn sha256_of_self() -> Result<String, String> {
@@ -2217,14 +2217,14 @@ mod cubic_live {
         let elf_sha256 = sha256_of_self()?;
         println!("elf_sha256={elf_sha256}");
         println!(
-            "linalg_source_fresh={linalg_fresh} compiled_sha256={:x} runtime_sha256={:x}",
-            Sha256::digest(LINALG_SOURCE_BYTES),
-            Sha256::digest(&linalg_runtime)
+            "linalg_source_fresh={linalg_fresh} compiled_sha256={} runtime_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(LINALG_SOURCE_BYTES)),
+            fsci_runtime::format_sha256_hex(Sha256::digest(&linalg_runtime))
         );
         println!(
-            "harness_source_fresh={harness_fresh} compiled_sha256={:x} runtime_sha256={:x}",
-            Sha256::digest(HARNESS_SOURCE_BYTES),
-            Sha256::digest(&harness_runtime)
+            "harness_source_fresh={harness_fresh} compiled_sha256={} runtime_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE_BYTES)),
+            fsci_runtime::format_sha256_hex(Sha256::digest(&harness_runtime))
         );
         println!(
             "marker_check expected={} observed={} fresh={marker_fresh}",
@@ -3354,12 +3354,12 @@ mod cubic_live {
         );
         println!("trj_booking_claim_message_id={booking_claim}");
         println!(
-            "linalg_source_sha256={:x}",
-            Sha256::digest(LINALG_SOURCE_BYTES)
+            "linalg_source_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(LINALG_SOURCE_BYTES))
         );
         println!(
-            "harness_source_sha256={:x}",
-            Sha256::digest(HARNESS_SOURCE_BYTES)
+            "harness_source_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE_BYTES))
         );
 
         let affinity = cpu_affinity()?;
@@ -3564,12 +3564,12 @@ mod cubic_live {
         );
         println!("trj_booking_claim_message_id={booking_claim}");
         println!(
-            "linalg_source_sha256={:x}",
-            Sha256::digest(LINALG_SOURCE_BYTES)
+            "linalg_source_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(LINALG_SOURCE_BYTES))
         );
         println!(
-            "harness_source_sha256={:x}",
-            Sha256::digest(HARNESS_SOURCE_BYTES)
+            "harness_source_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE_BYTES))
         );
 
         let affinity = cpu_affinity()?;
@@ -3643,7 +3643,7 @@ mod cubic_live {
         for digest in &live_input_digests {
             combined_hasher.update(digest.as_bytes());
         }
-        let shared_input_sha256 = format!("{:x}", combined_hasher.finalize());
+        let shared_input_sha256 = fsci_runtime::format_sha256_hex(combined_hasher.finalize());
         let (row_x, row_y, row_z) = periodic_cuboid_extents()?;
         println!(
             "fixture: cuboid_extents={row_x}x{row_y}x{row_z} boundary=periodic shift=0.001 \
@@ -4240,12 +4240,12 @@ mod cubic_live {
         );
         println!("trj_booking_claim_message_id={booking_claim}");
         println!(
-            "linalg_source_sha256={:x}",
-            Sha256::digest(LINALG_SOURCE_BYTES)
+            "linalg_source_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(LINALG_SOURCE_BYTES))
         );
         println!(
-            "harness_source_sha256={:x}",
-            Sha256::digest(HARNESS_SOURCE_BYTES)
+            "harness_source_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE_BYTES))
         );
         // SOURCE MARKER ON THE ROW ITSELF, not only behind `--source-marker`.
         //

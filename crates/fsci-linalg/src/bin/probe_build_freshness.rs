@@ -59,7 +59,7 @@ mod probe {
     const COMPILED_SELF_SOURCE: &str = include_str!("probe_build_freshness.rs");
 
     fn sha256(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        fsci_runtime::format_sha256_hex(Sha256::digest(bytes))
     }
 
     /// Outcome of comparing one file's compiled-in text against the same file on disk.

@@ -759,10 +759,9 @@ for raw_line in sys.stdin.buffer:
 
     pub fn run() {
         let exe = std::env::current_exe().expect("current_exe");
-        let sha = format!(
-            "{:x}",
-            Sha256::digest(std::fs::read(&exe).expect("read own ELF"))
-        );
+        let sha = fsci_runtime::format_sha256_hex(Sha256::digest(
+            std::fs::read(&exe).expect("read own ELF"),
+        ));
         println!("elf_sha256={sha}");
         println!("elf_path={}", exe.display());
 

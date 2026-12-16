@@ -464,7 +464,7 @@ for line in sys.stdin:
                 digest.update(value.to_le_bytes());
             }
         }
-        format!("{:x}", digest.finalize())
+        fsci_runtime::format_sha256_hex(digest.finalize())
     }
 
     fn options() -> MinimizeOptions<'static> {
@@ -1426,7 +1426,7 @@ for line in sys.stdin:
     fn sha256_file(path: &Path) -> Result<String, String> {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("read {} for SHA-256: {error}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     fn sha256_of_self() -> Result<String, String> {
@@ -1559,8 +1559,8 @@ for line in sys.stdin:
         println!("frankenscipy_engine_sha256={elf_sha256}");
         let _ = validate_provenance(smoke)?;
         println!(
-            "python_oracle_protocol_sha256={:x}",
-            Sha256::digest(PYTHON_ORACLE.as_bytes())
+            "python_oracle_protocol_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(PYTHON_ORACLE.as_bytes()))
         );
 
         let affinity = cpu_affinity()?;

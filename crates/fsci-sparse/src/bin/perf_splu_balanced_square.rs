@@ -982,10 +982,9 @@ for raw_line in sys.stdin.buffer:
         };
 
         let exe = std::env::current_exe().expect("current_exe");
-        let elf_sha256 = format!(
-            "{:x}",
-            Sha256::digest(std::fs::read(&exe).expect("read own ELF"))
-        );
+        let elf_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(
+            std::fs::read(&exe).expect("read own ELF"),
+        ));
         println!("elf_sha256={elf_sha256}");
         println!("frankenscipy_engine_sha256={elf_sha256}");
         println!("elf_path={}", exe.display());
@@ -1205,8 +1204,8 @@ for raw_line in sys.stdin.buffer:
             payload.extend_from_slice(&value.to_le_bytes());
         }
         println!(
-            "fixture_sha256={:x} n={n} nnz={nnz}",
-            Sha256::digest(&payload)
+            "fixture_sha256={} n={n} nnz={nnz}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(&payload))
         );
 
         let (mut scipy, ready) = Scipy::start(n, nnz, &payload);

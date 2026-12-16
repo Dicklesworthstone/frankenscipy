@@ -22,13 +22,13 @@ fsci-integrate = { workspace = true }
 fsci-fft = { workspace = true }
 rand = { workspace = true }
 num-rational = { version = "0.4.2", optional = true }
-sha2 = { version = "0.10.9", optional = true }
+sha2 = { version = "0.11.2", optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.10.9"
+sha2 = "0.11.2"
 
 [[bench]]
 name = "stats_bench"

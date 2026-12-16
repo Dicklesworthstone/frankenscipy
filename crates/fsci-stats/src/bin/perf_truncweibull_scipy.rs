@@ -983,7 +983,7 @@ for line in sys.stdin:
     fn sha256_file(path: &Path) -> Result<String, String> {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("read {} for SHA-256: {error}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     fn sha256_of_self() -> Result<String, String> {
@@ -1057,8 +1057,8 @@ for line in sys.stdin:
         );
         println!("trj_booking_claim_message_id={booking_claim}");
         println!(
-            "python_oracle_protocol_sha256={:x}",
-            Sha256::digest(PYTHON_ORACLE.as_bytes())
+            "python_oracle_protocol_sha256={}",
+            fsci_runtime::format_sha256_hex(Sha256::digest(PYTHON_ORACLE.as_bytes()))
         );
 
         let affinity = cpu_affinity()?;

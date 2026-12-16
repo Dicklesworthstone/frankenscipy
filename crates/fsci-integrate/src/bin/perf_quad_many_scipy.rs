@@ -696,7 +696,7 @@ for line in sys.stdin:
         for value in values {
             digest.update(value.to_le_bytes());
         }
-        format!("{:x}", digest.finalize())
+        fsci_runtime::format_sha256_hex(digest.finalize())
     }
 
     fn build_dataset() -> Dataset {
@@ -723,7 +723,7 @@ for line in sys.stdin:
         for value in params.iter().flatten().chain(reference.iter()) {
             digest.update(value.to_le_bytes());
         }
-        let input_sha256 = format!("{:x}", digest.finalize());
+        let input_sha256 = fsci_runtime::format_sha256_hex(digest.finalize());
         Dataset {
             params,
             reference,
@@ -1571,7 +1571,7 @@ for line in sys.stdin:
     fn sha256_file(path: &Path) -> Result<String, String> {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("read {} for SHA-256: {error}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     fn require_hex_sha(value: &str, label: &str) -> Result<(), String> {

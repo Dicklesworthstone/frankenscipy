@@ -397,7 +397,7 @@ fn median(mut values: Vec<f64>) -> f64 {
 fn elf_sha256() -> String {
     let exe = std::env::current_exe().expect("current exe");
     let bytes = std::fs::read(exe).expect("read own executable");
-    format!("{:x}", Sha256::digest(bytes))
+    fsci_runtime::format_sha256_hex(Sha256::digest(bytes))
 }
 
 fn host_line() -> String {

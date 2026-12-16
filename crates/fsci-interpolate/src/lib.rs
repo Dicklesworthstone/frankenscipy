@@ -7406,7 +7406,10 @@ impl PPoly {
 
     fn from_cubic_coefficients(x: &[f64], coeffs: &[[f64; 4]]) -> Self {
         Self {
-            c: coeffs.iter().map(|&[a, b, c, d]| vec![d, c, b, a]).collect(),
+            c: coeffs
+                .iter()
+                .map(|&[a, b, c, d]| vec![d, c, b, a])
+                .collect(),
             x: x.to_vec(),
         }
     }
@@ -20764,7 +20767,28 @@ mod rch_source_freshness_tests {
     use sha2::{Digest, Sha256};
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        fsci_runtime::format_sha256_hex(Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn sha256_hex_matches_fips_180_2_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let one_million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&one_million_a),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
     }
 
     #[test]
@@ -21206,11 +21230,19 @@ mod piecewise_calculus_tests {
             let restored = p.antiderivative(2).derivative(2);
             for (&q, got) in queries.iter().zip(batch) {
                 close(got, q * q * q, "knot-direction value");
-                close(derivative.evaluate(q), 3.0 * q * q, "knot-direction derivative");
+                close(
+                    derivative.evaluate(q),
+                    3.0 * q * q,
+                    "knot-direction derivative",
+                );
                 close(restored.evaluate(q), q * q * q, "knot-direction primitive");
             }
             close(p.integrate(-2.0, 5.0), 609.0 / 4.0, "cubic integral");
-            close(p.integrate(5.0, -2.0), -609.0 / 4.0, "reversed cubic integral");
+            close(
+                p.integrate(5.0, -2.0),
+                -609.0 / 4.0,
+                "reversed cubic integral",
+            );
         }
 
         for (x, knot) in [
@@ -21277,22 +21309,42 @@ mod piecewise_calculus_tests {
                 3.0 * q * q - 2.0,
                 "Hermite derivative",
             );
-            close(hermite.derivative(3).evaluate(q), 6.0, "Hermite third derivative");
-            close(hermite.derivative(4).evaluate(q), 0.0, "Hermite higher derivative");
+            close(
+                hermite.derivative(3).evaluate(q),
+                6.0,
+                "Hermite third derivative",
+            );
+            close(
+                hermite.derivative(4).evaluate(q),
+                0.0,
+                "Hermite higher derivative",
+            );
             close(
                 hermite.antiderivative(1).evaluate(q),
                 cubic_integral(q) - cubic_integral(x[0]),
                 "Hermite primitive",
             );
             close(pchip.derivative(1).evaluate(q), 2.0, "PCHIP derivative");
-            close(pchip.derivative(2).evaluate(q), 0.0, "PCHIP higher derivative");
+            close(
+                pchip.derivative(2).evaluate(q),
+                0.0,
+                "PCHIP higher derivative",
+            );
             close(
                 pchip.antiderivative(3).derivative(3).evaluate(q),
                 2.0 * q - 3.0,
                 "PCHIP primitive composition",
             );
-            close(akima.derivative(1).evaluate(q), 2.0 * q + 2.0, "Akima derivative");
-            close(akima.derivative(2).evaluate(q), 2.0, "Akima second derivative");
+            close(
+                akima.derivative(1).evaluate(q),
+                2.0 * q + 2.0,
+                "Akima derivative",
+            );
+            close(
+                akima.derivative(2).evaluate(q),
+                2.0,
+                "Akima second derivative",
+            );
             close(
                 akima.antiderivative(2).derivative(2).evaluate(q),
                 q * q + 2.0 * q - 1.0,
@@ -21319,7 +21371,19 @@ mod piecewise_calculus_tests {
     }
 
     const QUERIES: [f64; 13] = [
-        -2.5, -2.0, -1.1, -0.7, -0.1, 0.1, 0.6, 1.4, 2.1, 3.0, 4.5, 5.0, f64::NAN,
+        -2.5,
+        -2.0,
+        -1.1,
+        -0.7,
+        -0.1,
+        0.1,
+        0.6,
+        1.4,
+        2.1,
+        3.0,
+        4.5,
+        5.0,
+        f64::NAN,
     ];
     const BOUNDS: [(f64, f64); 7] = [
         (-2.5, 5.0),
@@ -21370,11 +21434,7 @@ mod piecewise_calculus_tests {
         for (label, coefficients, knots) in [
             ("ascending", c.clone(), x.clone()),
             ("descending", c.clone(), x.iter().rev().copied().collect()),
-            (
-                "repeated",
-                c.clone(),
-                vec![-2.0, -0.7, -0.7, 1.4, 3.0, 4.5],
-            ),
+            ("repeated", c.clone(), vec![-2.0, -0.7, -0.7, 1.4, 3.0, 4.5]),
             (
                 "repeated_descending",
                 c,
@@ -21413,12 +21473,7 @@ mod piecewise_calculus_tests {
                 vec![1.0, -0.4, 0.9, 2.8, -0.3, 1.7],
                 vec![0.3, -1.2, 0.8, 0.0, 1.4, -0.5],
             ),
-            (
-                "_two",
-                vec![-0.7, 1.4],
-                vec![2.0, -0.25],
-                vec![0.75, -1.5],
-            ),
+            ("_two", vec![-0.7, 1.4], vec![2.0, -0.25], vec![0.75, -1.5]),
         ] {
             let pchip = PchipInterpolator::new(&knots, &values).unwrap();
             cases.push(calculus_case(
@@ -21460,7 +21515,10 @@ mod piecewise_calculus_tests {
             .output()
             .is_ok_and(|output| output.status.success());
         if !available {
-            assert!(!required, "required SciPy calculus oracle unavailable via {python}");
+            assert!(
+                !required,
+                "required SciPy calculus oracle unavailable via {python}"
+            );
             eprintln!("SKIP piecewise calculus: missing SciPy; compared cases = 0");
             return;
         }

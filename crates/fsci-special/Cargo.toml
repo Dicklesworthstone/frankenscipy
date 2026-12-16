@@ -19,11 +19,11 @@ workspace = true
 fsci-integrate = { workspace = true }
 fsci-linalg = { workspace = true }
 fsci-runtime = { workspace = true }
-sha2 = { version = "0.10.9", optional = true }
+sha2 = { version = "0.11.2", optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-sha2 = "0.10.9"
+sha2 = "0.11.2"
 
 [[bench]]
 name = "special_bench"

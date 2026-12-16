@@ -89,7 +89,7 @@ mod bench {
         let exe = std::env::current_exe().expect("current_exe");
         let mut hasher = Sha256::new();
         hasher.update(std::fs::read(&exe).expect("read own ELF"));
-        format!("{:x}", hasher.finalize())
+        fsci_runtime::format_sha256_hex(hasher.finalize())
     }
 
     /// Which problem the head-to-head solves. `Diagonal` is the exact fixture behind
@@ -1069,7 +1069,7 @@ mod bench {
                 hasher.update(value.to_le_bytes());
             }
         }
-        format!("{:x}", hasher.finalize())
+        fsci_runtime::format_sha256_hex(hasher.finalize())
     }
 
     fn lotka_invariant(y: &[f64]) -> f64 {
@@ -1255,7 +1255,7 @@ mod bench {
                 hasher.update(value.to_le_bytes());
             }
         }
-        format!("{:x}", hasher.finalize())
+        fsci_runtime::format_sha256_hex(hasher.finalize())
     }
 
     fn decay_rhs(rates: &[f64], y: &[f64]) -> Vec<f64> {

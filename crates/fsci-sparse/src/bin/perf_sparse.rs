@@ -481,7 +481,7 @@ mod expm_bench {
                 }
             }
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
     }
 
     fn lil_input_sha256(matrix: &LilMatrix) -> Result<String, String> {
@@ -517,7 +517,7 @@ mod expm_bench {
                 .map_err(|error| format!("LIL pointer does not fit u64: {error}"))?;
             digest.update(pointer.to_le_bytes());
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
     }
 
     fn bsr_input_sha256(matrix: &BsrMatrix) -> Result<String, String> {
@@ -548,7 +548,7 @@ mod expm_bench {
                 digest.update(value.to_le_bytes());
             }
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
     }
 
     fn compressed_parts_sha256(
@@ -577,7 +577,7 @@ mod expm_bench {
                 digest.update(value.to_le_bytes());
             }
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
     }
 
     fn canonical_input_sha256(matrix: &CsrMatrix) -> Result<String, String> {
@@ -603,7 +603,7 @@ mod expm_bench {
                 digest.update(value.to_le_bytes());
             }
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
     }
 
     #[derive(Clone, Copy)]
@@ -898,7 +898,7 @@ mod expm_bench {
                 digest.update(pointer.to_le_bytes());
             }
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
     }
 
     fn oracle_path(explicit: Option<&String>) -> Result<PathBuf, String> {
@@ -1985,7 +1985,7 @@ mod expm_bench {
         let executable =
             std::env::current_exe().map_err(|error| format!("current executable: {error}"))?;
         let bytes = std::fs::read(executable).map_err(|error| format!("read own ELF: {error}"))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(fsci_runtime::format_sha256_hex(Sha256::digest(bytes)))
     }
 
     pub fn run_current_profile(n: usize, repetitions: usize) -> Result<(), String> {
@@ -3021,9 +3021,9 @@ mod expm_bench {
         drop(current);
 
         let elf_sha256 = sha256_of_self()?;
-        let harness_source_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-        let formats_source_sha256 = format!("{:x}", Sha256::digest(FORMATS_SOURCE));
-        let embedded_oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+        let harness_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+        let formats_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(FORMATS_SOURCE));
+        let embedded_oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
         println!("elf_sha256={elf_sha256}");
         println!("frankenscipy_engine_sha256={elf_sha256}");
         println!(
@@ -3051,7 +3051,8 @@ mod expm_bench {
         let script = oracle_path(explicit_oracle)?;
         let oracle_bytes = std::fs::read(&script)
             .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-        let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(&oracle_bytes));
+        let transferred_oracle_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(&oracle_bytes));
         if transferred_oracle_sha256 != embedded_oracle_sha256 {
             return Err(format!(
                 "transferred oracle SHA-256 mismatch: embedded={embedded_oracle_sha256} \
@@ -3376,9 +3377,9 @@ mod expm_bench {
         drop(current);
 
         let elf_sha256 = sha256_of_self()?;
-        let harness_source_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-        let formats_source_sha256 = format!("{:x}", Sha256::digest(FORMATS_SOURCE));
-        let embedded_oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+        let harness_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+        let formats_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(FORMATS_SOURCE));
+        let embedded_oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
         println!("elf_sha256={elf_sha256}");
         println!("frankenscipy_engine_sha256={elf_sha256}");
         println!(
@@ -3406,7 +3407,8 @@ mod expm_bench {
         let script = oracle_path(explicit_oracle)?;
         let oracle_bytes = std::fs::read(&script)
             .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-        let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(&oracle_bytes));
+        let transferred_oracle_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(&oracle_bytes));
         if transferred_oracle_sha256 != embedded_oracle_sha256 {
             return Err(format!(
                 "transferred oracle SHA-256 mismatch: embedded={embedded_oracle_sha256} \
@@ -3853,10 +3855,11 @@ mod expm_bench {
         drop(current);
 
         let elf_sha256 = sha256_of_self()?;
-        let harness_source_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-        let construct_source_sha256 = format!("{:x}", Sha256::digest(CONSTRUCT_SOURCE));
-        let formats_source_sha256 = format!("{:x}", Sha256::digest(FORMATS_SOURCE));
-        let embedded_oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+        let harness_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+        let construct_source_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(CONSTRUCT_SOURCE));
+        let formats_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(FORMATS_SOURCE));
+        let embedded_oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
         println!("elf_sha256={elf_sha256}");
         println!("frankenscipy_engine_sha256={elf_sha256}");
         println!(
@@ -3885,7 +3888,8 @@ mod expm_bench {
         let script = oracle_path(explicit_oracle)?;
         let oracle_bytes = std::fs::read(&script)
             .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-        let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(&oracle_bytes));
+        let transferred_oracle_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(&oracle_bytes));
         if transferred_oracle_sha256 != embedded_oracle_sha256 {
             return Err(format!(
                 "transferred oracle SHA-256 mismatch: embedded={embedded_oracle_sha256} \
@@ -4284,11 +4288,12 @@ mod expm_bench {
         drop(current);
 
         let elf_sha256 = sha256_of_self()?;
-        let harness_source_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-        let construct_source_sha256 = format!("{:x}", Sha256::digest(CONSTRUCT_SOURCE));
-        let formats_source_sha256 = format!("{:x}", Sha256::digest(FORMATS_SOURCE));
-        let ops_source_sha256 = format!("{:x}", Sha256::digest(OPS_SOURCE));
-        let embedded_oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+        let harness_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+        let construct_source_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(CONSTRUCT_SOURCE));
+        let formats_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(FORMATS_SOURCE));
+        let ops_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(OPS_SOURCE));
+        let embedded_oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
         println!("elf_sha256={elf_sha256}");
         println!("frankenscipy_engine_sha256={elf_sha256}");
         println!(
@@ -4318,7 +4323,8 @@ mod expm_bench {
         let script = oracle_path(explicit_oracle)?;
         let oracle_bytes = std::fs::read(&script)
             .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-        let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(&oracle_bytes));
+        let transferred_oracle_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(&oracle_bytes));
         if transferred_oracle_sha256 != embedded_oracle_sha256 {
             return Err(format!(
                 "transferred oracle SHA-256 mismatch: embedded={embedded_oracle_sha256} \
@@ -4697,10 +4703,10 @@ mod expm_bench {
         drop(literal_old_coo);
 
         let elf_sha256 = sha256_of_self()?;
-        let harness_source_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-        let formats_source_sha256 = format!("{:x}", Sha256::digest(FORMATS_SOURCE));
-        let ops_source_sha256 = format!("{:x}", Sha256::digest(OPS_SOURCE));
-        let embedded_oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+        let harness_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+        let formats_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(FORMATS_SOURCE));
+        let ops_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(OPS_SOURCE));
+        let embedded_oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
         println!("elf_sha256={elf_sha256}");
         println!("frankenscipy_engine_sha256={elf_sha256}");
         println!(
@@ -4729,7 +4735,8 @@ mod expm_bench {
         let script = oracle_path(explicit_oracle)?;
         let oracle_bytes = std::fs::read(&script)
             .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-        let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(&oracle_bytes));
+        let transferred_oracle_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(&oracle_bytes));
         if transferred_oracle_sha256 != embedded_oracle_sha256 {
             return Err(format!(
                 "transferred oracle SHA-256 mismatch: embedded={embedded_oracle_sha256} \
@@ -5422,10 +5429,10 @@ mod expm_bench {
         drop(control);
 
         let elf_sha256 = sha256_of_self()?;
-        let harness_source_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-        let formats_source_sha256 = format!("{:x}", Sha256::digest(FORMATS_SOURCE));
-        let linalg_source_sha256 = format!("{:x}", Sha256::digest(LINALG_SOURCE));
-        let embedded_oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+        let harness_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+        let formats_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(FORMATS_SOURCE));
+        let linalg_source_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(LINALG_SOURCE));
+        let embedded_oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
         println!("elf_sha256={elf_sha256}");
         println!("frankenscipy_engine_sha256={elf_sha256}");
         println!(
@@ -5452,7 +5459,8 @@ mod expm_bench {
         let script = oracle_path(explicit_oracle)?;
         let oracle_bytes = std::fs::read(&script)
             .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-        let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(&oracle_bytes));
+        let transferred_oracle_sha256 =
+            fsci_runtime::format_sha256_hex(Sha256::digest(&oracle_bytes));
         if transferred_oracle_sha256 != embedded_oracle_sha256 {
             return Err(format!(
                 "transferred oracle SHA-256 mismatch: embedded={embedded_oracle_sha256} \
@@ -5847,7 +5855,7 @@ mod expm_bench {
                     }
                 }
             }
-            Ok(format!("{:x}", digest.finalize()))
+            Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
         }
 
         fn time_current(lhs: &CooMatrix, rhs: &CooMatrix, repetitions: usize) -> f64 {
@@ -6068,9 +6076,9 @@ mod expm_bench {
             drop(current);
             drop(current_coo);
 
-            let harness_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-            let ops_sha256 = format!("{:x}", Sha256::digest(OPS_SOURCE));
-            let oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+            let harness_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+            let ops_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(OPS_SOURCE));
+            let oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
             println!(
                 "source_identity: harness_sha256={harness_sha256} ops_sha256={ops_sha256} \
                  embedded_oracle_sha256={oracle_sha256}"
@@ -6086,7 +6094,8 @@ mod expm_bench {
             let script = oracle_path(explicit_oracle)?;
             let transferred_oracle = std::fs::read(&script)
                 .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-            let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(transferred_oracle));
+            let transferred_oracle_sha256 =
+                fsci_runtime::format_sha256_hex(Sha256::digest(transferred_oracle));
             if transferred_oracle_sha256 != oracle_sha256 {
                 return Err("transferred SciPy oracle hash mismatch".to_string());
             }
@@ -6460,9 +6469,9 @@ mod expm_bench {
             drop(candidate_coo);
             drop(control_coo);
 
-            let harness_sha256 = format!("{:x}", Sha256::digest(HARNESS_SOURCE));
-            let ops_sha256 = format!("{:x}", Sha256::digest(OPS_SOURCE));
-            let oracle_sha256 = format!("{:x}", Sha256::digest(ORACLE_SOURCE));
+            let harness_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(HARNESS_SOURCE));
+            let ops_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(OPS_SOURCE));
+            let oracle_sha256 = fsci_runtime::format_sha256_hex(Sha256::digest(ORACLE_SOURCE));
             println!(
                 "source_identity: harness_sha256={harness_sha256} ops_sha256={ops_sha256} \
                  embedded_oracle_sha256={oracle_sha256}"
@@ -6479,7 +6488,8 @@ mod expm_bench {
             let script = oracle_path(explicit_oracle)?;
             let transferred_oracle = std::fs::read(&script)
                 .map_err(|error| format!("read transferred SciPy oracle: {error}"))?;
-            let transferred_oracle_sha256 = format!("{:x}", Sha256::digest(transferred_oracle));
+            let transferred_oracle_sha256 =
+                fsci_runtime::format_sha256_hex(Sha256::digest(transferred_oracle));
             if transferred_oracle_sha256 != oracle_sha256 {
                 return Err("transferred SciPy oracle hash mismatch".to_string());
             }

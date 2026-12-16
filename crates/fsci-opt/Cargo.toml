@@ -19,12 +19,12 @@ fsci-sparse.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { version = "0.10.9", optional = true }
+sha2 = { version = "0.11.2", optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 proptest.workspace = true
-sha2 = "0.10.9"
+sha2 = "0.11.2"
 
 [[bench]]
 name = "optimize_bench"

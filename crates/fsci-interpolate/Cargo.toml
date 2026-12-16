@@ -15,7 +15,7 @@ fsci-spatial = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
-sha2 = "0.10.9"
+sha2 = "0.11.2"
 
 [features]
 bench-harness = ["fsci-runtime/bench-harness"]

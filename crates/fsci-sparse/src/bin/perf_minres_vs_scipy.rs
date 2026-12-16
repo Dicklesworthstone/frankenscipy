@@ -392,7 +392,7 @@ mod live_minres {
         let sha = {
             let mut hasher = Sha256::new();
             hasher.update(std::fs::read(&executable).expect("read own ELF"));
-            format!("{:x}", hasher.finalize())
+            fsci_runtime::format_sha256_hex(hasher.finalize())
         };
         println!("elf_sha256={sha}");
 

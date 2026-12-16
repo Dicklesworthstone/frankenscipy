@@ -29,7 +29,7 @@ fsci-runtime = { workspace = true }
 nalgebra = { version = "0.35", features = ["sparse"] }
 npyz = { workspace = true, optional = true }
 rayon = "1.12.0"
-sha2 = "0.10.9"
+sha2 = "0.11.2"
 thiserror = { workspace = true }
 zip = { workspace = true, optional = true }
 

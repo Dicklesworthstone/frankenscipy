@@ -878,7 +878,7 @@ mod tests {
         let zero = JacobianSparsity::from_rows(&vec![vec![]; 3]).unwrap();
         assert_eq!(zero.group_count(), 0);
         let jac = num_jac(
-            &mut |_t, _y| panic!("a zero pattern needs no perturbation"),
+            &mut |_t, _y| -> Vec<f64> { panic!("a zero pattern needs no perturbation") },
             0.0,
             &[0.0; 3],
             &[1.0; 3],

@@ -356,7 +356,7 @@ for raw in sys.stdin:
     }
 
     fn sha256_bytes(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        fsci_runtime::format_sha256_hex(Sha256::digest(bytes))
     }
 
     fn sha256_file(path: &Path) -> Result<String, String> {
@@ -388,7 +388,7 @@ for raw in sys.stdin:
                 digest.update(value.to_le_bytes());
             }
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(fsci_runtime::format_sha256_hex(digest.finalize()))
     }
 
     fn is_sha256(value: &str) -> bool {
