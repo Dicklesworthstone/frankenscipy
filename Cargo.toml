@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["fuzz", "tests/downstream-consumer"]
+exclude = ["fuzz", "tests/downstream-consumer", "bindings/python"]
 members = [
   "crates/fsci-cluster",
   "crates/fsci-constants",

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "frankenscipy"
+version = "0.5.2"
+description = "Separately packaged Python adapter for qualified FrankenSciPy numerical workloads"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.urls]
+Repository = "https://github.com/Dicklesworthstone/frankenscipy"
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "python"
+module-name = "frankenscipy._native"
+features = ["extension-module"]
