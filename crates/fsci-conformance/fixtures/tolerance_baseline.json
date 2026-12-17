@@ -1792,6 +1792,13 @@
   "diff_stats_cov_corr_matrix.rs": {
     "ABS_TOL": 1e-12
   },
+  "diff_stats_covariance.rs": {
+    "CALLER_REL_TOL": 1e-9,
+    "COND_CANCELLATION_TOL": 1e-13,
+    "SCALAR_ABS_TOL": 1e-11,
+    "SCALAR_REL_TOL": 1e-11,
+    "TRANSFORM_REL_TOL": 1e-12
+  },
   "diff_stats_cramervonmises.rs": {
     "PVALUE_TOL": 0.00001,
     "STAT_TOL": 1e-12
@@ -2292,7 +2299,8 @@
     "UNIT_NORM_ERR_TOL": 1e-9
   },
   "diff_stats_mvn.rs": {
-    "ABS_TOL": 1e-12
+    "ABS_TOL": 1e-12,
+    "REL_TOL": 1e-11
   },
   "diff_stats_nakagami.rs": {
     "CDF_TOL": 1e-11,

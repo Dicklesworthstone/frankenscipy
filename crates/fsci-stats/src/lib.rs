@@ -8522,7 +8522,7 @@ impl ContinuousDistribution for Maxwell {
 #[derive(Debug, Clone, PartialEq)]
 enum NormalFactor {
     Cholesky(Vec<Vec<f64>>),
-    Singular(Box<Covariance>),
+    Covariance(Box<Covariance>),
 }
 
 /// Numerical integration controls for [`MultivariateNormal::cdf_with_options`].
@@ -8616,18 +8616,10 @@ impl MultivariateNormal {
             )));
         }
 
-        let factor = if cov.rank() < cov.dim() {
-            NormalFactor::Singular(Box::new(cov.clone()))
-        } else {
-            NormalFactor::Cholesky(covariance_cholesky(
-                cov,
-                "covariance matrix must be symmetric positive definite",
-            )?)
-        };
         Ok(Self {
             mean: mean.to_vec(),
             cov: cov.covariance().to_vec(),
-            factor,
+            factor: NormalFactor::Covariance(Box::new(cov.clone())),
             log_det: cov.log_pdet(),
         })
     }
@@ -8654,7 +8646,7 @@ impl MultivariateNormal {
     pub fn rank(&self) -> usize {
         match &self.factor {
             NormalFactor::Cholesky(chol) => chol.len(),
-            NormalFactor::Singular(cov) => cov.rank(),
+            NormalFactor::Covariance(cov) => cov.rank(),
         }
     }
 
@@ -8688,7 +8680,7 @@ impl MultivariateNormal {
             }
         }
         let sub_mean: Vec<f64> = indices.iter().map(|&i| self.mean[i]).collect();
-        if let NormalFactor::Singular(cov) = &self.factor {
+        if let NormalFactor::Covariance(cov) = &self.factor {
             let projected = cov
                 .effective_marginal(indices)
                 .map_err(StatsError::InvalidArgument)?;
@@ -8718,7 +8710,7 @@ impl MultivariateNormal {
     fn squared_distance(&self, centered: &[f64]) -> Result<f64, StatsError> {
         let solved = match &self.factor {
             NormalFactor::Cholesky(chol) => solve_lower_triangular(chol, centered)?,
-            NormalFactor::Singular(cov) => {
+            NormalFactor::Covariance(cov) => {
                 cov.whiten(centered).map_err(StatsError::InvalidArgument)?
             }
         };
@@ -8737,7 +8729,8 @@ impl MultivariateNormal {
 
     pub fn logpdf(&self, x: &[f64]) -> Result<f64, StatsError> {
         let centered = self.centered(x)?;
-        if let NormalFactor::Singular(cov) = &self.factor
+        if let NormalFactor::Covariance(cov) = &self.factor
+            && cov.rank() < cov.dim()
             && !cov
                 .in_support(&centered)
                 .map_err(StatsError::InvalidArgument)?
@@ -8930,7 +8923,7 @@ impl MultivariateNormal {
                         }
                     }
                 }
-                NormalFactor::Singular(cov) => {
+                NormalFactor::Covariance(cov) => {
                     let z = sample_standard_normals(cov.dim(), rng);
                     let offsets = cov
                         .colorize(&z)
@@ -9781,26 +9774,12 @@ impl MultivariateT {
             )));
         }
 
-        let factor = if cov.rank() < cov.dim() {
-            NormalFactor::Singular(Box::new(cov.clone()))
-        } else {
-            NormalFactor::Cholesky(covariance_cholesky(
-                cov,
-                "shape matrix must be symmetric positive definite",
-            )?)
-        };
-        let log_det = match &factor {
-            NormalFactor::Cholesky(chol) => {
-                2.0 * (0..chol.len()).map(|i| chol[i][i].ln()).sum::<f64>()
-            }
-            NormalFactor::Singular(cov) => cov.log_pdet(),
-        };
         Ok(Self {
             loc: loc.to_vec(),
             shape: cov.covariance().to_vec(),
             df,
-            factor,
-            log_det,
+            factor: NormalFactor::Covariance(Box::new(cov.clone())),
+            log_det: cov.log_pdet(),
         })
     }
 
@@ -9832,7 +9811,7 @@ impl MultivariateT {
     pub fn rank(&self) -> usize {
         match &self.factor {
             NormalFactor::Cholesky(chol) => chol.len(),
-            NormalFactor::Singular(cov) => cov.rank(),
+            NormalFactor::Covariance(cov) => cov.rank(),
         }
     }
 
@@ -9851,7 +9830,7 @@ impl MultivariateT {
         let centered: Vec<f64> = x.iter().zip(&self.loc).map(|(&xi, &li)| xi - li).collect();
         match &self.factor {
             NormalFactor::Cholesky(chol) => solve_lower_triangular(chol, &centered),
-            NormalFactor::Singular(cov) => {
+            NormalFactor::Covariance(cov) => {
                 cov.whiten(&centered).map_err(StatsError::InvalidArgument)
             }
         }
@@ -9878,7 +9857,8 @@ impl MultivariateT {
     pub fn cov(&self) -> Option<Vec<Vec<f64>>> {
         let shape = match &self.factor {
             NormalFactor::Cholesky(_) => self.shape.clone(),
-            NormalFactor::Singular(cov) => {
+            NormalFactor::Covariance(cov) if cov.rank() == cov.dim() => self.shape.clone(),
+            NormalFactor::Covariance(cov) => {
                 let factor = cov.colorizing_factor().ok()?;
                 factor
                     .iter()
@@ -9962,7 +9942,7 @@ impl MultivariateT {
             }
         }
         let sub_loc: Vec<f64> = indices.iter().map(|&i| self.loc[i]).collect();
-        if let NormalFactor::Singular(cov) = &self.factor {
+        if let NormalFactor::Covariance(cov) = &self.factor {
             let projected = cov
                 .effective_marginal(indices)
                 .map_err(StatsError::InvalidArgument)?;
@@ -9992,7 +9972,9 @@ impl MultivariateT {
         if x.iter().any(|value| value.is_infinite()) && !x.iter().any(|value| value.is_nan()) {
             return Ok(f64::NEG_INFINITY);
         }
-        if let NormalFactor::Singular(cov) = &self.factor {
+        if let NormalFactor::Covariance(cov) = &self.factor
+            && cov.rank() < cov.dim()
+        {
             let centered: Vec<f64> = x.iter().zip(&self.loc).map(|(x, loc)| x - loc).collect();
             if !cov
                 .in_support(&centered)
@@ -10197,7 +10179,7 @@ impl MultivariateT {
                         sample[i] += chol_z / scale_factor;
                     }
                 }
-                NormalFactor::Singular(cov) => {
+                NormalFactor::Covariance(cov) => {
                     let colored = cov.colorize(&z).expect("validated covariance dimension");
                     for (value, innovation) in sample.iter_mut().zip(colored) {
                         *value += innovation / scale_factor;
@@ -10253,7 +10235,9 @@ fn multivariate_elliptical_probability(
     if lower.iter().zip(upper).any(|(a, b)| a == b) {
         return Ok(MultivariateTCdfResult::exact(0.0));
     }
-    if let NormalFactor::Singular(cov) = factor {
+    if let NormalFactor::Covariance(cov) = factor
+        && cov.rank() < cov.dim()
+    {
         return singular_multivariate_t_probability(loc, cov, df, lower, upper, options);
     }
     // Unconstrained coordinates integrate out exactly, retaining the same
@@ -10326,10 +10310,19 @@ fn multivariate_elliptical_probability(
                 .collect()
         })
         .collect();
+    let chol = match cholesky_decompose(&correlation) {
+        Ok(chol) => chol,
+        Err(err) => {
+            if let NormalFactor::Covariance(cov) = factor {
+                return singular_multivariate_t_probability(loc, cov, df, lower, upper, options);
+            }
+            return Err(err);
+        }
+    };
     let integrand = MultivariateTIntegrand {
         lower: indices.iter().map(|&i| a[i]).collect(),
         upper: indices.iter().map(|&i| b[i]).collect(),
-        chol: cholesky_decompose(&correlation)?,
+        chol,
         df,
     };
     if indices.len() == 2 {
@@ -10559,7 +10552,8 @@ fn singular_multivariate_t_probability(
             || (upper[i].is_finite() && !b[i].is_finite())
         {
             return Err(StatsError::Arithmetic {
-                detail: "standardized singular probability bounds are not representable".to_string(),
+                detail: "standardized singular probability bounds are not representable"
+                    .to_string(),
             });
         }
         if lower[i] != f64::NEG_INFINITY || upper[i] != f64::INFINITY {
@@ -82844,6 +82838,87 @@ mod tests {
         assert!(samples.iter().any(|x| (x[0] - 1.0).abs() > 0.1));
         for x in samples {
             assert_close(x[0] - 1.0, x[1] + 2.0, 1e-14, "sample support");
+        }
+    }
+
+    #[test]
+    fn from_covariance_preserves_full_rank_anisotropic_eigendecomposition_and_precision() {
+        // gh#3: A full-rank rotated eigendecomposition with wide eigenvalue spread
+        // loses the smaller eigenvalue when reconstructed as V diag(w) V^T in f64, so
+        // cholesky(cov) fails even though the representation is full-rank SPD and
+        // its whiten/colorize/log_pdet are exact.
+        let q = 0.5_f64.sqrt();
+        let basis = vec![vec![q, -q], vec![q, q]];
+        for (w0, w1) in [(1.0_f64, 1e-20_f64), (1e240_f64, 1e-240_f64)] {
+            let cov = Covariance::from_eigendecomposition(&[w0, w1], &basis)
+                .expect("full-rank anisotropic eigendecomposition");
+            assert_eq!(cov.rank(), 2);
+            assert!(
+                cov.cholesky_factor().is_none(),
+                "control: reconstructed covariance must round to numerically singular"
+            );
+            assert!(
+                MultivariateNormal::new(&[0.0, 0.0], cov.covariance()).is_err(),
+                "negative control: raw-matrix Cholesky path must reject rounded covariance"
+            );
+            assert!(
+                MultivariateT::new(&[0.0, 0.0], cov.covariance(), 5.0).is_err(),
+                "negative control: raw-matrix MultivariateT must reject rounded covariance"
+            );
+
+            let mvn = MultivariateNormal::from_covariance(&[0.0, 0.0], &cov)
+                .expect("MultivariateNormal::from_covariance must keep spectral transform");
+            let x = [q * w0.sqrt(), q * w0.sqrt()];
+            let expected_logpdf = -0.5 * (2.0 * (2.0 * PI).ln() + (w0.ln() + w1.ln()) + 1.0);
+            assert_close(
+                mvn.logpdf(&x).expect("anisotropic logpdf"),
+                expected_logpdf,
+                1e-12 * expected_logpdf.abs().max(1.0),
+                "anisotropic mvn logpdf",
+            );
+            assert_close(
+                mvn.entropy(),
+                0.5 * (2.0 * (1.0 + (2.0 * PI).ln()) + (w0.ln() + w1.ln())),
+                1e-12 * (w0.ln() + w1.ln()).abs().max(1.0),
+                "anisotropic mvn entropy",
+            );
+            // CDF must also succeed via the compact colorizing factor fallback.
+            let p_origin = mvn.cdf(&[0.0, 0.0]).expect("anisotropic mvn cdf");
+            assert!(
+                (p_origin - 0.5).abs() < 1e-6,
+                "expected P(X<=0) ~ 0.5 along dominant (1,1) direction, got {p_origin}"
+            );
+
+            let mvt = MultivariateT::from_covariance(&[0.0, 0.0], &cov, 5.0)
+                .expect("MultivariateT::from_covariance must keep spectral transform");
+            assert_close(
+                mvt.mahalanobis_squared(&x).expect("anisotropic mvt maha"),
+                1.0,
+                1e-12,
+                "anisotropic mvt mahalanobis_squared",
+            );
+            assert!(mvt.logpdf(&x).expect("anisotropic mvt logpdf").is_finite());
+        }
+
+        // Precision covariance at tiny (cov ~ 1e-240) and huge (cov ~ 1e240) scales
+        // must evaluate directly via L_P^T x without double rounding through chol(P^-1).
+        for p_scale in [1e240_f64, 1e-240_f64] {
+            let p = vec![
+                vec![2.0 * p_scale, 0.5 * p_scale],
+                vec![0.5 * p_scale, 1.5 * p_scale],
+            ];
+            let cov = Covariance::from_precision(&p).expect("scaled precision");
+            let mvn = MultivariateNormal::from_covariance(&[0.0, 0.0], &cov)
+                .expect("mvn from scaled precision");
+            let x_scale = p_scale.sqrt().recip();
+            let x = [1.0 * x_scale, -0.5 * x_scale];
+            // Direct quadratic form x^T P x = 2*1^2 + 2*0.5*1*(-0.5) + 1.5*(-0.5)^2 = 1.875.
+            assert_close(
+                mvn.mahalanobis_squared(&x).expect("precision maha_sq"),
+                1.875,
+                1e-12,
+                "precision direct quadratic form",
+            );
         }
     }
 

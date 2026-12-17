@@ -514,8 +514,11 @@ impl Covariance {
                 projected[j][i] = value;
             }
         }
-        if self.rank_val == self.dim && unique {
-            return Self::from_cholesky(&cholesky(&projected)?);
+        if self.rank_val == self.dim
+            && unique
+            && let Ok(lower) = cholesky(&projected)
+        {
+            return Self::from_cholesky(&lower);
         }
         Self::from_psd(&projected)
     }
@@ -579,6 +582,23 @@ impl Covariance {
         }
     }
 
+    /// Whiten a batch of row vectors (`m × dim`), matching 2D `scipy.stats.Covariance.whiten`.
+    ///
+    /// Every row is transformed identically to [`Self::whiten`]. An empty slice returns an
+    /// empty vector; any row whose length differs from [`Self::dim`] returns an error.
+    pub fn whiten_many(&self, xs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String> {
+        for (row_idx, x) in xs.iter().enumerate() {
+            if x.len() != self.dim {
+                return Err(format!(
+                    "row {row_idx} length {} != dim {}",
+                    x.len(),
+                    self.dim
+                ));
+            }
+        }
+        xs.iter().map(|x| self.whiten(x)).collect()
+    }
+
     /// Colorize a standard normal vector using the supplied decomposition.
     ///
     /// For singular covariance the result lies in its column space. In
@@ -631,6 +651,23 @@ impl Covariance {
         }
     }
 
+    /// Colorize a batch of row vectors (`m × dim`), matching 2D `scipy.stats.Covariance.colorize`.
+    ///
+    /// Every row is transformed identically to [`Self::colorize`]. An empty slice returns an
+    /// empty vector; any row whose length differs from [`Self::dim`] returns an error.
+    pub fn colorize_many(&self, xs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String> {
+        for (row_idx, x) in xs.iter().enumerate() {
+            if x.len() != self.dim {
+                return Err(format!(
+                    "row {row_idx} length {} != dim {}",
+                    x.len(),
+                    self.dim
+                ));
+            }
+        }
+        xs.iter().map(|x| self.colorize(x)).collect()
+    }
+
     /// Whether a centered vector lies in the support of this covariance.
     ///
     /// Diagonal null directions require exactly zero coordinates. Spectral
@@ -671,6 +708,23 @@ impl Covariance {
             }
             CovarianceTransform::Cholesky | CovarianceTransform::Precision(_) => Ok(true),
         }
+    }
+
+    /// Support membership for a batch of centered row vectors (`m × dim`).
+    ///
+    /// Every row is tested identically to [`Self::in_support`]. An empty slice returns an
+    /// empty vector; any row whose length differs from [`Self::dim`] returns an error.
+    pub fn in_support_many(&self, xs: &[Vec<f64>]) -> Result<Vec<bool>, String> {
+        for (row_idx, x) in xs.iter().enumerate() {
+            if x.len() != self.dim {
+                return Err(format!(
+                    "row {row_idx} length {} != dim {}",
+                    x.len(),
+                    self.dim
+                ));
+            }
+        }
+        xs.iter().map(|x| self.in_support(x)).collect()
     }
 }
 
@@ -1638,5 +1692,46 @@ mod tests {
         );
         assert!(repeated.in_support(&[1.0, 1.0, 1.0]).unwrap());
         assert!(!repeated.in_support(&[1.0, -1.0, 1.0]).unwrap());
+    }
+
+    #[test]
+    fn batch_whiten_colorize_and_support_match_rowwise_across_representations() {
+        let q = 0.5_f64.sqrt();
+        let basis = [vec![q, -q], vec![q, q]];
+        let representations = [
+            Covariance::from_diagonal(&[4e-240, 0.0]).unwrap(),
+            Covariance::from_cholesky(&[vec![2e120, 0.0], vec![1e120, 1.5e120]]).unwrap(),
+            Covariance::from_precision(&[vec![2e240, 0.5e240], vec![0.5e240, 1.5e240]]).unwrap(),
+            Covariance::from_eigendecomposition(&[4.0, 0.0], &basis).unwrap(),
+            Covariance::from_psd(&[vec![1.0, 1.0], vec![1.0, 1.0]]).unwrap(),
+        ];
+        let batch = vec![
+            vec![1.0, 1.0],
+            vec![0.0, 0.0],
+            vec![-2.5, 0.5],
+            vec![1e-120, 0.0],
+        ];
+        for cov in &representations {
+            assert_eq!(cov.whiten_many(&[]).unwrap(), Vec::<Vec<f64>>::new());
+            assert_eq!(cov.colorize_many(&[]).unwrap(), Vec::<Vec<f64>>::new());
+            assert_eq!(cov.in_support_many(&[]).unwrap(), Vec::<bool>::new());
+
+            let whitened = cov.whiten_many(&batch).unwrap();
+            let colored = cov.colorize_many(&batch).unwrap();
+            let support = cov.in_support_many(&batch).unwrap();
+            assert_eq!(whitened.len(), batch.len());
+            assert_eq!(colored.len(), batch.len());
+            assert_eq!(support.len(), batch.len());
+            for (idx, row) in batch.iter().enumerate() {
+                assert_eq!(whitened[idx], cov.whiten(row).unwrap());
+                assert_eq!(colored[idx], cov.colorize(row).unwrap());
+                assert_eq!(support[idx], cov.in_support(row).unwrap());
+            }
+
+            let bad_batch = vec![vec![1.0, 2.0], vec![3.0]];
+            assert!(cov.whiten_many(&bad_batch).is_err());
+            assert!(cov.colorize_many(&bad_batch).is_err());
+            assert!(cov.in_support_many(&bad_batch).is_err());
+        }
     }
 }
