@@ -3457,7 +3457,7 @@ impl ContinuousDistribution for NoncentralChiSquared {
         // power, leaving skew(4,2) at 1.118 vs scipy 1.25. frankenscipy-8qidg
         let k = self.df;
         let lam = self.nc;
-        2.0_f64.powf(1.5) * (k + 3.0 * lam) / (k + 2.0 * lam).powf(1.5)
+        (2.0 * std::f64::consts::SQRT_2) * (k + 3.0 * lam) / ((k + 2.0 * lam) * (k + 2.0 * lam).sqrt())
     }
 
     fn kurtosis(&self) -> f64 {
